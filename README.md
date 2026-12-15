@@ -1,4 +1,4 @@
-# Terrain Tool 1.0
+# Terrain Tool
 
 Terrain Tool is an offline terrain editor for Arma 3 on Windows. It replaces Terrain Builder for terrain editing and export.
 
