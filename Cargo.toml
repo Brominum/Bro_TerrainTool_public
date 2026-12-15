@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+	"crates/core",
+	"apps/desktop/src-tauri",
+]
+# The desktop app needs the web build first. npm builds it, see README.md.
+default-members = [
+	"crates/core",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+
+# Parse large files fast also in debug builds (tauri dev): the core and the crates that read and write the PNG files. The other
+# crates (Tauri) stay debug builds, so that the first build stays short.
+[profile.dev.package.terrain_core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3
+
+# Release build (the portable exe): smaller and a little faster. One code unit and thin LTO make the build slower, not the program.
+# Panics stay "unwind": a panic in a worker job becomes an error message, not a crash.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

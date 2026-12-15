@@ -1,0 +1,1373 @@
+:root {
+	--bg: #1e2124;
+	--panel: #2a2e33;
+	--raised: #3a4048;
+	--border: #4a525c;
+	--input: #1e2124;
+	--on: #2f4a63;
+	--text: #e4e6e8;
+	--muted: #9aa1a8;
+	--accent: #5b9bd5;
+	--accent-soft: rgba(91, 155, 213, 0.35);
+	--error: #f07070;
+	font-family: "Segoe UI", system-ui, sans-serif;
+	font-size: 13px;
+	color: var(--text);
+	background: var(--bg);
+	color-scheme: dark;
+}
+:root[data-theme="light"] {
+	--bg: #e9ecef;
+	--panel: #f8f9fa;
+	--raised: #e2e6ea;
+	--border: #c3c9d0;
+	--input: #ffffff;
+	--on: #cfe2f5;
+	--text: #1f2328;
+	--muted: #5f6872;
+	--accent: #2f78c4;
+	--accent-soft: rgba(47, 120, 196, 0.25);
+	--error: #c62828;
+	color-scheme: light;
+}
+html, body, #root {
+	margin: 0;
+	height: 100%;
+}
+.app {
+	display: grid;
+	grid-template-rows: auto auto 1fr auto auto;
+	height: 100%;
+}
+.bar, .status {
+	flex-wrap: wrap;
+	display: flex;
+	gap: 12px;
+	align-items: center;
+	padding: 6px 10px;
+	background: var(--panel);
+}
+.status {
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+/* Two fixed lines: the values, then the help. Long text is cut, so the window layout does not move. */
+.status {
+	display: grid;
+	gap: 2px;
+}
+.status-info {
+	display: flex;
+	gap: 12px;
+	white-space: nowrap;
+	overflow: hidden;
+}
+.status .help {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+button {
+	background: var(--raised);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 4px 10px;
+}
+button:hover:enabled {
+	border-color: var(--accent);
+}
+button:disabled {
+	opacity: 0.5;
+}
+.busy {
+	color: var(--accent);
+}
+/* Job card in the middle of the view. The dim layer lets clicks through, the card takes them (Cancel). */
+.busy-overlay {
+	position: absolute;
+	inset: 0;
+	/* Above the view tools (5), below the dialogs (10) and the menus (20). */
+	z-index: 9;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: rgba(0, 0, 0, 0.35);
+	pointer-events: none;
+}
+.busy-card {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	padding: 14px 18px;
+	background: var(--panel);
+	color: var(--text);
+	border: 1px solid var(--accent);
+	border-radius: 8px;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+	font-size: 15px;
+	pointer-events: auto;
+}
+.busy-card > i {
+	font-size: 22px;
+	color: var(--accent);
+	animation: busy-spin 1s linear infinite;
+}
+.busy-card progress {
+	width: 180px;
+}
+@keyframes busy-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.busy-card > i {
+		animation: none;
+	}
+}
+.error {
+	color: var(--error);
+}
+.view {
+	width: 100%;
+	height: 100%;
+	display: block;
+	outline: none;
+	min-height: 0;
+}
+.main {
+	display: grid;
+	min-height: 0;
+}
+.panel {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px;
+	background: var(--panel);
+	min-height: 0;
+	overflow: hidden;
+}
+.panel input, .dialog input:not([type="checkbox"]) {
+	background: var(--input);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 4px 6px;
+}
+.field {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	color: var(--muted);
+}
+.muted {
+	color: var(--muted);
+}
+.list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	flex: 1;
+	min-height: 80px;
+	overflow-y: auto;
+	border: 1px solid var(--border);
+}
+.list li {
+	padding: 2px 6px;
+	cursor: pointer;
+	user-select: none;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.list li:hover {
+	background: var(--raised);
+}
+.list li.active {
+	background: var(--accent);
+	color: #fff;
+}
+.preview {
+	width: 100%;
+	height: 260px;
+	display: block;
+	border-radius: 4px;
+}
+button.on {
+	border-color: var(--accent);
+	background: var(--on);
+}
+.drag-readout {
+	position: absolute;
+	display: none;
+	padding: 2px 6px;
+	border-radius: 4px;
+	background: rgba(0, 0, 0, 0.7);
+	color: #fff;
+	font-size: 12px;
+	pointer-events: none;
+	z-index: 4;
+}
+.select-rect {
+	position: absolute;
+	display: none;
+	border: 1px solid var(--accent);
+	background: rgba(91, 155, 213, 0.15);
+	pointer-events: none;
+}
+.viewbox {
+	position: relative;
+	min-width: 0;
+	min-height: 0;
+}
+.layers .row {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+}
+.layers .row.active {
+	color: var(--accent);
+}
+.layers .name {
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	cursor: pointer;
+}
+.bar input[type="number"] {
+	width: 50px;
+}
+.view.overlay {
+	position: absolute;
+	inset: 0;
+	cursor: crosshair;
+}
+.swatch {
+	width: 14px;
+	height: 14px;
+	border: 1px solid var(--border);
+	flex: none;
+}
+.bar input[type="range"] {
+	width: 70px;
+}
+.panel.layers {
+	overflow-y: auto;
+	overflow-x: hidden;
+}
+.panel .row.wrap {
+	flex-wrap: wrap;
+}
+.fill {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin-top: 8px;
+	padding-top: 8px;
+	border-top: 1px solid var(--border);
+}
+.fill .field-row {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+	justify-content: space-between;
+}
+.fill input[type="number"] {
+	width: 64px;
+}
+.fill .row button {
+	padding: 2px 6px;
+}
+.layers .fill-row {
+	padding-left: 44px;
+	color: var(--muted);
+}
+.panel .row {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+}
+.panel .row .name {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.shapes {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.list.tree li {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.list.tree li.branch {
+	font-weight: 600;
+	cursor: pointer;
+}
+.list.tree li .muted {
+	font-size: 0.85em;
+}
+.check-group .list {
+	flex: none;
+	max-height: 30vh;
+}
+.check-group .name {
+	flex: 1;
+	text-align: left;
+}
+.shapes .shape-list {
+	flex: none;
+	max-height: 45vh;
+	min-height: 60px;
+}
+.shapes .shape-list .row {
+	padding: 2px 6px;
+	cursor: pointer;
+}
+.shapes .shape-list .row.active {
+	background: var(--accent);
+	color: #fff;
+}
+.shapes .field-row {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+	justify-content: space-between;
+}
+.shapes input[type="number"], .shapes input.key {
+	width: 64px;
+}
+.shapes .sub {
+	margin-top: 6px;
+}
+/* One row of objects or one power line of a line shape. */
+.shapes .feature {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 4px;
+	border: 1px solid var(--border);
+	border-radius: 4px;
+}
+.dialog-back {
+	position: fixed;
+	inset: 0;
+	background: rgba(0, 0, 0, 0.5);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	z-index: 10;
+}
+.dialog {
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	padding: 12px 16px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	width: min(640px, calc(100vw - 32px));
+	max-height: calc(100vh - 32px);
+	overflow: auto;
+}
+.dialog .field-row {
+	display: grid;
+	grid-template-columns: 130px 1fr auto;
+	gap: 6px;
+	align-items: center;
+}
+/* A select and a button in one row (Shapes tab: the mask layer and Paint). */
+.split-btn {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+}
+.split-btn select {
+	flex: 1;
+	min-width: 0;
+}
+.split-btn button {
+	white-space: nowrap;
+}
+.path-value {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.dialog .row {
+	display: flex;
+	gap: 8px;
+}
+/* Mask import: the remap and clean dialogs (MaskImport.tsx). */
+.dialog.remap {
+	width: min(820px, calc(100vw - 32px));
+}
+.dialog .warn {
+	color: var(--error);
+}
+.remap-table {
+	border-collapse: collapse;
+	width: 100%;
+}
+.remap-table th {
+	text-align: left;
+	color: var(--muted);
+	font-weight: normal;
+}
+.remap-table td {
+	padding: 2px 6px 2px 0;
+	white-space: nowrap;
+}
+.remap-table .swatch, .clean-main .swatch {
+	display: inline-block;
+	vertical-align: middle;
+	margin-right: 4px;
+}
+.remap-table select {
+	max-width: 360px;
+}
+.clean-main {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 10px;
+	max-height: 120px;
+	overflow: auto;
+}
+.report {
+	white-space: pre-wrap;
+	margin: 0;
+	max-height: 240px;
+	overflow: auto;
+	background: var(--bg);
+	padding: 6px;
+}
+.progress {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+}
+.progress progress {
+	width: 160px;
+}
+.list li.picked, .fill .row.active {
+	background: var(--accent-soft);
+}
+.fill .row .name {
+	cursor: pointer;
+}
+.top {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+	padding: 4px 10px;
+	background: var(--bg);
+	border-bottom: 1px solid var(--border);
+}
+.top .title {
+	font-weight: 600;
+	max-width: 200px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.tabs {
+	display: flex;
+	gap: 2px;
+	margin-left: 12px;
+}
+button.tab {
+	background: transparent;
+	border: 1px solid transparent;
+	border-bottom: 2px solid transparent;
+	border-radius: 4px 4px 0 0;
+	padding: 6px 12px;
+	font-size: 13px;
+}
+button.tab:hover:enabled {
+	background: var(--raised);
+	border-color: transparent;
+}
+button.tab.on {
+	background: var(--panel);
+	border-bottom-color: var(--accent);
+	color: var(--accent);
+}
+.spacer {
+	flex: 1;
+}
+button.tool {
+	padding: 3px 6px;
+	font-size: 16px;
+	line-height: 1;
+}
+button.icon {
+	padding: 1px 4px;
+	background: transparent;
+	border-color: transparent;
+	font-size: 14px;
+	line-height: 1;
+}
+button.icon:hover:enabled {
+	background: var(--raised);
+}
+button i {
+	vertical-align: -2px;
+}
+.bar {
+	gap: 4px;
+	border-bottom: 1px solid var(--border);
+	min-height: 30px;
+}
+.bar label {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+}
+.side {
+	min-height: 0;
+	flex-direction: column;
+	border-left: 1px solid var(--border);
+}
+.side > .panel {
+	flex: 1;
+}
+.panel.layers {
+	border-right: 1px solid var(--border);
+}
+.panel b.sub {
+	margin-top: 8px;
+	padding-top: 8px;
+	border-top: 1px solid var(--border);
+}
+.panel .field-row {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+	justify-content: space-between;
+}
+.panel .field-row input[type="number"] {
+	width: 80px;
+}
+.mapfile {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.mapfile-head {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+}
+.mapfile-head .grow {
+	flex: 1;
+}
+.mapfile input {
+	width: 100%;
+	box-sizing: border-box;
+}
+.mask-list {
+	flex: none;
+	max-height: 260px;
+	min-height: 40px;
+}
+.mask-list .row {
+	padding: 2px 6px;
+	cursor: pointer;
+}
+.mask-list .row.active {
+	background: var(--accent);
+	color: #fff;
+}
+/* The export page is on the 3D view: the map shows around the settings, and the mouse outside the settings moves the camera. */
+.export-page {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	display: flex;
+	justify-content: center;
+	align-items: flex-start;
+	padding: 24px 16px;
+	box-sizing: border-box;
+}
+.export-page .dialog {
+	pointer-events: auto;
+	max-height: 100%;
+	box-sizing: border-box;
+	box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+}
+.export-page b.sub {
+	margin-top: 8px;
+	padding-top: 8px;
+	border-top: 1px solid var(--border);
+}
+/* The satout border preview (Export page): the south-east map corner. */
+.satout-preview {
+	width: 256px;
+	height: 256px;
+	align-self: flex-start;
+	border: 1px solid var(--border);
+}
+/* Tile check: one box for each tile with more than 6 layers. */
+.tile-check {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 6px;
+	border: 1px solid var(--border);
+	border-radius: 4px;
+}
+/* Ribbon: groups of large buttons and stacks of small buttons, with the group name below, in the order of the work. */
+.ribbon {
+	display: flex;
+	align-items: stretch;
+	gap: 0;
+	padding: 4px 6px 2px;
+	background: var(--panel);
+	border-bottom: 1px solid var(--border);
+	/* A narrow window puts the groups that do not fit on a second row (no scroll bar). */
+	flex-wrap: wrap;
+	row-gap: 4px;
+	overflow-x: auto;
+	min-height: 78px;
+}
+.ribbon .error {
+	align-self: center;
+	max-width: 40%;
+}
+.rgroup {
+	display: flex;
+	flex-direction: column;
+	padding: 0 6px;
+	border-right: 1px solid var(--border);
+}
+.ritems {
+	display: flex;
+	gap: 2px;
+	align-items: flex-start;
+	flex: 1;
+}
+.rcap {
+	text-align: center;
+	font-size: 11px;
+	color: var(--muted);
+	padding-top: 2px;
+	white-space: nowrap;
+}
+button.rb {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 2px;
+	min-width: 52px;
+	padding: 4px 6px;
+	background: transparent;
+	border-color: transparent;
+	font-size: 11px;
+	white-space: nowrap;
+}
+button.rb i {
+	font-size: 22px;
+	line-height: 1;
+}
+button.rb:hover:enabled {
+	background: var(--raised);
+}
+button.rb.on {
+	background: var(--on);
+	border-color: var(--accent);
+}
+/* Small ribbon buttons: up to 3 in a column, with the height of a large button. */
+.rstack {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	gap: 1px;
+	padding: 0 2px;
+	font-size: 12px;
+}
+.rstack label {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	white-space: nowrap;
+	padding: 0 2px;
+}
+.rstack input[type="number"], .rstack input.short {
+	width: 48px;
+}
+.rstack select {
+	max-width: 110px;
+}
+button.sb {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 1px 6px;
+	background: transparent;
+	border-color: transparent;
+	font-size: 12px;
+	line-height: 14px;
+	white-space: nowrap;
+	text-align: left;
+}
+button.sb i {
+	font-size: 14px;
+	line-height: 1;
+}
+button.sb:hover:enabled {
+	background: var(--raised);
+}
+button.sb.on {
+	background: var(--on);
+	border-color: var(--accent);
+}
+/* A thin line between groups of tool bar buttons. */
+.sep {
+	align-self: stretch;
+	width: 1px;
+	margin: 4px 2px;
+	background: var(--border);
+}
+.rcol {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	gap: 3px;
+	padding: 0 4px;
+	font-size: 12px;
+	max-width: 260px;
+	white-space: normal;
+}
+.rcol label {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	white-space: nowrap;
+}
+.rcol input[type="number"], .rcol input.short {
+	width: 52px;
+}
+.rcol input[type="range"] {
+	width: 96px;
+}
+.ribbon input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), .ribbon select {
+	background: var(--input);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 2px 4px;
+}
+.rcol select {
+	max-width: 140px;
+}
+/* Property panel: the settings of the tab or the tool, in sections that can close. */
+.side.props {
+	overflow-y: auto;
+	background: var(--panel);
+}
+.side.props > .panel {
+	flex: none;
+	border-right: none;
+	overflow: visible;
+}
+details.section {
+	border-bottom: 1px solid var(--border);
+}
+details.section > summary {
+	cursor: pointer;
+	padding: 6px 8px;
+	font-weight: 600;
+	background: var(--bg);
+	user-select: none;
+}
+details.section > .panel {
+	border-right: none;
+	overflow: visible;
+}
+details.section.models[open] {
+	flex-direction: column;
+	min-height: 520px;
+}
+details.section.models > .panel {
+	flex: 1;
+}
+/* Ground switch at the top left of the 3D view: satellite, mask, or both. */
+/* Browser (left panel): page buttons at the top, then one page with the full height. */
+.side.browser {
+	flex-direction: column;
+	min-height: 0;
+	background: var(--panel);
+	border-right: 1px solid var(--border);
+	border-left: none;
+}
+.pages {
+	display: flex;
+	gap: 2px;
+	padding: 6px 6px 0;
+	border-bottom: 1px solid var(--border);
+}
+.pages button {
+	flex: 1;
+	border-radius: 4px 4px 0 0;
+	border-bottom: none;
+	background: transparent;
+}
+.pages button.on {
+	background: var(--bg);
+	border-color: var(--accent);
+	color: var(--accent);
+}
+.side.browser .page {
+	flex: 1;
+	min-height: 0;
+	flex-direction: column;
+	overflow: hidden;
+}
+.side.browser .page > .panel {
+	flex: 1;
+	min-height: 0;
+}
+.side.browser .panel.layers {
+	border-right: none;
+	overflow-y: auto;
+}
+details.folders > summary {
+	cursor: pointer;
+	color: var(--muted);
+	padding: 2px 0;
+}
+details.folders[open] {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+/* Model preview: a small window at the bottom left of the 3D view while a model is selected. */
+.preview-float {
+	position: fixed;
+	left: 282px;
+	/* Above the viewport panel and the status bar (App sets --below-view to their height). */
+	bottom: calc(var(--below-view, 30px) + 6px);
+	width: 300px;
+	flex-direction: column;
+	gap: 4px;
+	padding: 6px;
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+	z-index: 5;
+	/* A long list of missing textures must not push the close button off the screen. */
+	max-height: calc(100vh - var(--below-view, 30px) - 60px);
+}
+.preview-float .preview {
+	height: 200px;
+	flex: none;
+}
+/* The model information and the missing textures scroll. The name, the close button, and the preview stay. */
+.preview-float .info {
+	min-height: 0;
+	overflow-y: auto;
+}
+.preview-float .row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.preview-float .name {
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+/* Recent projects: a small menu under the history button of the top bar. */
+.recent {
+	position: relative;
+}
+.recent summary {
+	list-style: none;
+	cursor: pointer;
+	padding: 4px 6px;
+	border-radius: 4px;
+}
+.recent summary::-webkit-details-marker {
+	display: none;
+}
+.recent .menu {
+	position: absolute;
+	top: 100%;
+	left: 0;
+	z-index: 20;
+	display: flex;
+	flex-direction: column;
+	min-width: 220px;
+	padding: 4px;
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.recent .menu button {
+	text-align: left;
+	background: none;
+	border: none;
+	color: var(--text);
+	padding: 4px 8px;
+	cursor: pointer;
+}
+.recent .menu button:hover {
+	background: var(--accent);
+	color: #fff;
+}
+.vpanel {
+	background: var(--panel);
+	border-top: 1px solid var(--border);
+}
+.vpanel .vhead .muted {
+	margin-left: 6px;
+}
+.vpanel .vhead {
+	background: none;
+	border: none;
+	color: var(--muted);
+	padding: 2px 10px;
+	cursor: pointer;
+}
+.vpanel .ribbon {
+	border-bottom: none;
+}
+.status .model-name {
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 0 6px;
+	user-select: text;
+}
+.layers .model-row {
+	padding-left: 22px;
+}
+.layers .model-row {
+	cursor: pointer;
+}
+.layers .model-scroll {
+	max-height: 320px;
+	overflow-y: auto;
+	flex-shrink: 0;
+}
+.shapes .list .row.shape-row {
+	padding-left: 28px;
+	cursor: pointer;
+}
+.shapes .offmap {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 6px;
+}
+
+/* Floating status bar at the top of the view: the last message in one line, or the log (latest first). */
+.status-float {
+	position: absolute;
+	top: 8px;
+	left: 50%;
+	transform: translateX(-50%);
+	width: min(720px, calc(100% - 340px));
+	z-index: 6;
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 16px;
+	padding: 2px 4px 2px 12px;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+	font-size: 12px;
+}
+.status-float.open {
+	border-radius: 8px;
+}
+.status-float .row {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.status-float .text {
+	flex: 1;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+.status-float .log {
+	max-height: 40vh;
+	overflow-y: auto;
+	padding: 4px 4px 6px 0;
+	white-space: pre-wrap;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+/* The app is not a web page: no text selection, except in fields and in the messages. */
+body {
+	user-select: none;
+	-webkit-user-select: none;
+}
+input, textarea, select, .selectable, .report {
+	user-select: text;
+	-webkit-user-select: text;
+}
+/* Config tab: the labels of the names and the airports over the 3D view (see configview.ts). */
+.config-labels {
+	position: absolute;
+	inset: 0;
+	overflow: hidden;
+	pointer-events: none;
+}
+.config-label {
+	position: absolute;
+	left: 0;
+	top: 0;
+	margin: -26px 0 0 8px;
+	padding: 1px 5px;
+	font-size: 12px;
+	white-space: nowrap;
+	color: #fff;
+	background: rgba(0, 0, 0, 0.55);
+	border-left: 3px solid var(--c);
+	border-radius: 2px;
+	will-change: transform;
+}
+.config-label span {
+	margin-left: 5px;
+	font-size: 10px;
+	opacity: 0.7;
+}
+.config-label.small {
+	margin: -20px 0 0 6px;
+	font-size: 10px;
+	padding: 0 3px;
+}
+.config-label.on {
+	background: rgba(0, 0, 0, 0.8);
+	outline: 1px solid #fff;
+}
+.panel input.wide {
+	width: 100%;
+	box-sizing: border-box;
+}
+.rstack input.short-text {
+	width: 110px;
+}
+/* Compact steps of the ribbon (see Ribbon in ui.tsx). Each step adds to the steps before it. */
+.ribbon.fit1 {
+	padding: 3px 2px 2px;
+}
+.ribbon.fit1 .rgroup {
+	padding: 0 3px;
+}
+.ribbon.fit1 button.rb {
+	min-width: 40px;
+	padding: 4px 3px;
+}
+.ribbon.fit1 button.sb {
+	padding: 1px 3px;
+}
+.ribbon.fit1 .rcol input[type="range"] {
+	width: 72px;
+}
+.ribbon.fit2 button.rb {
+	min-width: 30px;
+	justify-content: center;
+}
+.ribbon.fit2 button.rb span, .ribbon.fit3 button.sb span {
+	display: none;
+}
+.ribbon.fit3 .rcol input[type="range"] {
+	width: 56px;
+}
+/* An icon-only small button does not stretch to the width of the fields in its stack. */
+.ribbon.fit3 .rstack > button.sb {
+	align-self: flex-start;
+}
+.ribbon.fit4 .rcap {
+	display: none;
+}
+.ribbon.fit4 .rgroup {
+	padding: 0 2px;
+}
+.panel .point-row input[type="number"] {
+	width: 90px;
+}
+.panel .point-row.on {
+	background: var(--raised);
+}
+.list.issues li {
+	white-space: normal;
+}
+.list.issues li.error i {
+	color: var(--error);
+}
+.warn-text {
+	color: var(--error);
+}
+.dialog.config-diff {
+	width: min(1100px, calc(100vw - 32px));
+}
+.config-diff .diff {
+	tab-size: 4;
+	font-family: Consolas, "Courier New", monospace;
+	font-size: 12px;
+	max-height: 60vh;
+	overflow: auto;
+	border: 1px solid var(--border);
+	background: var(--bg);
+}
+.config-diff .hunk + .hunk {
+	border-top: 1px dashed var(--border);
+}
+.config-diff .dl {
+	display: flex;
+	white-space: pre;
+}
+.config-diff .ln {
+	width: 44px;
+	flex: none;
+	text-align: right;
+	padding-right: 6px;
+	color: var(--muted);
+}
+.config-diff .dadd {
+	background: rgba(60, 180, 90, 0.22);
+}
+.config-diff .ddel {
+	background: rgba(220, 70, 70, 0.22);
+}
+/* Config tab: long class names and paths stay inside the property panel. */
+.side.props select {
+	max-width: 100%;
+	min-width: 0;
+}
+.side.props .selectable, .side.props .muted, .side.props div {
+	overflow-wrap: anywhere;
+}
+.panel .clutter-row select {
+	flex: 1 1 0;
+	width: 0;
+	text-overflow: ellipsis;
+}
+.panel .clutter-row input[type="number"] {
+	width: 64px;
+	flex: none;
+}
+.panel .clutter-row button {
+	flex: none;
+}
+/* Settings tab: a page on the view, with the pages of the settings at the left. */
+button.tab.settings-tab {
+	margin-left: 4px;
+	padding: 4px 10px;
+}
+.settings-page {
+	position: absolute;
+	inset: 0;
+	/* Above the view tools (the same 5, later in the page), below the messages (6) and the job card (9). */
+	z-index: 5;
+	display: grid;
+	grid-template-columns: 180px 1fr;
+	background: var(--bg);
+}
+.settings-nav {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 12px 8px;
+	background: var(--panel);
+	border-right: 1px solid var(--border);
+}
+.settings-nav button {
+	text-align: left;
+	background: transparent;
+	border-color: transparent;
+}
+.settings-nav button.on {
+	background: var(--on);
+}
+.settings-body {
+	overflow: auto;
+	padding: 16px 24px;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	max-width: 980px;
+}
+.settings-head {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+}
+.settings-find {
+	flex: 1;
+	background: var(--input);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 4px 6px;
+}
+.settings-warn {
+	color: var(--error);
+}
+.settings-group {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 8px 12px;
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+}
+.settings-group-head {
+	display: flex;
+	gap: 8px;
+	align-items: baseline;
+	padding-bottom: 4px;
+}
+.key-row {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+	min-height: 26px;
+}
+.key-row .key-label {
+	flex: 1;
+}
+.key-row .key-where {
+	width: 70px;
+}
+.key-row .key-input {
+	width: 240px;
+}
+.key-slot-box {
+	display: flex;
+	align-items: center;
+	width: 150px;
+}
+button.key-slot {
+	width: 124px;
+	font-family: Consolas, monospace;
+	padding: 2px 6px;
+}
+button.key-slot.on {
+	border-color: var(--accent);
+	background: var(--on);
+}
+button.key-slot.bad {
+	border-color: var(--error);
+	color: var(--error);
+}
+.key-question {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+	padding: 4px 0 6px 12px;
+	color: var(--muted);
+}
+.key-sheet {
+	position: fixed;
+	inset: 0;
+	z-index: 30;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: rgba(0, 0, 0, 0.45);
+}
+.key-sheet-card {
+	background: var(--panel);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	padding: 12px 16px;
+	width: min(1200px, calc(100vw - 48px));
+	max-height: calc(100vh - 48px);
+	overflow: auto;
+	box-shadow: 0 4px 24px rgba(0, 0, 0, 0.4);
+}
+.key-sheet-cols {
+	columns: 3 320px;
+	column-gap: 24px;
+}
+.key-sheet-group {
+	break-inside: avoid;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	margin-bottom: 12px;
+}
+.key-sheet-row {
+	display: grid;
+	grid-template-columns: 130px 1fr;
+	gap: 8px;
+}
+.key-sheet-group.wide .key-sheet-row {
+	grid-template-columns: 150px 1fr;
+}
+.key-sheet-row kbd {
+	font-family: Consolas, monospace;
+	color: var(--accent);
+}
+.key-sheet-group.wide kbd {
+	font-family: inherit;
+}
+.set-row {
+	display: grid;
+	grid-template-columns: 1fr 300px 24px;
+	gap: 12px;
+	align-items: center;
+	padding: 6px 0;
+	border-top: 1px solid var(--border);
+}
+.settings-group-head + .set-row {
+	border-top: none;
+}
+.set-name {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.set-control {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+}
+.set-num {
+	display: flex;
+	gap: 4px;
+	align-items: center;
+}
+.set-num input, .set-short {
+	width: 80px;
+}
+.set-path {
+	width: 160px;
+}
+.set-list {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 120px;
+	overflow: auto;
+	font-size: 12px;
+}
+.settings-body input:not([type="checkbox"]), .settings-body select {
+	background: var(--input);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+	padding: 4px 6px;
+}
+.set-bad {
+	color: var(--error);
+}

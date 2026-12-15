@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Terrain Tool</title>
+</head>
+<body>
+<div id="root"></div>
+<script>
+	// Errors before React starts (a module that does not load) or outside React give a white window. Show them in the window.
+	function showError(msg) {
+		var d = document.getElementById("start-error") || document.body.appendChild(Object.assign(document.createElement("pre"), { id: "start-error" }));
+		d.style.cssText = "position:fixed;left:0;right:0;bottom:0;max-height:50%;overflow:auto;margin:0;padding:12px;background:#300;color:#fdd;font:12px monospace;white-space:pre-wrap;z-index:99999";
+		if (!d.textContent) d.textContent = "Click this panel to close it.\n\n";
+		d.style.cursor = "pointer";
+		d.onclick = function () { d.remove(); };
+		d.textContent += msg + "\n\n";
+	}
+	// Capture: a script that does not load gives its error event on the script element, not on the window.
+	window.addEventListener("error", function (e) {
+		if (e.target && e.target !== window && e.target.src) return showError("Could not load " + e.target.src);
+		showError("Error: " + (e.error && e.error.stack ? e.error.stack : e.message + " (" + e.filename + ":" + e.lineno + ")"));
+	}, true);
+	window.addEventListener("unhandledrejection", function (e) {
+		showError("Unhandled: " + (e.reason && e.reason.stack ? e.reason.stack : String(e.reason)));
+	});
+</script>
+<script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

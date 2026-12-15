@@ -1,0 +1,252 @@
+// Model browser: scan the model folders, search the object database, and show one model in the preview.
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "./ui";
+import { open } from "@tauri-apps/plugin-dialog";
+import { dirExists, scanModels, texturesChanged } from "./data";
+import { newFolders, workRoot } from "./mapfiles";
+import { buildTree, modelKinds, treeRows, type Catalog, type Kind } from "./modeltree";
+import vanilla from "./vanilla.json";
+import { ModelLibrary, type Model } from "./models";
+import { Preview } from "./preview";
+import { keyText } from "./keys";
+
+const ROOTS_KEY = "terrainTool.modelRoots";
+// Show only this many models, so that the list stays fast.
+const LIST_MAX = 500;
+
+// The folders are kept for the next start as one text, separated with ";".
+export function savedRoots(): string[] {
+	try {
+		return (localStorage.getItem(ROOTS_KEY) ?? "").split(";").filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
+function saveRoots(roots: string[]) {
+	try {
+		localStorage.setItem(ROOTS_KEY, roots.join(";"));
+	} catch {
+		// The folders are then not kept for the next start.
+	}
+}
+
+// onPlace gets the model of a plain click: the Objects tab places it with the next click in the 3D view.
+// Click selection of a list: a click selects one item, Ctrl+click adds or removes one, Shift+click selects the range from the last clicked item.
+export function pickClick(list: string[], sel: string[], last: string | undefined, k: string, e: { ctrlKey: boolean; shiftKey: boolean; metaKey?: boolean }): string[] {
+	if (e.shiftKey && last && list.includes(last)) {
+		const [a, b] = [list.indexOf(last), list.indexOf(k)].sort((x, y) => x - y);
+		return [...new Set([...sel, ...list.slice(a, b + 1)])];
+	}
+	if (e.ctrlKey || e.metaKey) return sel.includes(k) ? sel.filter((x) => x !== k) : [...sel, k];
+	return [k];
+}
+
+// onShow gets the name of the model in the preview (the last clicked model: placement uses it).
+// onPick gets the selected models (Shift or Ctrl+click), for the recipe of the fill and the brushes.
+// scanRequest: folders from a project file. The panel uses and scans them when they are not the same as its folders.
+// onScan gets true when a scan starts and false when it ends (after onLibrary).
+// mapRoots: the mod folders of the map files (see mapfiles.ts). The scan reads them too, but they are not kept with the folders of
+// the user (not for the next start, not in the project file): they come from the map files of the open project.
+export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, scanRequest, mapRoots = [] }: { onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; scanRequest?: string[]; mapRoots?: string[] }) {
+	const canvas = useRef<HTMLCanvasElement>(null);
+	const preview = useRef<Preview>(null);
+	const library = useRef(new ModelLibrary());
+	// The preview has its own library: the textures of the 3D view library keep no pixels after their upload (see ModelLibrary.upload).
+	const previewLib = useRef(new ModelLibrary());
+	const [roots, setRoots] = useState(savedRoots);
+	// The folders of the user and of the map files for the scan that runs (refs: a scan can start from an older render).
+	const rootsRef = useRef(roots);
+	const mapRef = useRef<string[]>([]);
+	const extra = newFolders(mapRoots, roots);
+	const scanList = () => [...rootsRef.current, ...newFolders(mapRef.current, rootsRef.current)];
+	// One scan at a time: a request during a scan runs after it (a full scan when one of the requests was full).
+	const running = useRef(false);
+	const again = useRef<boolean | null>(null);
+	const [keys, setKeys] = useState<string[]>([]);
+	// Game path of each key, and the catalog of the mod folders (see modeltree.ts).
+	const [paths, setPaths] = useState<string[]>([]);
+	const [mods, setMods] = useState<Catalog>({ cats: {}, subs: {}, entries: [] });
+	// The open branches of the tree.
+	const [openIds, setOpenIds] = useState(new Set<string>());
+	const [dups, setDups] = useState<[string, string[]][]>([]);
+	const [textures, setTextures] = useState(0);
+	const [search, setSearch] = useState("");
+	// Kind filter (see modelKinds): all, trees, bushes, or rocks.
+	const [kind, setKind] = useState<"" | Kind>("");
+	const [busy, setBusy] = useState(false);
+	const [model, setModel] = useState<Model>();
+	const [picked, setPicked] = useState<string[]>([]);
+	const [error, setError] = useState("");
+	// The floating preview closes with its ✕ and opens again with the next model click.
+	const [closed, setClosed] = useState(false);
+	// Scan the kept folders at the start. At the first start (no folders kept yet), use P:\a3 (the extracted game data) when it exists.
+	useEffect(() => {
+		if (!enabled) return;
+		let first = false;
+		try {
+			first = localStorage.getItem(ROOTS_KEY) === null;
+		} catch {
+			// No storage: not the first start.
+		}
+		if (first) dirExists(`${workRoot()}a3`).then((ok) => void (ok && scan([`${workRoot()}a3`])), () => {});
+		else if (roots.length) scan(roots);
+	}, []);
+	useEffect(() => {
+		if (enabled && scanRequest && scanRequest.join(";").toLowerCase() !== roots.join(";").toLowerCase()) scan(scanRequest);
+	}, [scanRequest]);
+	// Scan again when the mod folders of the map change the folder list (for example another project or another map config.cpp).
+	const mapKey = mapRoots.join(";").toLowerCase();
+	useEffect(() => {
+		const before = scanList().join(";").toLowerCase();
+		mapRef.current = mapRoots;
+		if (enabled && scanList().join(";").toLowerCase() !== before) scan(null);
+	}, [mapKey]);
+	useEffect(() => {
+		preview.current = new Preview(canvas.current!);
+		// Test hook for scripts in a browser without Tauri.
+		Object.assign(window, { terrainPreview: preview.current });
+	}, []);
+	const tree = useMemo(() => buildTree(keys, paths, [mods, vanilla as Catalog]), [keys, paths, mods]);
+	const kinds = useMemo(() => modelKinds(keys, paths, [mods, vanilla as Catalog]), [keys, paths, mods]);
+	useEffect(() => onKinds?.(kinds), [kinds]);
+	const view = useMemo(() => treeRows(tree, openIds, (l) => !kind || kinds.get(l.key) === kind, search, LIST_MAX), [tree, openIds, search, kind, kinds]);
+	// The shown models in their order, for Shift+click (a model with more than one class is there one time).
+	const found = useMemo(() => [...new Set(view.leaves.map((l) => l.key))], [view]);
+	const toggle = (id: string) => setOpenIds((o) => {
+		const n = new Set(o);
+		if (!n.delete(id)) n.add(id);
+		return n;
+	});
+	// Keep the folders of the user (null: no change) and scan them with the mod folders of the map. A scan with no folders gives an
+	// empty database. The scan lists only the folders that changed after the last scan (the scan cache of the core). `full` lists
+	// all folders again.
+	const scan = async (list: string[] | null, full = false) => {
+		if (list) {
+			rootsRef.current = list;
+			setRoots(list);
+			saveRoots(list);
+		}
+		if (running.current) {
+			again.current = (again.current ?? false) || full;
+			return;
+		}
+		running.current = true;
+		onScan?.(true);
+		setBusy(true);
+		setError("");
+		try {
+			for (let f = full; ; ) {
+				const r = await scanModels(scanList(), f);
+				// A request came during the scan (for example the folders of a project that opens): scan again first. The views get only
+				// the library of the last scan, so the objects do not load two times.
+				if (again.current !== null) {
+					f = again.current;
+					again.current = null;
+					continue;
+				}
+				// A new library for each scan, so that the 3D view loads the models again, and the textures that changed on the disk.
+				const changed = new Set(await texturesChanged());
+				library.current = new ModelLibrary(library.current, changed);
+				const oldPreview = previewLib.current;
+				previewLib.current = new ModelLibrary(oldPreview, changed);
+				oldPreview.dispose();
+				setKeys(r.keys);
+				onKeys?.(r.keys, r.catalog);
+				setPaths(r.paths);
+				setMods(r.catalog);
+				setError(r.notes.length ? `Configs: ${r.notes.slice(0, 5).join("; ")}${r.notes.length > 5 ? ` (and ${r.notes.length - 5} more)` : ""}` : "");
+				setDups(r.duplicates);
+				setTextures(r.textures);
+				onLibrary(library.current);
+				break;
+			}
+		} catch (e) {
+			setError(String(e));
+		} finally {
+			running.current = false;
+			setBusy(false);
+			onScan?.(false);
+		}
+	};
+	const addFolders = async () => {
+		const f = await open({ title: "Select model folders", directory: true, multiple: true });
+		const add = (Array.isArray(f) ? f : f ? [f] : []).filter((x) => !roots.some((r) => r.toLowerCase() === x.toLowerCase()));
+		if (add.length) scan([...roots, ...add]);
+	};
+	const click = (key: string, e: { ctrlKey: boolean; shiftKey: boolean; metaKey: boolean }) => {
+		const p = pickClick(found, picked, model?.name, key, e);
+		setPicked(p);
+		onPick?.(p);
+		show(key);
+		// A plain click starts the placement (as in 3DEN). Ctrl and Shift select more models.
+		if (!e.ctrlKey && !e.shiftKey && !e.metaKey) onPlace(key);
+	};
+	const show = async (key: string) => {
+		const m = await previewLib.current.model(key);
+		setModel(m);
+		setClosed(false);
+		onShow?.(key);
+		preview.current!.show(m);
+	};
+	return (
+		<div className="panel">
+			<details className="folders" open={!roots.length}>
+				<summary>Model folders ({roots.length + extra.length}), {keys.length} models{busy ? ", scanning..." : ""}</summary>
+				{roots.map((r) => (
+					<div key={r} className="row">
+						<span className="name" title={r}>{r}</span>
+						<button disabled={busy} title="Remove this folder" onClick={() => scan(roots.filter((x) => x !== r))}>✕</button>
+					</div>
+				))}
+				{extra.map((r) => (
+					<div key={r} className="row" title={`${r}\nA mod folder of the map files (Map tab): the folder with the config.cpp of the map config, the WRP, the layers, or the roads. Only for this project: the tool does not keep it with your folders.`}>
+						<span className="name"><span className="muted">(from config)</span> {r}</span>
+					</div>
+				))}
+				<div className="row">
+					<button disabled={!enabled || busy} onClick={addFolders} title="Add folders. The tool scans them now, and at each start it scans the folders that changed."><Icon name="folder-add-line" /> Add folder</button>
+					<button disabled={!enabled || busy || !(roots.length + extra.length)} onClick={() => scan(roots, true)} title="Scan all folders again, and load the models and the changed textures again. The usual scan (at each start) reads only the folders that changed. Use this when a new model does not show, or after a change of a model or a texture."><Icon name="refresh-line" /> {busy ? "Scanning..." : "Rescan"}</button>
+				</div>
+				<div className="muted" title={dups.length ? `File names in more than one folder:\n${dups.slice(0, 30).map(([k, files]) => `${k}: ${files.join(", ")}`).join("\n")}${dups.length > 30 ? `\n(and ${dups.length - 30} more)` : ""}` : undefined}>
+					{keys.length} models, {textures} textures{dups.length ? `, ${dups.length} file names in more than one folder (the list shows each file)` : ""}
+				</div>
+			</details>
+			{error && <div className="error">{error}</div>}
+			<input placeholder="Search model name" value={search} onChange={(e) => setSearch(e.target.value)} />
+			<div className="row pages" role="radiogroup" aria-label="Model kind">
+				{([["", "All"], ["tree", "Trees"], ["bush", "Bushes"], ["rock", "Rocks"]] as const).map(([k, label]) => (
+					<button key={k} role="radio" aria-checked={kind === k} className={kind === k ? "on" : ""} onClick={() => setKind(k)} title={k ? `Only the ${label.toLowerCase()}: the map type of the model (P3D) or the editor subcategory of its class` : "All models"}>{label}</button>
+				))}
+			</div>
+			<ul className="list tree" title="Source, category, subcategory, then the objects (display name, class name, and model). Click shows a model. Ctrl+click and Shift+click select more models (object fill, settlement). The search finds display names, class names, and model names.">
+				{view.rows.map((row, i) =>
+					row.branch ? (
+						<li key={row.branch.id} className="branch" style={{ paddingLeft: 4 + row.depth * 12 }} onClick={() => toggle(row.branch!.id)}>
+							<Icon name={row.open ? "arrow-down-s-line" : "arrow-right-s-line"} /> {row.branch.label} <span className="muted">({row.count})</span>
+						</li>
+					) : (
+						<li key={`${row.leaf!.cls}|${row.leaf!.key}|${i}`} className={model?.name === row.leaf!.key ? "active" : picked.includes(row.leaf!.key) ? "picked" : ""} style={{ paddingLeft: 16 + row.depth * 12 }} onClick={(e) => click(row.leaf!.key, e)} title={`${row.leaf!.name}\n${row.leaf!.cls || "no class"}\n${row.leaf!.key}`}>
+							{row.leaf!.name} {row.leaf!.cls && <span className="muted">{row.leaf!.cls}</span>}
+						</li>
+					),
+				)}
+				{view.more && <li className="muted">More than {LIST_MAX} models: type more of the name.</li>}
+			</ul>
+			<div className="preview-float" style={{ display: model && !closed ? "flex" : "none" }}>
+				<div className="row">
+					<b className="name" title={model?.name}>{model?.name.split(/[\\/]/).pop()!.replace(/\.p3d$/i, "")}</b>
+					<button className="icon" title="Close the preview (the next model click opens it again)" onClick={() => setClosed(true)}><Icon name="close-line" /></button>
+				</div>
+				<canvas ref={canvas} className="preview" />
+			{model && !model.error && !model.empty && <div className="muted">Objects tab: click in the view to place it (Shift+click: place more). {keyText("tool.turn")} or Alt+wheel turns it, {keyText("tool.cancel")} stops.</div>}
+			{model && (
+				<div className="muted info">
+					{model.error ? <span className="error">{model.error}</span> : model.empty ? "No visual LOD. The model shows nothing." : `${model.triangles} triangles, ${model.materials.length} textures`}
+					{model.missing.map((t) => <div key={t} className="error">Missing: {t}</div>)}
+				</div>
+			)}
+			</div>
+		</div>
+	);
+}
