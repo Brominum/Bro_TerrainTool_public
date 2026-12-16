@@ -5,7 +5,8 @@
 //! user can delete the glTF folder at any time: the tool exports the models again when it needs them. The .gltf keeps the model path
 //! in `asset.extras["bi:source"]`. In memory, the tool packs the two files into GLB: `p3d` reads GLB bytes as an ODOL file.
 //! The export has the least detailed visual LOD and the special LODs (geometry, memory, land contact, roadway, paths). It has no
-//! clip flags ("On surface") and no proxies. The export flips z (glTF is right-handed). The reader flips z back, so that the mesh is
+//! proxies and no clip flags for each vertex: `extras["bi:surfaceSnap"]` (mesh, node, or asset) is true when the LOD is "On surface".
+//! Older exports do not have it, and their decals stay flat. The export flips z (glTF is right-handed). The reader flips z back, so that the mesh is
 //! in the same model space as the ODOL reader gives.
 use crate::p3d::{Mesh, Odol};
 use serde_json::Value;
@@ -237,8 +238,8 @@ fn ints(j: &Value, bin: &[u8], i: &Value) -> Result<Vec<u32>, String> {
 /// the tool. Primitives with the same positions share their vertices.
 pub fn lod(b: &[u8], o: &Odol, lod: usize) -> Result<Mesh, String> {
 	let (j, bin) = parse(b)?;
-	let node = o.ranges.get(lod).ok_or("glTF: no such LOD")?.0;
-	let mesh = &j["meshes"][j["nodes"][node]["mesh"].as_u64().ok_or("glTF: the node has no mesh")? as usize];
+	let node = &j["nodes"][o.ranges.get(lod).ok_or("glTF: no such LOD")?.0];
+	let mesh = &j["meshes"][node["mesh"].as_u64().ok_or("glTF: the node has no mesh")? as usize];
 	let mut m = Mesh::default();
 	let mut bases: Vec<(u64, u32)> = Vec::new();
 	let mut has_uv1 = false;
@@ -286,6 +287,11 @@ pub fn lod(b: &[u8], o: &Odol, lod: usize) -> Result<Mesh, String> {
 	}
 	if !has_uv1 {
 		m.uv1.clear();
+	}
+	// shortcut: one flag for all vertices of the LOD, as the export gives it. A LOD with only some "On surface" points snaps all of them.
+	let snap = |v: &Value| v["extras"]["bi:surfaceSnap"].as_bool() == Some(true);
+	if snap(mesh) || snap(node) || snap(&j["asset"]) {
+		m.clip = vec![crate::p3d::CLIP_LAND_ON; m.positions.len()];
 	}
 	let extras = &mesh["extras"];
 	m.properties = extras["bi:properties"]
@@ -336,7 +342,7 @@ mod tests {
 			"bufferViews": [view(0, 36), view(36, 36), view(72, 24), view(96, 36), view(132, 24), view(156, 6)],
 			"accessors": [acc(0, "VEC3", 3, 5126), acc(1, "VEC3", 3, 5126), acc(2, "VEC2", 3, 5126), acc(3, "VEC3", 3, 5126), acc(4, "VEC3", 2, 5126), acc(5, "SCALAR", 3, 5123)],
 			"meshes": [
-				{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 5, "material": 0, "mode": 4}]},
+				{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 5, "material": 0, "mode": 4}], "extras": {"bi:surfaceSnap": true}},
 				{"primitives": [{"attributes": {"POSITION": 3}, "indices": 5, "material": 1, "mode": 4}],
 					"extras": {"bi:properties": {"placement": "slopelandcontact", "map": "house"}, "bi:namedSelections": [{"name": "door_1", "points": [1, 2]}]}},
 				{"primitives": [{"attributes": {"POSITION": 4}, "mode": 0}]}
@@ -364,11 +370,13 @@ mod tests {
 		assert_eq!(v.normals[0], [0.0, 0.0, 1.0]);
 		assert_eq!(v.uvs[1], [1.0, 0.0]);
 		assert!(v.uv1.is_empty());
+		assert_eq!(v.clip, vec![crate::p3d::CLIP_LAND_ON; 3]);
 		assert_eq!((v.groups[0].texture.as_str(), v.groups[0].material.as_str()), ("a3\\x\\data\\house_co.paa", "a3\\x\\data\\house.rvmat"));
 		assert_eq!(v.groups[0].indices, vec![0, 1, 2]);
 		let g = lod(&b, &o, 1).unwrap();
 		assert_eq!((g.groups[0].texture.as_str(), g.groups[0].material.as_str()), ("", ""));
 		assert_eq!(g.selections, vec![("door_1".to_string(), vec![1, 2])]);
+		assert!(g.clip.is_empty());
 		assert!(g.properties.contains(&("map".to_string(), "house".to_string())));
 		assert_eq!(lod(&b, &o, 2).unwrap().positions.len(), 2);
 		// The p3d functions read the GLB as an ODOL model, with no reader for binarized files.
