@@ -494,10 +494,16 @@ export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onErro
 // Read SHP files into shapes (one undo step). The group of each shape is the file name. `replace`: the shapes of the same group go
 // first (for a new import of the same file). Returns a note for each file and the first new shape ID.
 export async function importShpFiles(se: ShapeEditor, terrain: Terrain | undefined, list: string[], replace = false): Promise<{ notes: string[]; first: number }> {
-	const [xll, yll] = [terrain?.xll ?? 0, terrain?.yll ?? 0];
 	const read = await Promise.all(list.map(async (f) => ({ f, r: await shpRead(f) })));
 	// Without road types, look for a RoadsLib.cfg next to the SHP files.
 	if (!se.roads.size) await se.loadRoads(list[0].replace(/[^\\/]*$/, "RoadsLib.cfg")).catch(() => {});
+	return addShapeFiles(se, terrain, read, replace);
+}
+
+// Put the shapes of read shape files (SHP, or the shape layers of a TB project) into the shapes (one undo step). The group of a shape
+// is the file name without .shp.
+export async function addShapeFiles(se: ShapeEditor, terrain: Terrain | undefined, read: { f: string; r: { kind: ShpKind; shapes: ShpShape[] } }[], replace = false): Promise<{ notes: string[]; first: number }> {
+	const [xll, yll] = [terrain?.xll ?? 0, terrain?.yll ?? 0];
 	const notes: string[] = [];
 	const first = se.shapes.reduce((m, x) => Math.max(m, x.id), 0) + 1;
 	await se.edit((all) => {

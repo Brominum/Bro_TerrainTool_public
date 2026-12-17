@@ -282,7 +282,7 @@ export class FenceTool {
 		const ed = this.ed;
 		const st = ed.store;
 		const name = this.name;
-		if (ed.lib && (await ed.lib.model(name)).error) throw `The model ${name} is not in the model folders. Pick a fence model in the model list.`;
+		if (ed.lib && (await ed.lib.model(name)).error) throw `The model ${name} is not in the asset folders. Pick a fence model in the model list.`;
 		const { length, xLong } = piece;
 		const model = st.modelId(name);
 		const off = await ed.offset(model);

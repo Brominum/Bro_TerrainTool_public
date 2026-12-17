@@ -15,6 +15,7 @@ export interface ProjectFile {
 	files: { mask: boolean; satellite: boolean; heights: boolean };
 	// Older project files: the layers.cfg path (now in mapFiles).
 	layersCfg?: string;
+	// The asset folders of this project only (not the folders for all projects). Older files have all folders.
 	modelRoots: string[];
 	models: string[];
 	// The model offset that the transforms of each model use (model ID: offset). See Editor.used.

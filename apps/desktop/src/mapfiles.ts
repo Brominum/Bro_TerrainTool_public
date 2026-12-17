@@ -131,10 +131,14 @@ export function checkMapFiles(r: Resolved, cfg: MapConfig | undefined, tiles?: s
 // bro_map_wrp, and bro_map_layers): for each map path, its folder and the folders above it, nearest first. Not the drive
 // root, and not the vanilla data in P:\a3 (the model folders usually have it).
 export function folderChains(r: Resolved): string[][] {
-	const dirs = [dirOf(r.files.config), dirOf(r.files.wrp), dirOf(r.files.layersCfg), r.files.layersDir, r.files.roadsDir, dirOf(r.files.satout)];
+	return chains([dirOf(r.files.config), dirOf(r.files.wrp), dirOf(r.files.layersCfg), r.files.layersDir, r.files.roadsDir, dirOf(r.files.satout)]);
+}
+
+// For each folder (not empty, not in P:\a3): the folder and the folders above it, nearest first, without the drive root.
+function chains(dirs: string[]): string[][] {
 	const out: string[][] = [];
 	for (const d of dirs) {
-		if (!d || /^[a-z]:[\\/]+a3([\\/]|$)/i.test(d)) continue;
+		if (!d || isVanilla(d)) continue;
 		const chain: string[] = [];
 		for (let p = trim(d); /^[a-z]:[\\/]+[^\\/]/i.test(p); p = dirOf(p)) {
 			chain.push(p);
@@ -143,6 +147,36 @@ export function folderChains(r: Resolved): string[][] {
 		out.push(chain);
 	}
 	return out;
+}
+
+const isVanilla = (p: string) => /^[a-z]:[\\/]+a3([\\/]|$)/i.test(trim(p));
+
+// The folders to look for the mod folders of models (disk paths): one chain for each model folder (see folderChains). `vanilla`:
+// a model is in P:\a3 (the vanilla data has no config.cpp at its root, so the caller adds P:\a3 itself).
+export function modelChains(files: string[]): { chains: string[][]; vanilla: boolean } {
+	const dirs = new Map<string, string>();
+	for (const f of files) dirs.set(dirOf(f).toLowerCase(), dirOf(f));
+	return { chains: chains([...dirs.values()]), vanilla: files.some(isVanilla) };
+}
+
+// The config.cpp files that can be the map config.cpp, nearest first: for each folder and the folders above it, its config.cpp, the
+// folder with the name of the map frame (`frame`), and the folder without _layers, _wrp, or _data at the end (a split map:
+// bro_map_layers gives bro_map).
+export function configCandidates(dirs: string[], frame: string): string[] {
+	const out = new Map<string, string>();
+	const add = (d: string) => {
+		const c = joinPath(d, "config.cpp");
+		if (!out.has(c.toLowerCase())) out.set(c.toLowerCase(), c);
+	};
+	for (const c of chains(dirs)) {
+		for (const d of c) {
+			add(d);
+			if (frame) add(joinPath(d, frame));
+			const m = /^(.+)_(layers|wrp|data)$/i.exec(nameOf(d));
+			if (m) add(joinPath(dirOf(d), m[1]));
+		}
+	}
+	return [...out.values()];
 }
 
 // The mod folders of the map: in each chain, the nearest folder with a config.cpp. `hasConfig`: the folders with a config.cpp.

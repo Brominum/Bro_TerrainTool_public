@@ -5,7 +5,7 @@
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { basePoint, groundRect, grow, hits, tops, under, worldBox, type ClearTest, type Placed, type Tops } from "./clearbox";
-import { buildingInfo, modelMapTypes, undoDropped, type BuildingInfo, type FillResult, type Mission } from "./data";
+import { buildingInfo, modelMapTypes, undoDropped, type BuildingInfo, type FillResult, type Mission, type TbLayers } from "./data";
 import { hideBit, inHide, missionTransform } from "./mission";
 import { kit, snapMove, snapWorld } from "./snaps";
 import type { ModelLibrary } from "./models";
@@ -689,6 +689,32 @@ export class Editor {
 		this.activeLayer = layer;
 		this.commit(changes);
 		return { errors, corner, relative };
+	}
+
+	// Use the object layers of a TB project (see loadTbLayers) as a new store: one layer for each TB layer, with its visible and locked
+	// state. They are text layers (relative z, TB corner), as an object text import: a new scan moves the objects to the new model
+	// offsets (see migrateOffsets).
+	async setTbLayers(tb: TbLayers, corner: [number, number]) {
+		const st = new ObjectStore();
+		const ids = tb.models.map((n) => st.modelId(n));
+		const offs = await Promise.all(tb.models.map(async (n) => (this.lib ? (await this.lib.model(n)).offset : [0, 0, 0])));
+		const g = (x: number, y: number) => this.ground(x, y);
+		const v = tb.values;
+		st.resize(tb.model.length);
+		let i = 0;
+		for (const l of tb.layers) {
+			const k = st.addLayer(l.name);
+			Object.assign(st.layers[k], { visible: l.visible, locked: l.locked, textMode: "relative", textCorner: corner });
+			for (const end = i + l.count; i < end; i++) {
+				const o = i * 7;
+				const m = tb.model[i];
+				st.t.set(fromText(fromTb({ x: v[o], y: v[o + 1], yaw: v[o + 2], pitch: v[o + 3], roll: v[o + 4], scale: v[o + 5], z: v[o + 6] }), offs[m], 0, 0, true, g), i * 12);
+				st.model[i] = ids[m];
+				st.layer[i] = k;
+			}
+		}
+		await this.setStore(st);
+		ids.forEach((m, k) => this.used.set(m, offs[k]));
 	}
 
 	// Import an Eden mission as one undo step: first delete the map objects that its Hide Terrain Objects modules hide (`hide`), then

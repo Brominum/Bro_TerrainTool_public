@@ -284,13 +284,15 @@ async fn mask_counts(state: State<'_, MaskState>) -> Result<Vec<u64>, String> {
 }
 
 /// Write a new layers.cfg (see layers_cfg::write).
-#[tauri::command]
+// A command without async runs on the main thread. A slow disk or a lock on the main thread stops the keyboard and mouse input of the
+// window (the key releases come late, and the camera keeps its move). Thus each command with file access or a lock is async.
+#[tauri::command(async)]
 fn layers_cfg_write(path: String, layers: Vec<layers_cfg::NewLayer>) -> Result<(), String> {
 	write_atomic(Path::new(&path), layers_cfg::write(&layers)?.as_bytes())
 }
 
 /// The vanilla ground materials in the model folders, for a new layers.cfg (see Db::vanilla_layer_materials).
-#[tauri::command]
+#[tauri::command(async)]
 fn vanilla_layer_materials(models: State<'_, Models>) -> Vec<String> {
 	models.0.lock().unwrap_or_else(PoisonError::into_inner).vanilla_layer_materials()
 }
@@ -315,7 +317,7 @@ async fn undo_dropped(mask: State<'_, MaskState>, sat: State<'_, SatState>, terr
 
 /// The undo memory limits in MB (Settings tab) of the satellite image, the mask, and the heights. The images that open next take them,
 /// and the open images too: the new limit applies at their next change.
-#[tauri::command]
+#[tauri::command(async)]
 fn set_undo_limits(sat_mb: usize, mask_mb: usize, heights_mb: usize, mask: State<'_, MaskState>, sat: State<'_, SatState>, terrain: State<'_, TerrainState>) {
 	let bytes = |mb: usize| mb.max(1) << 20;
 	tilestore::set_undo_limit(3, bytes(sat_mb));
@@ -333,7 +335,7 @@ fn set_undo_limits(sat_mb: usize, mask_mb: usize, heights_mb: usize, mask: State
 }
 
 /// True when the open mask has changes (undo steps). `mask_build` replaces them.
-#[tauri::command]
+#[tauri::command(async)]
 fn mask_edited(state: State<'_, MaskState>) -> bool {
 	state.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| m.can_undo())
 }
@@ -715,7 +717,7 @@ fn job_done(app: &tauri::AppHandle) {
 
 /// Close the open map: the heights, the stamp, the Blend reference, the source mask image, layers.cfg, the mask, the satellite image, and the save versions. The model folders stay.
 /// The window loads the UI again after this ("New map": as a new start).
-#[tauri::command]
+#[tauri::command(async)]
 fn reset_state(terrain: State<'_, TerrainState>, input: State<'_, MaskInput>, mask: State<'_, MaskState>, sat: State<'_, SatState>, shade: State<'_, ShadeState>, blend: State<'_, BlendState>, saved: State<'_, Saved>) {
 	*shade.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
 	*blend.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -729,7 +731,7 @@ fn reset_state(terrain: State<'_, TerrainState>, input: State<'_, MaskInput>, ma
 }
 
 /// For each path: the file or folder exists.
-#[tauri::command]
+#[tauri::command(async)]
 fn paths_exist(paths: Vec<String>) -> Vec<bool> {
 	paths.iter().map(|p| Path::new(p).exists()).collect()
 }
@@ -940,7 +942,7 @@ async fn shade_apply(shade: State<'_, ShadeState>, mask: State<'_, MaskState>, s
 }
 
 /// Clear the shade layer. The result is the area of the preview to show again.
-#[tauri::command]
+#[tauri::command(async)]
 fn shade_clear(shade: State<'_, ShadeState>) -> Option<Rect> {
 	shade.0.lock().unwrap_or_else(PoisonError::into_inner).take().and_then(|s| s.shown())
 }
@@ -1657,7 +1659,7 @@ fn set_gltf(binarize: String, folder: String) {
 
 
 /// The game folder of the satellite tiles in the tile RVMAT files of a layers folder (see rvmat::tile_folder). None: no tile RVMAT.
-#[tauri::command]
+#[tauri::command(async)]
 fn layers_game_folder(dir: String) -> Option<String> {
 	rvmat::tile_folder(std::path::Path::new(&dir))
 }
@@ -1725,7 +1727,7 @@ async fn result_part(offset: usize, len: usize, big: State<'_, BigResult>) -> Re
 struct Project {
 	#[serde(flatten)]
 	tv4p: alb::Tv4p,
-	/// The exported WRP (`<WRP folder>\<name>.wrp`), when the file exists.
+	/// The exported WRP (`<WRP folder>\<map frame name>.wrp`, else `<WRP folder>\<project name>.wrp`), when the file exists.
 	wrp: Option<String>,
 }
 
@@ -1734,9 +1736,106 @@ struct Project {
 async fn open_tv4p(path: String) -> Result<Project, String> {
 	tauri::async_runtime::spawn_blocking(move || {
 		let tv4p = alb::tv4p(&std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?;
-		let wrp = std::path::Path::new(&tv4p.wrp_folder).join(format!("{}.wrp", tv4p.name));
-		let wrp = wrp.is_file().then(|| wrp.display().to_string());
+		let wrp = [&tv4p.frame_name, &tv4p.name].into_iter().filter(|n| !n.is_empty()).map(|n| Path::new(&tv4p.wrp_folder).join(format!("{n}.wrp"))).find(|w| w.is_file()).map(|w| w.display().to_string());
 		Ok(Project { tv4p, wrp })
+	})
+	.await
+	.map_err(|e| e.to_string())?
+}
+
+/// An object layer of a TB project (see `open_tb_layers`).
+#[derive(serde::Serialize)]
+struct TbLayer {
+	name: String,
+	visible: bool,
+	locked: bool,
+	count: usize,
+}
+
+/// The object layers and the shape layers of a TB project (see `open_tb_layers`).
+#[derive(serde::Serialize)]
+struct TbLayers {
+	layers: Vec<TbLayer>,
+	models: Vec<String>,
+	/// Objects with a template that no library has. They are not sent.
+	unknown: usize,
+	/// The template libraries that were read.
+	libs: Vec<String>,
+	shapes: Vec<alb::Tv4s>,
+	/// The files that did not read, with the error.
+	errors: Vec<String>,
+}
+
+/// Read the object layers (`<name>.Layers\*.tv4l`) and the shape layers (`<name>.Shapes\*.tv4s`) of a TB project. The model of an
+/// object comes from the template libraries of the project, then from the libraries in `templates` (for example P:\TemplateLibs).
+/// The objects of the layers are in the large result (see `BigResult`), in the order of the layers: 7 f32 for each object (x and y in
+/// map meters, from the corner `xll`, `yll`, then yaw, pitch, roll, scale, z of TB), then one u32 model index for each object.
+#[tauri::command]
+async fn open_tb_layers(path: String, templates: String, xll: f64, yll: f64, big: State<'_, BigResult>) -> Result<TbLayers, String> {
+	let out = big.0.clone();
+	tauri::async_runtime::spawn_blocking(move || {
+		let project = Path::new(&path);
+		let tv4p = alb::tv4p(&std::fs::read(project).map_err(|e| format!("{path}: {e}"))?)?;
+		let (dir, stem) = (project.parent().unwrap_or(Path::new("")), project.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+		// The files of a folder of the project (or an absolute folder) with this extension, in name order.
+		let files = |sub: String, ext: &str| -> Vec<PathBuf> {
+			let mut v: Vec<PathBuf> = std::fs::read_dir(dir.join(sub)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))).collect();
+			v.sort();
+			v
+		};
+		let mut errors = Vec::new();
+		// The libraries of the project first: a template in a project library and in `templates` is the one of the project.
+		let mut libs = Vec::new();
+		let mut hashes = HashMap::new();
+		for lib in tv4p.libs.iter().map(|l| dir.join(l)).chain(files(templates, "tml")) {
+			match std::fs::read(&lib) {
+				Ok(b) => {
+					for (h, m) in alb::tml(&String::from_utf8_lossy(&b)) {
+						hashes.entry(h).or_insert(m);
+					}
+					libs.push(lib.display().to_string());
+				}
+				Err(e) => errors.push(format!("{}: {e}", lib.display())),
+			}
+		}
+		let (mut layers, mut models, mut index, mut unknown) = (Vec::new(), Vec::new(), HashMap::new(), 0);
+		let (mut values, mut model) = (Vec::new(), Vec::new());
+		for f in files(format!("{stem}.Layers"), "tv4l") {
+			let l = match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| alb::tv4l(&b)) {
+				Ok(l) => l,
+				Err(e) => {
+					errors.push(format!("{}: {e}", f.display()));
+					continue;
+				}
+			};
+			let mut count = 0;
+			for o in &l.objects {
+				let Some(m) = hashes.get(&o.hash) else {
+					unknown += 1;
+					continue;
+				};
+				let k = *index.entry(m.clone()).or_insert_with(|| {
+					models.push(m.clone());
+					models.len() - 1
+				});
+				for v in [(o.x - xll) as f32, (o.y - yll) as f32, o.yaw, o.pitch, o.roll, o.scale, o.z] {
+					values.extend(v.to_le_bytes());
+				}
+				model.extend((k as u32).to_le_bytes());
+				count += 1;
+			}
+			layers.push(TbLayer { name: l.name, visible: l.visible, locked: l.locked, count });
+		}
+		let mut shapes = Vec::new();
+		for f in files(format!("{stem}.Shapes"), "tv4s") {
+			match std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| alb::tv4s(&b)) {
+				Ok(s) => shapes.push(s),
+				Err(e) => errors.push(format!("{}: {e}", f.display())),
+			}
+		}
+		values.extend(model);
+		*out.lock().unwrap_or_else(PoisonError::into_inner) = values;
+		Ok(TbLayers { layers, models, unknown, libs, shapes, errors })
 	})
 	.await
 	.map_err(|e| e.to_string())?
@@ -2055,7 +2154,7 @@ async fn texture(path: String, models: State<'_, Models>, times: State<'_, Textu
 
 /// The game paths of the loaded textures whose file changed since the load: a new time of change, another file (after a scan), or no
 /// file. The next call does not give them again.
-#[tauri::command]
+#[tauri::command(async)]
 fn textures_changed(models: State<'_, Models>, times: State<'_, TextureTimes>) -> Vec<String> {
 	let db = models.0.lock().unwrap_or_else(PoisonError::into_inner);
 	let mut t = times.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2127,6 +2226,7 @@ fn main() {
 			open_wrp,
 			result_part,
 			open_tv4p,
+			open_tb_layers,
 			scan_models,
 			model_mesh,
 			building_info,

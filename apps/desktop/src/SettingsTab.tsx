@@ -5,7 +5,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { capabilities, dirExists, readText, writeText } from "./data";
-import { savedRoots } from "./ModelPanel";
 import { DEFAULTS, LIMITS, SHADOW_SIZES, isDefault, resetSettings, setSetting, setting, useSettings, type Settings } from "./settings";
 import { ACTIONS, MOUSE, SCOPES, SLOTS, actionOf, allConflicts, chordName, chordOf, codeName, conflicts, isChanged, isModifier, keysOf, keyText, resetKeys, setKeys, useKeys, type Action } from "./keys";
 import { Icon, inTauri } from "./ui";
@@ -235,7 +234,7 @@ function WorkDriveRow() {
 		setText(setting("workDrive"));
 	};
 	return (
-		<Row name="Work drive" k="workDrive" help="The drive whose root is the game root (Arma 3 Tools: Mount the Project Drive). The game paths of models, textures, and map files start at its root. Type the drive letter, for example P. After a change, scan the model folders again.">
+		<Row name="Work drive" k="workDrive" help="The drive whose root is the game root (Arma 3 Tools: Mount the Project Drive). The game paths of models, textures, and map files start at its root. Type the drive letter, for example P. After a change, scan the asset folders again.">
 			<input className="set-short" value={text} onChange={(e) => setText(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
 			{found !== null && <span className={found ? "muted" : "set-bad"}>{found ? "Found" : "Not found"}</span>}
 		</Row>
@@ -260,7 +259,6 @@ function PathRow({ k, name, help, folder }: { k: "binarizeExe" | "gltfFolder"; n
 }
 
 function PathsSection() {
-	const roots = savedRoots();
 	// The glTF settings show only when the tool reads binarized models from the glTF export (see capabilities).
 	const [binarized, setBinarized] = useState(true);
 	useEffect(() => void capabilities().then((c) => setBinarized(c.binarized)), []);
@@ -268,9 +266,6 @@ function PathsSection() {
 		<>
 			<Group name="Folders">
 				<WorkDriveRow />
-				<Row name="Model folders" help="The folders that the model list scans. To change them, use the model list (Objects tab, Models). A project file also keeps the model folders of the project.">
-					<div className="set-list">{roots.length ? roots.map((r) => <span key={r} className="selectable">{r}</span>) : <span className="muted">No model folders</span>}</div>
-				</Row>
 			</Group>
 			{!binarized && (
 				<Group name="Binarized models">
@@ -408,7 +403,7 @@ function MaintenanceSection({ app }: { app: AppLink }) {
 		location.reload();
 	});
 	const clearAll = () => run(async () => {
-		if (!(await confirmed("Remove all saved settings of this PC: the keys, the settings, the theme, the panels, the model folders, and the draw distance? The recent list stays. The tool starts again: the open project closes."))) return;
+		if (!(await confirmed("Remove all saved settings of this PC: the keys, the settings, the theme, the panels, the asset folders, and the draw distance? The recent list stays. The tool starts again: the open project closes."))) return;
 		if (!(await app.mayDiscard())) return;
 		clearData();
 		location.reload();
@@ -427,7 +422,7 @@ function MaintenanceSection({ app }: { app: AppLink }) {
 				<Row name="Default settings" help="The default values for the General, Paths, View, Performance, and Editing pages. The keys stay.">
 					<button onClick={async () => (await confirmed("Set the settings (not the keys) to their default values?")) && resetSettings()}><Icon name="arrow-go-back-line" /> Default settings</button>
 				</Row>
-				<Row name="Remove all saved settings" help="As a new installation: the keys, the settings, the theme, the panels, the model folders, and the draw distance go. The tool starts again.">
+				<Row name="Remove all saved settings" help="As a new installation: the keys, the settings, the theme, the panels, the asset folders, and the draw distance go. The tool starts again.">
 					<button onClick={clearAll}><Icon name="delete-bin-line" /> Remove all</button>
 				</Row>
 			</Group>

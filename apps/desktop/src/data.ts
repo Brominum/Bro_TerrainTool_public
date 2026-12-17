@@ -57,7 +57,7 @@ export const loadWrp = async (path: string) => {
 	const terrain = parseAsc(await resultRange(4, n));
 	return { terrain, objects: parseObjects(await resultRange(4 + n, total - 4 - n)) };
 };
-// Bytes of the large result of the last command that keeps one in the core (open_wrp), in parts of PART bytes.
+// Bytes of the large result of the last command that keeps one in the core (open_wrp, open_tb_layers), in parts of PART bytes.
 async function resultRange(offset: number, len: number): Promise<ArrayBuffer> {
 	const out = new Uint8Array(len);
 	for (let i = 0; i < len; i += PART) out.set(new Uint8Array(await invoke<ArrayBuffer>("result_part", { offset: offset + i, len: Math.min(PART, len - i) })), i);
@@ -184,6 +184,8 @@ export const loadMaterial = (path: string) => invoke<Material>("material", { pat
 // A Terrain Builder project: settings and the paths of the imported files. See alb::Tv4p in the core library.
 export interface Project {
 	name: string;
+	// Name of the map frame (often the world class of the map).
+	frameName: string;
 	mapFrame: number[];
 	wrpFolder: string;
 	layersCfg: string;
@@ -194,11 +196,33 @@ export interface Project {
 	heightmap: string;
 	satellite: string;
 	mask: string;
+	// Template libraries (.tml), relative to the project folder.
+	libs: string[];
 	// The exported WRP, when the file exists.
 	wrp: string | null;
 }
 
 export const loadProject = (path: string) => invoke<Project>("open_tv4p", { path });
+// The object layers and the shape layers of a TB project (see open_tb_layers in main.rs). `values`: 7 for each object (x and y in map
+// meters, yaw, pitch, roll, scale, and z of TB), `model`: the index in `models` of each object. The objects are in the order of `layers`.
+export interface TbLayers {
+	layers: { name: string; visible: boolean; locked: boolean; count: number }[];
+	models: string[];
+	// Objects with a template that no library has (not in `values`).
+	unknown: number;
+	libs: string[];
+	shapes: { name: string; shapes: [ShpKind, ShpShape][] }[];
+	errors: string[];
+	values: Float32Array;
+	model: Uint32Array;
+}
+export const loadTbLayers = async (path: string, templates: string, xll: number, yll: number): Promise<TbLayers> => {
+	const r = await invoke<Omit<TbLayers, "values" | "model">>("open_tb_layers", { path, templates, xll, yll });
+	const n = r.layers.reduce((a, l) => a + l.count, 0);
+	if (!n) return { ...r, values: new Float32Array(), model: new Uint32Array() };
+	const b = await resultRange(0, n * 32);
+	return { ...r, values: new Float32Array(b, 0, n * 7), model: new Uint32Array(b, n * 28, n) };
+};
 export const readText = (path: string) => invoke<string>("read_text", { path });
 export const writeText = (path: string, text: string) => invoke<void>("write_text", { path, text });
 // Layer mask of the mask painter. A pixel value is an index in `colors`. 255 is outside the image.

@@ -90,7 +90,8 @@ impl R<'_> {
 		Ok(match t {
 			0x01 => (Node::Char(self.take(o, 1)?[0]), o + 1),
 			0x05 => (Node::Int(self.u32(o)? as i32 as i64), o + 4),
-			0x06 | 0x07 => (Node::Int(self.u32(o)? as i64), o + 4),
+			// 0x08: a color (ARGB), verified in the shape layers (.tv4s) of a TB project.
+			0x06 | 0x07 | 0x08 => (Node::Int(self.u32(o)? as i64), o + 4),
 			0x09 => (Node::Bool(self.take(o, 1)?[0] != 0), o + 1),
 			0x0a => (Node::Float(f32::from_le_bytes(self.take(o, 4)?.try_into().unwrap()) as f64), o + 4),
 			0x14 => (Node::Float(f64::from_le_bytes(self.take(o, 8)?.try_into().unwrap())), o + 8),
@@ -164,6 +165,8 @@ pub fn read(b: &[u8]) -> Result<Node, String> {
 #[serde(rename_all = "camelCase")]
 pub struct Tv4p {
 	pub name: String,
+	/// Name of the map frame (often the world class of the map, for example `bro_msi`).
+	pub frame_name: String,
 	/// Map frame: x min, y min, x max, y max (TB coordinates, with the TB offset).
 	pub map_frame: Vec<f64>,
 	/// Folder for the WRP export, for example `p:\bromine\bro_msi`.
@@ -180,6 +183,8 @@ pub struct Tv4p {
 	pub heightmap: String,
 	pub satellite: String,
 	pub mask: String,
+	/// Template libraries (`.tml`), relative to the project folder.
+	pub libs: Vec<String>,
 }
 
 /// Read the project settings and the imported files of a `.tv4p` file.
@@ -187,10 +192,12 @@ pub fn tv4p(b: &[u8]) -> Result<Tv4p, String> {
 	let root = read(b)?;
 	let mut p = Tv4p {
 		name: root.get("mname").and_then(Node::str).unwrap_or("").into(),
+		libs: root.get("libs").map(Node::fields).unwrap_or_default().iter().filter_map(|(_, v)| v.str().map(String::from)).collect(),
 		..Default::default()
 	};
 	let frame = root.get("objManager").and_then(|m| m.get("mapFrame")).and_then(|m| m.get("mframe")).and_then(|l| l.get("item"));
 	if let Some(f) = frame {
+		p.frame_name = f.get("name").and_then(Node::str).unwrap_or("").into();
 		if let Some(Node::Doubles(d)) = f.get("mpos") {
 			p.map_frame = d.clone();
 		}
@@ -219,4 +226,190 @@ pub fn tv4p(b: &[u8]) -> Result<Tv4p, String> {
 		*slot = file.to_string();
 	}
 	Ok(p)
+}
+
+/// One object of a TB object layer. x and y have the TB offset. The angles are in degrees, z is the height above the terrain.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TbObject {
+	/// The `Hash` of the template in the template library (see `tml`).
+	pub hash: i32,
+	pub x: f64,
+	pub y: f64,
+	pub yaw: f32,
+	pub pitch: f32,
+	pub roll: f32,
+	pub scale: f32,
+	pub z: f32,
+}
+
+/// An object layer of TB (`.tv4l`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Tv4l {
+	pub name: String,
+	pub visible: bool,
+	pub locked: bool,
+	pub objects: Vec<TbObject>,
+}
+
+/// Read an object layer of TB (`.tv4l`). The objects are in the field `tree` (see `tree`).
+pub fn tv4l(b: &[u8]) -> Result<Tv4l, String> {
+	let root = read(b)?;
+	let objects = match root.get("tree") {
+		// The raw list has its uint32 count first (see `R::value`).
+		Some(Node::Raw(r)) if r.len() >= 4 => tree(&r[4..])?,
+		_ => Vec::new(),
+	};
+	Ok(Tv4l {
+		name: root.get("mname").and_then(Node::str).unwrap_or("").into(),
+		visible: !matches!(root.get("mbVisible"), Some(Node::Bool(false))),
+		locked: matches!(root.get("mbLocked"), Some(Node::Bool(true))),
+		objects,
+	})
+}
+
+/// The object tree of a `.tv4l` layer: a quadtree in pre-order. Verified with the layers of a TB project (5,097,597 objects in
+/// 219 MB, the same count as `objectCount`, and the yaw and scale of the exported WRP).
+/// Node: byte type, 4 float64 (x min, y min, x max, y max), uint32 depth, uint32 color, then by type:
+/// 0x01 children: byte mask (bit i: child i), then the child nodes; 0xFF empty: one byte 0; 0x10 cells: byte mask, then the cells.
+/// Cell: 4 float64 (the area), uint32 color, int32, uint32 group count, then the groups.
+/// Group: uint32 object count, int32 template hash, then for each object: 2 float64 (x, y), 5 float32 (yaw, pitch, roll, scale, z),
+/// uint32 object ID.
+pub fn tree(t: &[u8]) -> Result<Vec<TbObject>, String> {
+	let get = |o: usize, n: usize| t.get(o..o + n).ok_or_else(|| format!("tv4l: the object tree ends at offset {o}"));
+	let u32_at = |o: usize| get(o, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+	let f32_at = |o: usize| get(o, 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+	let f64_at = |o: usize| get(o, 8).map(|b| f64::from_le_bytes(b.try_into().unwrap()));
+	let mut out = Vec::new();
+	// Stack of the nodes to read: true for a node, false for a cell. Children are pushed in reverse, so they are read in order.
+	let mut o = 0;
+	let mut todo = vec![true];
+	while let Some(is_node) = todo.pop() {
+		if !is_node {
+			let groups = u32_at(o + 40)?;
+			o += 44;
+			for _ in 0..groups {
+				let (n, hash) = (u32_at(o)?, u32_at(o + 4)? as i32);
+				o += 8;
+				for _ in 0..n {
+					out.push(TbObject { hash, x: f64_at(o)?, y: f64_at(o + 8)?, yaw: f32_at(o + 16)?, pitch: f32_at(o + 20)?, roll: f32_at(o + 24)?, scale: f32_at(o + 28)?, z: f32_at(o + 32)? });
+					o += 40;
+				}
+			}
+			continue;
+		}
+		let kind = get(o, 1)?[0];
+		o += 41;
+		match kind {
+			0x01 | 0x10 => {
+				let mask = get(o, 1)?[0];
+				o += 1;
+				todo.extend((0..4).rev().filter(|i| mask >> i & 1 == 1).map(|_| kind == 0x01));
+			}
+			0xff => o += 1,
+			k => return Err(format!("tv4l: node type 0x{k:02X} at tree offset {} is not known", o - 41)),
+		}
+	}
+	if o != t.len() {
+		return Err(format!("tv4l: the object tree ends at offset {o}, but it has {} bytes", t.len()));
+	}
+	Ok(out)
+}
+
+/// Template hash and model path of each template in a TB template library (`.tml`, XML).
+pub fn tml(text: &str) -> Vec<(i32, String)> {
+	text.split("<Template>")
+		.skip(1)
+		.filter_map(|t| {
+			let tag = |k: &str| t.split(&format!("<{k}>")).nth(1)?.split(&format!("</{k}>")).next().map(str::trim);
+			Some((tag("Hash")?.parse().ok()?, tag("File")?.to_string()))
+		})
+		.collect()
+}
+
+/// A shape layer of TB (`.tv4s`): its name and its areas, as shapefile shapes with their attributes.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Tv4s {
+	pub name: String,
+	pub shapes: Vec<(crate::shp::Kind, crate::shp::Shape)>,
+}
+
+/// Read a shape layer of TB (`.tv4s`). Verified with the 5 shape layers of a TB project, where all areas are `CPolylineArea`.
+/// shortcut: the area classes of polygons and points are a guess (a class name with "Polygon" or "Point"). Check them with a project that has them.
+pub fn tv4s(b: &[u8]) -> Result<Tv4s, String> {
+	use crate::shp::{Kind, Shape};
+	let root = read(b)?;
+	let mut shapes = Vec::new();
+	for (_, area) in root.get("mareas").map(Node::fields).unwrap_or_default() {
+		let Node::Obj(class, _, _) = area else { continue };
+		let kind = if class.contains("Polyline") {
+			Kind::Line
+		} else if class.contains("Polygon") {
+			Kind::Polygon
+		} else if class.contains("Point") {
+			Kind::Point
+		} else {
+			return Err(format!("tv4s: the area class {class} is not known"));
+		};
+		if matches!(area.get("mdeleted"), Some(Node::Bool(true))) {
+			continue;
+		}
+		let points = area.get("mpVertices").map(Node::fields).unwrap_or_default().iter().filter_map(|(_, v)| match v.get("center") {
+			Some(Node::Doubles(d)) if d.len() >= 2 => Some([d[0], d[1]]),
+			_ => None,
+		});
+		let props = area.get("mdata").and_then(|d| d.get("mrawData")).map(Node::fields).unwrap_or_default().iter().filter_map(|(_, pair)| {
+			let d = pair.get("data")?;
+			Some((d.get("mname")?.str()?.to_string(), d.get("mvalue")?.str()?.to_string()))
+		});
+		shapes.push((kind, Shape { parts: vec![points.collect()], props: props.collect() }));
+	}
+	Ok(Tv4s { name: root.get("mname").and_then(Node::str).unwrap_or("").into(), shapes })
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	// One tree with a root (child 0 only), a cell node (cell 1 only), and one cell with one group of two objects.
+	#[test]
+	fn reads_object_tree() {
+		let node = |kind: u8, extra: &[u8]| {
+			let mut b = vec![kind];
+			for v in [0.0f64, 0.0, 100.0, 100.0] {
+				b.extend(v.to_le_bytes());
+			}
+			b.extend([0u8; 8]);
+			b.extend(extra);
+			b
+		};
+		let mut t = node(0x01, &[0b0001]);
+		t.extend(node(0x10, &[0b0010]));
+		for v in [0.0f64, 0.0, 50.0, 50.0] {
+			t.extend(v.to_le_bytes());
+		}
+		t.extend([0u8; 8]);
+		t.extend(1u32.to_le_bytes());
+		t.extend(2u32.to_le_bytes());
+		t.extend((-5i32).to_le_bytes());
+		for (x, id) in [(200010.5f64, 7u32), (200020.25, 8)] {
+			t.extend(x.to_le_bytes());
+			t.extend(30.0f64.to_le_bytes());
+			for v in [90.0f32, 0.0, 0.0, 1.5, 0.25] {
+				t.extend(v.to_le_bytes());
+			}
+			t.extend(id.to_le_bytes());
+		}
+		let o = tree(&t).unwrap();
+		assert_eq!(o.len(), 2);
+		assert_eq!(o[1], TbObject { hash: -5, x: 200020.25, y: 30.0, yaw: 90.0, pitch: 0.0, roll: 0.0, scale: 1.5, z: 0.25 });
+		assert!(tree(&t[..t.len() - 1]).is_err());
+		// An empty node has one byte 0 after the node.
+		assert_eq!(tree(&node(0xff, &[0])).unwrap(), vec![]);
+	}
+
+	#[test]
+	fn reads_template_library() {
+		let t = "<Library>\n<Template>\n<Name>t_a</Name>\n<File>a3\\x\\t_a.p3d</File>\n<Hash>-1566923419</Hash>\n</Template>\n<Template><File>b.p3d</File></Template></Library>";
+		assert_eq!(tml(t), vec![(-1566923419, "a3\\x\\t_a.p3d".to_string())]);
+	}
 }

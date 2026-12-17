@@ -407,6 +407,39 @@ button.on {
 	gap: 8px;
 }
 /* Mask import: the remap and clean dialogs (MaskImport.tsx). */
+/* Rasters page of the Map tab (RasterPanel in TerrainTab.tsx): one block for each raster, as the raster list of TB. */
+.raster {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 6px 0;
+	border-bottom: 1px solid var(--border);
+}
+/* Asset folders dialog (ModelPanel.tsx): the path cell takes the free width and cuts long paths. */
+.dialog.asset-folders {
+	width: min(820px, calc(100vw - 32px));
+}
+.folder-table {
+	width: 100%;
+	border-collapse: collapse;
+}
+.folder-table td {
+	padding: 2px 4px;
+	white-space: nowrap;
+}
+.folder-table th {
+	text-align: left;
+	font-weight: normal;
+	color: var(--muted);
+	padding: 2px 4px;
+}
+.folder-table .center {
+	text-align: center;
+}
+.folder-table td.path-value {
+	width: 100%;
+	max-width: 0;
+}
 .dialog.remap {
 	width: min(820px, calc(100vw - 32px));
 }
@@ -838,16 +871,6 @@ details.section.models > .panel {
 .side.browser .panel.layers {
 	border-right: none;
 	overflow-y: auto;
-}
-details.folders > summary {
-	cursor: pointer;
-	color: var(--muted);
-	padding: 2px 0;
-}
-details.folders[open] {
-	display: flex;
-	flex-direction: column;
-	gap: 6px;
 }
 /* Model preview: a small window at the bottom left of the 3D view while a model is selected. */
 .preview-float {

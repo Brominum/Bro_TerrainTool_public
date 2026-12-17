@@ -1,5 +1,6 @@
 // Model browser: scan the model folders, search the object database, and show one model in the preview.
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Icon } from "./ui";
 import { open } from "@tauri-apps/plugin-dialog";
 import { dirExists, scanModels, texturesChanged } from "./data";
@@ -14,7 +15,8 @@ const ROOTS_KEY = "terrainTool.modelRoots";
 // Show only this many models, so that the list stays fast.
 const LIST_MAX = 500;
 
-// The folders are kept for the next start as one text, separated with ";".
+// The folders for all projects are kept for the next start as one text, separated with ";". The folders of one project are in its
+// project file.
 export function savedRoots(): string[] {
 	try {
 		return (localStorage.getItem(ROOTS_KEY) ?? "").split(";").filter(Boolean);
@@ -44,22 +46,29 @@ export function pickClick(list: string[], sel: string[], last: string | undefine
 
 // onShow gets the name of the model in the preview (the last clicked model: placement uses it).
 // onPick gets the selected models (Shift or Ctrl+click), for the recipe of the fill and the brushes.
-// scanRequest: folders from a project file. The panel uses and scans them when they are not the same as its folders.
+// projectRoots: the folders of the open project (in its project file). The panel scans them with the folders for all projects.
+// onProjectRoots gets the new project folders after a change in the asset folders dialog.
 // onScan gets true when a scan starts and false when it ends (after onLibrary).
 // mapRoots: the mod folders of the map files (see mapfiles.ts). The scan reads them too, but they are not kept with the folders of
 // the user (not for the next start, not in the project file): they come from the map files of the open project.
-export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, scanRequest, mapRoots = [] }: { onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; scanRequest?: string[]; mapRoots?: string[] }) {
+// foldersOpen shows the asset folders dialog. It shows also when the panel is hidden, so that the user can set the folders before a map opens.
+export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, projectRoots, onProjectRoots, mapRoots = [], foldersOpen, onCloseFolders }: { onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; projectRoots: string[]; onProjectRoots: (roots: string[]) => void; mapRoots?: string[]; foldersOpen: boolean; onCloseFolders: () => void }) {
 	const canvas = useRef<HTMLCanvasElement>(null);
 	const preview = useRef<Preview>(null);
 	const library = useRef(new ModelLibrary());
 	// The preview has its own library: the textures of the 3D view library keep no pixels after their upload (see ModelLibrary.upload).
 	const previewLib = useRef(new ModelLibrary());
 	const [roots, setRoots] = useState(savedRoots);
-	// The folders of the user and of the map files for the scan that runs (refs: a scan can start from an older render).
+	// The folders of the user, of the project, and of the map files for the scan that runs (refs: a scan can start from an older render).
 	const rootsRef = useRef(roots);
+	const projectRef = useRef(projectRoots);
 	const mapRef = useRef<string[]>([]);
-	const extra = newFolders(mapRoots, roots);
-	const scanList = () => [...rootsRef.current, ...newFolders(mapRef.current, rootsRef.current)];
+	const own = newFolders(projectRoots, roots);
+	const extra = newFolders(mapRoots, [...roots, ...own]);
+	const scanList = () => {
+		const p = newFolders(projectRef.current, rootsRef.current);
+		return [...rootsRef.current, ...p, ...newFolders(mapRef.current, [...rootsRef.current, ...p])];
+	};
 	// One scan at a time: a request during a scan runs after it (a full scan when one of the requests was full).
 	const running = useRef(false);
 	const again = useRef<boolean | null>(null);
@@ -92,16 +101,16 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 		if (first) dirExists(`${workRoot()}a3`).then((ok) => void (ok && scan([`${workRoot()}a3`])), () => {});
 		else if (roots.length) scan(roots);
 	}, []);
-	useEffect(() => {
-		if (enabled && scanRequest && scanRequest.join(";").toLowerCase() !== roots.join(";").toLowerCase()) scan(scanRequest);
-	}, [scanRequest]);
-	// Scan again when the mod folders of the map change the folder list (for example another project or another map config.cpp).
+	// Scan again when the project folders or the mod folders of the map change the folder list (for example another project or another
+	// map config.cpp).
+	const projectKey = projectRoots.join(";").toLowerCase();
 	const mapKey = mapRoots.join(";").toLowerCase();
 	useEffect(() => {
 		const before = scanList().join(";").toLowerCase();
+		projectRef.current = projectRoots;
 		mapRef.current = mapRoots;
 		if (enabled && scanList().join(";").toLowerCase() !== before) scan(null);
-	}, [mapKey]);
+	}, [projectKey, mapKey]);
 	useEffect(() => {
 		preview.current = new Preview(canvas.current!);
 		// Test hook for scripts in a browser without Tauri.
@@ -169,10 +178,16 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 			onScan?.(false);
 		}
 	};
+	// Set the folders for all projects and the project folders, then scan one time.
+	const setFolders = (all: string[], project: string[]) => {
+		projectRef.current = project;
+		onProjectRoots(project);
+		scan(all);
+	};
 	const addFolders = async () => {
-		const f = await open({ title: "Select model folders", directory: true, multiple: true });
-		const add = (Array.isArray(f) ? f : f ? [f] : []).filter((x) => !roots.some((r) => r.toLowerCase() === x.toLowerCase()));
-		if (add.length) scan([...roots, ...add]);
+		const f = await open({ title: "Select asset folders", directory: true, multiple: true });
+		const add = (Array.isArray(f) ? f : f ? [f] : []).filter((x) => ![...roots, ...projectRoots].some((r) => r.toLowerCase() === x.toLowerCase()));
+		if (add.length) setFolders([...roots, ...add], projectRoots);
 	};
 	const click = (key: string, e: { ctrlKey: boolean; shiftKey: boolean; metaKey: boolean }) => {
 		const p = pickClick(found, picked, model?.name, key, e);
@@ -191,27 +206,7 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 	};
 	return (
 		<div className="panel">
-			<details className="folders" open={!roots.length}>
-				<summary>Model folders ({roots.length + extra.length}), {keys.length} models{busy ? ", scanning..." : ""}</summary>
-				{roots.map((r) => (
-					<div key={r} className="row">
-						<span className="name" title={r}>{r}</span>
-						<button disabled={busy} title="Remove this folder" onClick={() => scan(roots.filter((x) => x !== r))}>✕</button>
-					</div>
-				))}
-				{extra.map((r) => (
-					<div key={r} className="row" title={`${r}\nA mod folder of the map files (Map tab): the folder with the config.cpp of the map config, the WRP, the layers, or the roads. Only for this project: the tool does not keep it with your folders.`}>
-						<span className="name"><span className="muted">(from config)</span> {r}</span>
-					</div>
-				))}
-				<div className="row">
-					<button disabled={!enabled || busy} onClick={addFolders} title="Add folders. The tool scans them now, and at each start it scans the folders that changed."><Icon name="folder-add-line" /> Add folder</button>
-					<button disabled={!enabled || busy || !(roots.length + extra.length)} onClick={() => scan(roots, true)} title="Scan all folders again, and load the models and the changed textures again. The usual scan (at each start) reads only the folders that changed. Use this when a new model does not show, or after a change of a model or a texture."><Icon name="refresh-line" /> {busy ? "Scanning..." : "Rescan"}</button>
-				</div>
-				<div className="muted" title={dups.length ? `File names in more than one folder:\n${dups.slice(0, 30).map(([k, files]) => `${k}: ${files.join(", ")}`).join("\n")}${dups.length > 30 ? `\n(and ${dups.length - 30} more)` : ""}` : undefined}>
-					{keys.length} models, {textures} textures{dups.length ? `, ${dups.length} file names in more than one folder (the list shows each file)` : ""}
-				</div>
-			</details>
+			<div className="muted">{keys.length} models, {textures} textures{busy ? ", scanning..." : ""}</div>
 			{error && <div className="error">{error}</div>}
 			<input placeholder="Search model name" value={search} onChange={(e) => setSearch(e.target.value)} />
 			<div className="row pages" role="radiogroup" aria-label="Model kind">
@@ -247,6 +242,47 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 				</div>
 			)}
 			</div>
+			{foldersOpen && createPortal(
+				<div className="dialog-back" onClick={onCloseFolders}>
+					<div className="dialog asset-folders" role="dialog" aria-label="Asset folders" onClick={(e) => e.stopPropagation()}>
+						<b>Asset folders</b>
+						<div className="muted">The folders that the tool scans for all assets: models (P3D), textures, materials (RVMAT), and configs. Add P:\a3 and the mod folders of all assets that the map uses, also the ground textures of layers.cfg. Always on: the tool always scans the folder. Always off: the project file keeps the folder. An import (TB project or WRP) adds the mod folders of its models to this project.</div>
+						<table className="folder-table">
+							<thead>
+								<tr><th>Folder</th><th title="On: the tool always scans the folder (all projects). Off: the project file keeps the folder, and the tool scans it only for this project.">Always</th><th /></tr>
+							</thead>
+							<tbody>
+								{[...roots.map((r) => [r, "all"] as const), ...own.map((r) => [r, "project"] as const)].map(([r, scope]) => (
+									<tr key={r}>
+										<td className="path-value selectable" title={r}>{r}</td>
+										<td className="center"><input type="checkbox" checked={scope === "all"} disabled={!enabled || busy} aria-label={`Always scan ${r}`} title="On: the tool always scans the folder (all projects). Off: the project file keeps the folder, and the tool scans it only for this project." onChange={(e) => (e.target.checked ? setFolders([...roots, r], projectRoots.filter((x) => x !== r)) : setFolders(roots.filter((x) => x !== r), [...projectRoots, r]))} /></td>
+										<td><button className="icon" disabled={!enabled || busy} title="Remove this folder" onClick={() => (scope === "all" ? setFolders(roots.filter((x) => x !== r), projectRoots) : setFolders(roots, projectRoots.filter((x) => x !== r)))}><Icon name="close-line" /></button></td>
+									</tr>
+								))}
+								{extra.map((r) => (
+									<tr key={r} title={`${r}\nA mod folder of the map files (Map tab): the folder with the config.cpp of the map config, the WRP, the layers, or the roads. Only for this project: the tool does not keep it with your folders.`}>
+										<td className="path-value">{r}</td>
+										<td className="muted center">Map files</td>
+										<td />
+									</tr>
+								))}
+								{!roots.length && !own.length && !extra.length && <tr><td className="muted">No asset folders</td></tr>}
+							</tbody>
+						</table>
+						<div className="muted" title={dups.length ? `File names in more than one folder:\n${dups.slice(0, 30).map(([k, files]) => `${k}: ${files.join(", ")}`).join("\n")}${dups.length > 30 ? `\n(and ${dups.length - 30} more)` : ""}` : undefined}>
+							{keys.length} models, {textures} textures{dups.length ? `, ${dups.length} file names in more than one folder (the model list shows each file)` : ""}{busy ? ", scanning..." : ""}
+						</div>
+						{error && <div className="warn">{error}</div>}
+						<div className="row">
+							<button disabled={!enabled || busy} onClick={addFolders} title="Add folders for all projects. The tool scans them now, and at each start it scans the folders that changed."><Icon name="folder-add-line" /> Add folder</button>
+							<button disabled={!enabled || busy || !(roots.length + own.length + extra.length)} onClick={() => scan(roots, true)} title="Scan all folders again, and load the models and the changed textures again. The usual scan (at each start) reads only the folders that changed. Use this when a new model does not show, or after a change of a model or a texture."><Icon name="refresh-line" /> {busy ? "Scanning..." : "Rescan"}</button>
+							<span className="spacer" />
+							<button onClick={onCloseFolders}>Close</button>
+						</div>
+					</div>
+				</div>,
+				document.body,
+			)}
 		</div>
 	);
 }

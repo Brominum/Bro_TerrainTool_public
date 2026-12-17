@@ -81,7 +81,7 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 				</Stack>
 				<RBtn icon="filter-3-line" label="By slope" disabled={!terrain || (none && slope.scope === "selection")} onClick={() => {
 					const n = ed.selectBySlope(Math.min(slope.min, slope.max), Math.max(slope.min, slope.max), slope.kind || null, slope.scope);
-					onMessage(n || !slope.kind || ed.kinds.size ? `${n.toLocaleString()} object(s) selected.` : "0 objects selected: the kinds come from the model scan. Scan the model folders (Models page) first.");
+					onMessage(n || !slope.kind || ed.kinds.size ? `${n.toLocaleString()} object(s) selected.` : "0 objects selected: the kinds come from the model scan. Scan the asset folders (Models page) first.");
 				}} title="Select the objects on terrain with a slope in the range, of one kind (trees, bushes, or rocks): in the selection, in the view, or on the map. For example, select the trees on steep ground, then Sink them (Edit) so that their roots do not stick out." />
 				<Stack>
 					<label title="The terrain slope under the object position, from to (degrees)">Slope ° {num(slope.min, (v) => setSlope({ ...slope, min: Math.max(0, Math.min(90, v)) }), 5, 0)} to {num(slope.max, (v) => setSlope({ ...slope, max: Math.max(0, Math.min(90, v)) }), 5, 0)}</label>

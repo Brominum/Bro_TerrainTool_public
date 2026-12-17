@@ -77,7 +77,7 @@ export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: {
 		<>
 			<b className="sub">Satellite blend</b>
 			<div className="muted">A staging layer: the ground texture of each mask layer over the satellite image, with an opacity and a blend mode for each layer. The views show it while Preview is on. The image does not change until you click Apply.</div>
-			{none && <div className="muted">No ground textures: set layers.cfg on the Map tab (Map files) and scan the model folders with the layer RVMAT files.</div>}
+			{none && <div className="muted">No ground textures: set layers.cfg on the Map tab (Map files) and scan the asset folders with the layer RVMAT files.</div>}
 			<label title="Show the blend over the satellite image in the 2D and 3D views. A change of a value shows at once."><input type="checkbox" checked={preview} disabled={none || !sat} onChange={(e) => setPreview(e.target.checked)} />Preview</label>
 			<label className="field-row" title="The opacity of the full blend, in percent">Opacity % {num(s.opacity, (v) => set({ opacity: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
 			<label className="field-row" title="One repeat of each ground texture covers this many meters on the satellite image (a large size gives the mean color with some variation)">Texture size m {num(s.size, (v) => set({ size: Math.max(1, v) }), 16, 1)}</label>

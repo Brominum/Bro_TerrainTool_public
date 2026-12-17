@@ -239,7 +239,7 @@ export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: b
 						</tbody>
 					</table>
 				)}
-				{!mats.length && <div className="muted">No vanilla materials: add P:\a3 to the model folders (Objects tab, Models), then scan.</div>}
+				{!mats.length && <div className="muted">No vanilla materials: add P:\a3 to the asset folders (Objects tab, Models), then scan.</div>}
 				<div className="row">
 					<button disabled={busy || !plan || rows.length !== plan.main.length} onClick={saveCfg} title="Write layers.cfg, change the colors of the mask image, then make the mask">Save</button>
 					<button disabled={busy} onClick={onCancel} title="Close the dialog. Nothing changes.">Cancel</button>

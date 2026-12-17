@@ -3,11 +3,11 @@
 // The project file saves all work.
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
-import { setGltf, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, newTerrain, heightDeformer, missionRead, heightExport, heightOffset, heightStampLoad, layerDetail, resetState, dirExists, loadAsc, loadProject, loadWrp, maskByHeight, maskExport, maskOutline, maskPolygons, satFromMask, maskOpen, maskBuild, satPaintMask, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, projectHeights, projectSave, projectSaved, readBytes, readText, satExport, satOpen, satRegion, satTexture, writeBytes, writeText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Mission, type Objects, type Project, type Terrain } from "./data";
+import { setGltf, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, newTerrain, heightDeformer, missionRead, heightExport, heightOffset, heightStampLoad, layerDetail, resetState, dirExists, loadAsc, loadProject, loadTbLayers, loadWrp, maskByHeight, maskExport, maskOutline, maskPolygons, satFromMask, maskOpen, maskBuild, satPaintMask, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, projectHeights, projectSave, projectSaved, readBytes, readText, satExport, satOpen, satRegion, satTexture, writeBytes, writeText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Mission, type Objects, type Project, type Terrain } from "./data";
 import { dataDir, join, storeFromBytes, storeToBytes, type ProjectFile } from "./project";
 import { HeightBrush, type TerrainTool } from "./heightbrush";
 import { Editor } from "./editor";
@@ -35,18 +35,18 @@ import { PathTool } from "./pathtool";
 import { PathPanel } from "./PathPanel";
 import { MapCheck } from "./MapCheck";
 import { ScatterBrush } from "./scatter";
-import { ShapesPanel } from "./ShapesPanel";
+import { addShapeFiles, ShapesPanel } from "./ShapesPanel";
 import { GameExport, defaultSettings, settingsOf, type GameSettings, type TileView } from "./GameExport";
 import { MapFilesPanel, pictureSources } from "./MapFilesPanel";
 import { expandIncludes } from "./cfginclude";
-import { checkMapFiles, folderChains, joinPath, modFolders, migrateMapFiles, resolveMapFiles, samePath, setPaths, type MapFiles } from "./mapfiles";
+import { checkMapFiles, configCandidates, diskPath, dirOf, folderChains, joinPath, modelChains, modFolders, migrateMapFiles, nameOf, newFolders, resolveMapFiles, samePath, setPaths, workDrive, workRoot, type MapFiles } from "./mapfiles";
 import type { FillSettings } from "./data";
 import { Viewer, type Cursor } from "./viewer";
 import { MaskView, type MaskCursor } from "./maskview";
 import { Paint3D } from "./paint3d";
 import { Btn, Icon, inTauri, num, Ribbon, Sep, STAGES, Tool, type Stage } from "./ui";
 import { DEFAULT_ENV, hhmm, type Environment } from "./env";
-import { BrushPanel, HeightPanel, MapRibbon, ProjectPanel, TerrainRibbon } from "./TerrainTab";
+import { BrushPanel, HeightPanel, MapRibbon, ProjectPanel, RasterPanel, TerrainRibbon } from "./TerrainTab";
 import { FencePanel, LayersPanel, RoadDecalPanel, ObjectsRibbon, ObjectProps, HistoryPanel, PopulateRibbon, MissionDialog, type MissionOptions, type ObjectPage } from "./ObjectsTab";
 import { ImprintPanel } from "./ImprintPanel";
 import { ObjectExport } from "./ObjectExport";
@@ -297,7 +297,27 @@ export function App() {
 		return ids;
 	};
 	const coreHeights = useRef(false);
-	const [scanRequest, setScanRequest] = useState<string[]>();
+	// The asset folders of the open project (its project file keeps them), and the open asset folders dialog.
+	const [projectRoots, setProjectRoots] = useState<string[]>([]);
+	const [foldersOpen, setFoldersOpen] = useState(false);
+	// Add the mod folders of imported models (the nearest folder with a config.cpp above each model, and P:\a3 for vanilla models) to
+	// the folders of this project, when the asset folders do not have them yet. Returns a line for the import message.
+	const addModelFolders = async (models: string[]) => {
+		const files = [...new Map(models.filter(Boolean).map((m) => [m.toLowerCase(), diskPath(m)])).values()];
+		const there = await pathsExist(files);
+		const { chains, vanilla } = modelChains(files.filter((_, i) => there[i]));
+		const dirs = [...new Set(chains.flat())];
+		const ok = await pathsExist(dirs.map((d) => joinPath(d, "config.cpp")));
+		const has = new Set(dirs.filter((_, i) => ok[i]));
+		const found = [...(vanilla ? [`${workRoot()}a3`] : []), ...modFolders(chains, (d) => has.has(d))];
+		const add = newFolders(found, [...savedRoots(), ...projectRoots, ...mapMods]);
+		if (add.length) {
+			setProjectRoots((r) => [...r, ...add]);
+			opened.current++;
+		}
+		const missing = there.filter((x) => !x).length;
+		return `Asset folders: ${add.length ? `added to this project: ${add.join(", ")}` : "no new folders"}${missing ? `. ${missing.toLocaleString()} models are not on the work drive ${workDrive()} (unpack their mods to see them)` : ""}`;
+	};
 	const changes = () => (editor.current?.version ?? 0) + (maskView.current?.version ?? 0) + opened.current;
 	const [mask, setMask] = useState<MaskInfo>();
 	// Mask import in two parts: the source mask image and layers.cfg. Both stay in the core until the next load (see mask_src.rs).
@@ -653,22 +673,26 @@ export function App() {
 			setBusy("");
 		}
 	};
-	// A heightmap from the core (ASC, WRP, TB project, or project file).
-	const useTerrain = (t: Terrain) => {
+	// The files of the heightmap and the satellite image, for the Rasters page of the Map tab.
+	const [heightSrc, setHeightSrc] = useState("");
+	const [satSrc, setSatSrc] = useState("");
+	// A heightmap from the core (ASC, WRP, TB project, or project file). `src`: its file, or what made it.
+	const useTerrain = (t: Terrain, src: string) => {
 		viewer.current!.setTerrain(t);
 		setTerrain(t);
+		setHeightSrc(src);
 		coreHeights.current = true;
 		opened.current++;
 	};
 	// A Terragen file (.ter) has no map position. It gets the TB corner 200000, 0.
-	const openAsc = () => run("Loading heightmap", [{ name: "Heightmap (ASC, Terragen)", extensions: ["asc", "ter"] }], async (p) => useTerrain(await loadAsc(p)));
+	const openAsc = () => run("Loading heightmap", [{ name: "Heightmap (ASC, Terragen)", extensions: ["asc", "ter"] }], async (p) => useTerrain(await loadAsc(p), p));
 	const createMap = async () => {
 		if (terrain && !(await ask("Replace the open heightmap with a new flat map?", { title: "New map", kind: "warning" }))) return;
 		setBusy("Making the map");
 		setError("");
 		try {
 			const m = newMap;
-			useTerrain(await newTerrain(m.cells, m.cells, m.cell, m.x, m.y, m.height));
+			useTerrain(await newTerrain(m.cells, m.cells, m.cell, m.x, m.y, m.height), "New flat map");
 		} catch (e) {
 			fail(e);
 		} finally {
@@ -728,7 +752,7 @@ export function App() {
 			if (o.deformer) parts.push(await applyDeformer(path));
 			const r = await editor.current!.importMission(m, missionName(path), o, classMap.current);
 			if (o.hide) parts.push(`Hide Terrain Objects modules: ${r.hidden.toLocaleString()} map objects deleted`);
-			if (r.untyped) parts.push(`${r.untyped.toLocaleString()} map objects in the module areas stay: their model is not in the model folders or has no map type`);
+			if (r.untyped) parts.push(`${r.untyped.toLocaleString()} map objects in the module areas stay: their model is not in the asset folders or has no map type`);
 			if (o.objects) parts.push(`${r.added.toLocaleString()} objects in ${r.layers} layers`);
 			if (r.unknown.length) parts.push(`${r.unknown.length} classes are not in the model list (${r.unknown.slice(0, 5).join(", ")}${r.unknown.length > 5 ? ", ..." : ""}). Their objects get the model after a model scan of their mod folder`);
 			setError(`${parts.join(". ")}.`);
@@ -771,7 +795,7 @@ export function App() {
 			format: "terrain-tool-project",
 			version: 1,
 			files: { mask: !!mask, satellite: !!sat, heights: coreHeights.current },
-			modelRoots: savedRoots(),
+			modelRoots: projectRoots,
 			models: st.models,
 			offsets: Object.fromEntries(ed.used),
 			layers: st.layers,
@@ -852,7 +876,8 @@ export function App() {
 			const p = JSON.parse(new TextDecoder().decode(await readBytes(path))) as ProjectFile;
 			if (p.format !== "terrain-tool-project") throw `${path} is not a Terrain Tool project`;
 			// The scan of the model folders of the project runs while the images load.
-			if (p.modelRoots?.length) setScanRequest(p.modelRoots);
+			// An older project file has all asset folders: the folders for all projects are not project folders.
+			setProjectRoots((p.modelRoots ?? []).filter((r) => !savedRoots().some((g) => samePath(g, r))));
 			const dir = dataDir(path);
 			// The time of each step goes into the log, for reports of a slow load.
 			const times: string[] = [];
@@ -867,7 +892,7 @@ export function App() {
 			// results in the same order as before. The empty catch stops a report of an error that a later await gives again.
 			const objectBytes = Promise.all([readBytes(join(dir, "objects.bin")), readBytes(join(dir, "objects_raw.txt"))]);
 			objectBytes.catch(() => {});
-			if (p.files.heights) useTerrain(await projectHeights(dir));
+			if (p.files.heights) useTerrain(await projectHeights(dir), path);
 			step("Heights");
 			if (p.files.satellite) await loadSat(join(dir, "satellite.png"));
 			step("satellite");
@@ -875,7 +900,7 @@ export function App() {
 			setMapSet(files);
 			triedCfg.current = triedRoads.current = "";
 			if (p.files.mask) {
-				let cfg = await layersCfgOf(files);
+				let cfg = await mapPathOf(files);
 				let info: MaskInfo | undefined;
 				for (;;) {
 					try {
@@ -890,11 +915,7 @@ export function App() {
 						setMapSet((m) => ({ ...m, layersCfg: c }));
 					}
 				}
-				cfgPath.current = cfg;
-				setMaskSrc({ path: join(dir, "mask.png"), width: info.width, height: info.height });
-				setCfgInfo({ colors: info.colors, names: info.names, warnings: info.warnings });
-				setMask(info);
-				maskView.current!.setMask(info);
+				useMask(join(dir, "mask.png"), cfg, info);
 			}
 			step("mask");
 			const [bin, raw] = await objectBytes;
@@ -1097,6 +1118,7 @@ export function App() {
 		const { maskScaled, ...z } = await satOpen(path);
 		opened.current++;
 		setSat(z);
+		setSatSrc(path);
 		const mi = maskView.current!.info;
 		if (maskScaled && mi) {
 			const info = { ...mi, width: z.width, height: z.height };
@@ -1178,6 +1200,14 @@ export function App() {
 		if (notes.length) setError(notes.join(" "));
 	};
 	// Compare the image colors with layers.cfg. All colors match: make the mask. Other colors: open the remap dialog.
+	// Show a mask that the core opened with its layers.cfg (maskOpen).
+	const useMask = (path: string, cfg: string, info: MaskInfo) => {
+		cfgPath.current = cfg;
+		setMaskSrc({ path, width: info.width, height: info.height });
+		setCfgInfo({ colors: info.colors, names: info.names, warnings: info.warnings });
+		setMask(info);
+		maskView.current!.setMask(info);
+	};
 	const checkMask = async () => {
 		const c = await maskCheck();
 		remapRev.current++;
@@ -1195,12 +1225,13 @@ export function App() {
 			setBusy("");
 		}
 	};
-	// The layers.cfg path of map files before the map config.cpp is open (it can come from newRoadsShape of config.cpp), when it exists.
-	const layersCfgOf = async (files: Partial<MapFiles>) => {
+	// A map path (layers.cfg or the WRP) of map files before the map config.cpp is open (it can come from newRoadsShape or worldName of
+	// config.cpp), when it exists.
+	const mapPathOf = async (files: Partial<MapFiles>, key: "layersCfg" | "wrp" = "layersCfg") => {
 		const read = async (p: string) => ((await pathsExist([p]))[0] ? readText(p) : null);
 		const main = files.config ? await read(files.config) : null;
 		const c = files.config && main !== null ? readConfig((await expandIncludes(files.config, main, read)).text) : undefined;
-		const path = resolveMapFiles(files, c).files.layersCfg;
+		const path = resolveMapFiles(files, c).files[key];
 		return path && (await pathsExist([path]))[0] ? path : undefined;
 	};
 	// Read layers.cfg (a new path of the map files, or the same file again). The mask is made again only when the palette changed.
@@ -1483,7 +1514,7 @@ export function App() {
 		return () => void (live = false);
 	}, [offMap, mask, library, layerSize, cfgRev, outsideRev]);
 	// A clutter model that does not load shows no clutter on its layers: tell the user (a missing model folder, for example).
-	const clutterMissing = (models: string[]) => setError(`Clutter models that did not load (no clutter for them): ${models.join(", ")}. Add their folders to the model folders.`);
+	const clutterMissing = (models: string[]) => setError(`Clutter models that did not load (no clutter for them): ${models.join(", ")}. Add their folders to the asset folders.`);
 	// Clutter cut and surfaces: the road bands and the roadway LODs of the objects in the visible layers (see cutter.ts). Made again 1 s
 	// after the last change of the objects or the shapes. The editor reads the roadway of each model one time.
 	const radius = useRef(new Map<string, number>());
@@ -1562,23 +1593,98 @@ export function App() {
 			else mv.redraw();
 		});
 	};
-	// TB project: the heightmap and the satellite image from the project, and the objects from the exported WRP.
-	// shortcut: the objects in the TB layers (.tv4l) are not read yet. They come from the exported WRP.
+	const openWrp = () =>
+		run("Loading WRP", [{ name: "WRP", extensions: ["wrp"] }], async (p) => {
+			// The time of each step goes into the log, for reports of a slow load.
+			const s = (a: number, b: number) => `${((b - a) / 1000).toFixed(1)} s`;
+			const t0 = performance.now();
+			const { terrain: t, objects: o } = await loadWrp(p);
+			const t1 = performance.now();
+			useTerrain(t, p);
+			const t2 = performance.now();
+			await showObjects_(o, p.split(/[\\/]/).pop()!);
+			const t3 = performance.now();
+			note(`WRP loaded: ${o.count.toLocaleString()} objects, ${o.models.length.toLocaleString()} models. Read ${s(t0, t1)}, terrain ${s(t1, t2)}, objects and models ${s(t2, t3)}. GPU: ${viewer.current!.gpuName()}`);
+			setError(await addModelFolders(o.models));
+			await checkIpc();
+		});
+	// The map config.cpp of a TB project: the nearest config.cpp with CfgWorlds (see configCandidates) near layers.cfg, the WRP export
+	// folder, and the project file, not in a _layers, _wrp, or _data folder when there is one.
+	const findMapConfig = async (project: Project, path: string) => {
+		const list = configCandidates([project.layersCfg && dirOf(diskPath(project.layersCfg)), project.wrpFolder, dirOf(path)], project.frameName);
+		const ok = await pathsExist(list);
+		const hits: string[] = [];
+		for (const c of list.filter((_, i) => ok[i])) if (/\bclass\s+CfgWorlds\b/i.test(await readText(c))) hits.push(c);
+		// A split map can have its world class in the WRP folder too (only worldName): the main folder is the map config.
+		return hits.find((c) => !/_(layers|wrp|data)[\\/]config\.cpp$/i.test(c)) ?? hits[0];
+	};
+	// TB project: the heightmap, the satellite image, the mask, the object layers, and the shape layers of the project. Without objects in
+	// the layers, the objects come from the exported WRP. When the WRP is not in the export folder of the project, the user can select it.
+	// At the end, a message tells what loaded.
 	const openTv4p = () =>
 		run("Loading TB project", [{ name: "Terrain Builder project", extensions: ["tv4p"] }], async (p) => {
 			const project = await loadProject(p);
 			tbProject.current = project;
-			// Without a map config.cpp, the TB project gives the WRP and layers.cfg.
-			setMapSet((m) => (m.config ? m : { ...m, wrp: m.wrp || (project.wrpFolder ? joinPath(project.wrpFolder, `${project.name}.wrp`) : ""), layersCfg: m.layersCfg || project.layersCfg || "" }));
 			if (!project.heightmap) throw `the project ${project.name} has no imported ASC heightmap`;
-			useTerrain(await loadAsc(project.heightmap));
+			const report: string[] = [];
+			const t = await loadAsc(project.heightmap);
+			useTerrain(t, project.heightmap);
+			report.push(`Heightmap: ${project.heightmap}`);
 			if (project.satellite) await loadSat(project.satellite);
-			if (!project.wrp) {
-				setError(`No objects: ${project.wrpFolder}\\${project.name}.wrp does not exist`);
-				return;
+			report.push(`Satellite image: ${project.satellite || "the project has none"}`);
+			// Without a map config.cpp, look for the one of the project: it gives the other map paths and the mod folders of the map (the
+			// asset folders need them for the layer materials). Without one, the TB project gives the WRP and layers.cfg (a game path).
+			const config = mapSet.config || (await findMapConfig(project, p));
+			const files = config ? { ...mapSet, config } : { ...mapSet, wrp: mapSet.wrp || (project.wrp ?? ""), layersCfg: mapSet.layersCfg || (project.layersCfg ? diskPath(project.layersCfg) : "") };
+			if (!mapSet.config) report.push(config ? `Map config.cpp: ${config}` : "Map config.cpp: not found. Set it in Map files (Map folder), so that the asset folders get the mod folders of the map.");
+			if (!project.mask) report.push("Mask: the project has none");
+			else {
+				const cfg = await mapPathOf(files);
+				try {
+					if (!cfg) throw "layers.cfg of the project is not found. Set layers.cfg in Map files, then use Mask";
+					useMask(project.mask, cfg, await maskOpen(project.mask, cfg));
+					report.push(`Mask: ${project.mask}`);
+				} catch (e) {
+					report.push(`Mask: not loaded (${e})`);
+				}
 			}
-			const { objects: o } = await loadWrp(project.wrp);
-			await showObjects_(o, `${project.name}.wrp`);
+			const tb = await loadTbLayers(p, `${workRoot()}TemplateLibs`, t.xll, t.yll);
+			if (tb.model.length) {
+				await editor.current!.setTbLayers(tb, [t.xll, t.yll]);
+				const failed = viewer.current!.failed;
+				report.push(`Objects: ${tb.model.length.toLocaleString()} in the TB layers ${tb.layers.map((l) => `${l.name} (${l.count.toLocaleString()})`).join(", ")}`, await addModelFolders(tb.models));
+				if (tb.unknown) report.push(`Not loaded: ${tb.unknown.toLocaleString()} objects with a template that is not in the template libraries (${tb.libs.join(", ") || "none"})`);
+				if (failed.length) report.push(`${failed.length} models did not load (red boxes). First: ${failed[0].name}: ${failed[0].error}`);
+				setMapSet(files);
+			} else {
+				let wrp = project.wrp ?? (config ? ((await mapPathOf(files, "wrp")) ?? null) : null);
+				if (!wrp) {
+					const missing = joinPath(project.wrpFolder, `${project.frameName || project.name}.wrp`);
+					if (await ask(`The exported WRP of the project is not found:\n${missing}\n\nSelect the WRP to get the objects?`, { title: "TB project", kind: "warning" })) wrp = (await pickFile("Select the WRP of the project", "WRP", ["wrp"], project.wrpFolder || undefined)) ?? null;
+					// The selected WRP is the WRP of the map, unless the user set a different one.
+					if (wrp && !files.config && !mapSet.wrp) files.wrp = wrp;
+				}
+				setMapSet(files);
+				if (!wrp) report.push("Objects: not loaded (no WRP)");
+				else
+					try {
+						const { objects: o } = await loadWrp(wrp);
+						await showObjects_(o, nameOf(wrp));
+						report.push(`Objects: ${o.count.toLocaleString()} from ${wrp}`, await addModelFolders(o.models));
+					} catch (e) {
+						report.push(`Objects: not loaded (${e})`);
+					}
+			}
+			// Each shape layer is one shape group. A new import of the project replaces the groups of the same name.
+			const shapeFiles = tb.shapes.flatMap((l) => (["line", "polygon", "point"] as const).map((kind) => ({ f: l.name, r: { kind, shapes: l.shapes.filter(([k]) => k === kind).map(([, x]) => x) } }))).filter((x) => x.r.shapes.length);
+			if (shapeFiles.length && shapeEd.current) {
+				await addShapeFiles(shapeEd.current, t, shapeFiles, true);
+				shapeEd.current.draw();
+				report.push(`Shapes: ${tb.shapes.filter((l) => l.shapes.length).map((l) => `${l.name} (${l.shapes.length})`).join(", ")}`);
+			}
+			for (const e of tb.errors) report.push(`Not read: ${e}`);
+			for (const line of report) note(`TB project: ${line}`);
+			await message(report.join("\n"), { title: `TB project ${project.name}`, kind: "info" });
 		});
 	const ed = editor.current;
 	const st = ed?.store;
@@ -1714,7 +1820,7 @@ export function App() {
 	// The property panel shows only when the tab or the tool has settings.
 	const hasProps = stage !== "export" && !settingsOn;
 	// The browser (left panel) holds the lists to pick from: models, layers, shapes, mask layers, config pages.
-	const hasBrowser = (objTab || stage === "shapes" || stage === "imagery" || stage === "config") && !settingsOn;
+	const hasBrowser = (objTab || stage === "map" || stage === "shapes" || stage === "imagery" || stage === "config") && !settingsOn;
 	const showModels = (objTab && objBrowse === "models") || (stage === "shapes" && shapeBrowse === "models");
 	return (
 		<div className="app">
@@ -1753,6 +1859,9 @@ export function App() {
 				<Tool icon={theme === "dark" ? "sun-line" : "moon-line"} onClick={() => setTheme(theme === "dark" ? "light" : "dark")} title={theme === "dark" ? "Light theme" : "Dark theme"} />
 				<Tool icon="layout-left-line" on={left} disabled={!hasBrowser} onClick={() => (setLeft(!left), setPref("leftPanel", left ? "0" : "1"))} title={left ? "Hide the browser (left panel)" : "Show the browser (left panel)"} />
 				<Tool icon="layout-right-line" on={right} disabled={!hasProps} onClick={() => (setRight(!right), setPref("rightPanel", right ? "0" : "1"))} title={right ? "Hide the property panel" : "Show the property panel"} />
+				<button className={`tab settings-tab${foldersOpen ? " on" : ""}`} onClick={() => setFoldersOpen(true)} title="Asset folders: the folders that the tool scans for models, textures, materials, and configs. Set them also before you open a map.">
+					<Icon name="folder-3-line" /> Assets
+				</button>
 				{/* The Settings tab is not a step of the work, so it is not with the numbered tabs: it is at the right end of the top bar. */}
 				<button className={`tab settings-tab${settingsOn ? " on" : ""}`} onClick={() => setSettingsOn(!settingsOn)} title={`Settings of this PC: keys, autosave, camera, performance, editing${tip("app.settings")}`}>
 					<Icon name="settings-3-line" /> Settings
@@ -1775,6 +1884,7 @@ export function App() {
 						startOver={startOver}
 						openAsc={openAsc}
 						openTv4p={openTv4p}
+						openWrp={openWrp}
 						openSat={openSat}
 						openMaskImage={openMaskImage}
 						importDeformer={importDeformer}
@@ -1814,7 +1924,7 @@ export function App() {
 						}} onKinds={(k) => {
 							kinds.current = k;
 							if (editor.current) editor.current.kinds = k;
-						}} onLibrary={onLibrary} onScan={onScan} onShow={setShown} onPick={setPicked} scanRequest={scanRequest} mapRoots={mapMods} onPlace={(md) => {
+						}} onLibrary={onLibrary} onScan={onScan} onShow={setShown} onPick={setPicked} projectRoots={projectRoots} onProjectRoots={(r) => (setProjectRoots(r), opened.current++)} foldersOpen={foldersOpen} onCloseFolders={() => setFoldersOpen(false)} mapRoots={mapMods} onPlace={(md) => {
 							// Only in the Objects tab. In the other tabs, a click picks models for the tool or the fill.
 							if (stage !== "objects") return;
 							ed!.startPlace(md);
@@ -1828,6 +1938,7 @@ export function App() {
 						stl?.edit(k);
 					}} />}</div>
 					<div className="panel layers page" style={{ display: stage === "shapes" && shapeBrowse === "shapes" ? "flex" : "none" }}>{ed && se && hb && mv && <ShapesPanel part="list" se={se} ed={ed} hb={hb} mv={mv} mask={mask} terrain={terrain} shown={shown} recipe={recipe} onError={setError} onBusy={setBusy} />}</div>
+					{stage === "map" && <div className="panel layers page"><RasterPanel terrain={terrain} heightSrc={heightSrc} sat={sat} satSrc={satSrc} mask={mask} maskSrc={maskSrc} layersCfg={cfgPath.current ?? undefined} ground={ground} setGround={setGround} /></div>}
 					{stage === "imagery" && <div className="panel layers page">{mv && <MaskBrowser mv={mv} mask={mask} setMv={setMv} />}</div>}
 					{stage === "config" && configDoc.current && configView.current && <ConfigBrowser doc={configDoc.current} cv={configView.current} layers={layerFiles} terrain={terrain} redraw={redraw} />}
 				</div>
@@ -1866,11 +1977,11 @@ export function App() {
 					)}
 					<canvas ref={maskCanvas} className="view overlay" tabIndex={0} style={{ display: view === "mask" ? "block" : "none" }} />
 					{settingsOn && <SettingsPage theme={theme} setTheme={setTheme} recent={recent.length} clearRecent={clearRecent} mayDiscard={() => live.current.mayDiscard()} onMessage={setError} />}
-					{stage === "export" && game && ed && shapeEd.current && <GameExport settings={game} paths={{ wrp: mapRes.files.wrp, layersDir: mapRes.files.layersDir, prefix: mapRes.prefix, roadsDir: mapRes.files.roadsDir, satout: mapRes.files.satout }} onChange={setGame} store={ed.store} shapes={shapeEd.current.shapes} terrain={terrain} layersCfg={cfgPath.current} searchRoots={savedRoots()} mask={mask} hasSat={!!sat} frame={tbProject.current?.mapFrame} tileView={tileView} />}
+					{stage === "export" && game && ed && shapeEd.current && <GameExport settings={game} paths={{ wrp: mapRes.files.wrp, layersDir: mapRes.files.layersDir, prefix: mapRes.prefix, roadsDir: mapRes.files.roadsDir, satout: mapRes.files.satout }} onChange={setGame} store={ed.store} shapes={shapeEd.current.shapes} terrain={terrain} layersCfg={cfgPath.current} searchRoots={[...savedRoots(), ...projectRoots]} mask={mask} hasSat={!!sat} frame={tbProject.current?.mapFrame} tileView={tileView} />}
 				</div>
 				{/* Properties: the settings of the tab, the selected item, or the active tool. */}
 				<div className="side props" style={{ display: right && hasProps ? "flex" : "none", gridColumn: 3 }}>
-					{stage === "map" && <div className="panel layers"><MapFilesPanel busy={busy} set={mapSet} res={mapRes} exists={mapExists} onSet={changeMapSet} notes={mapNotes} /><ProjectPanel busy={busy} newMap={newMap} setNewMap={setNewMap} recent={recent} terrain={terrain} mask={mask} sat={sat} st={st} offMap={offMap} setOffMap={setOffMap} createMap={createMap} openProjectFile={openProjectFile} /></div>}
+					{stage === "map" && <div className="panel layers"><MapFilesPanel busy={busy} set={mapSet} res={mapRes} exists={mapExists} onSet={changeMapSet} notes={mapNotes} /><ProjectPanel busy={busy} newMap={newMap} setNewMap={setNewMap} recent={recent} mask={mask} st={st} offMap={offMap} setOffMap={setOffMap} createMap={createMap} openProjectFile={openProjectFile} /></div>}
 					{stage === "terrain" && <div className="panel layers">
 						{hb && <BrushPanel hb={hb} redraw={redraw} loadStamp={loadStamp} loadReference={loadReference} />}
 						<HeightPanel busy={busy} terrain={terrain} version={ed?.version} offsetDh={offsetDh} setOffsetDh={setOffsetDh} decimals={decimals} setDecimals={setDecimals} applyOffset={applyOffset} />

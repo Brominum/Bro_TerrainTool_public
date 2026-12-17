@@ -3,7 +3,7 @@ import { useMemo } from "react";
 import type { MaskInfo, Terrain } from "./data";
 import type { HeightBrush, TerrainTool } from "./heightbrush";
 import type { ObjectStore } from "./store";
-import { Btn, Group, inTauri, num, RBtn } from "./ui";
+import { Btn, Group, Icon, inTauri, num, RBtn } from "./ui";
 
 const TERRAIN_HELP: Record<TerrainTool, string> = {
 	raise: "Raise the terrain. Strength: meters for each brush step at the center.",
@@ -28,6 +28,7 @@ export function MapRibbon({
 	startOver,
 	openAsc,
 	openTv4p,
+	openWrp,
 	openSat,
 	openMaskImage,
 	importDeformer,
@@ -42,6 +43,7 @@ export function MapRibbon({
 	startOver: Job;
 	openAsc: Job;
 	openTv4p: Job;
+	openWrp: Job;
 	openSat: Job;
 	openMaskImage: Job;
 	importDeformer: Job;
@@ -56,7 +58,8 @@ export function MapRibbon({
 			</Group>
 			<Group label="Open">
 				<RBtn icon="landscape-line" label="DEM" disabled={busyOrNo} onClick={openAsc} title="Read a heightmap: ESRI ASCII grid (.asc) or Terragen (.ter, corner 200000, 0). Then open the satellite image and the mask." />
-				<RBtn icon="folder-open-line" label="TB project" disabled={busyOrNo} onClick={openTv4p} title="Read a TB project (TV4P): its heightmap, satellite image, and the objects of its exported WRP" />
+				<RBtn icon="folder-open-line" label="TB project" disabled={busyOrNo} onClick={openTv4p} title="Read a TB project (TV4P): its heightmap, satellite image, mask, and the objects of its exported WRP. A message then tells what loaded." />
+				<RBtn icon="map-2-line" label="WRP" disabled={busyOrNo} onClick={openWrp} title="Read a WRP: the heights and the objects. To write a WRP, use the Export tab." />
 				<RBtn icon="image-add-line" label="Satellite" disabled={busyOrNo} onClick={openSat} title="Read the satellite image (PNG or BMP)" />
 				<RBtn icon="stack-line" label="Mask" disabled={busyOrNo} onClick={openMaskImage} title="Read the source mask image (PNG or BMP). With layers.cfg (Map files), the tool then compares the colors." />
 				<RBtn icon="file-upload-line" label="Deformer" disabled={busyOrNo || !terrain} onClick={importDeformer} title="Read the terrain edits of the Deformer mod from a mission.sqm (text or binarized). Only the points that Deformer changed get new heights. One undo step." />
@@ -152,16 +155,14 @@ export function ProjectPanel(p: {
 	newMap: NewMap;
 	setNewMap: (m: NewMap) => void;
 	recent: string[];
-	terrain?: Terrain;
 	mask?: MaskInfo;
-	sat?: { width: number; height: number };
 	st?: ObjectStore;
 	offMap: string;
 	setOffMap: (v: string) => void;
 	createMap: Job;
 	openProjectFile: (path?: string) => void;
 }) {
-	const { busy, newMap, setNewMap, recent, terrain, mask, sat, st, offMap, setOffMap, createMap, openProjectFile } = p;
+	const { busy, newMap, setNewMap, recent, mask, st, offMap, setOffMap, createMap, openProjectFile } = p;
 	const busyOrNo = !inTauri || !!busy;
 	const m = newMap;
 	return (
@@ -182,19 +183,80 @@ export function ProjectPanel(p: {
 				))}
 			</>}
 			<b className="sub">This map</b>
-			<div className="muted">
-				{terrain ? `Grid ${terrain.ncols} x ${terrain.nrows}, cell ${terrain.cell} m, size ${terrain.ncols * terrain.cell} m, corner ${terrain.xll}, ${terrain.yll}` : "No heightmap"}
-				<br />
-				{mask ? `Mask ${mask.width} x ${mask.height} px` : "No mask"}, {sat ? `satellite ${sat.width} x ${sat.height} px` : "no satellite"}
-				<br />
-				{st?.count ? `${st.count.toLocaleString()} objects in ${st.shown().length} layers` : "No objects"}
-			</div>
+			<div className="muted">{st?.count ? `${st.count.toLocaleString()} objects in ${st.shown().length} layers` : "No objects"}. The Rasters page (left panel) shows the heightmap, the satellite image, and the mask.</div>
 			<label className="field-row" title="The ground outside the map in the 3D view when config.cpp has no class OutsideTerrain: the texture of this mask layer (no satellite image, no clutter). With class OutsideTerrain, the Config tab (Outside) sets the ground. Only for the view, the export does not use it.">Outside Terrain
 				<select value={offMap} disabled={!mask} onChange={(e) => setOffMap(e.target.value)}>
 					<option value="">None</option>
 					{[...new Set(mask?.names ?? [])].map((n) => <option key={n} value={n}>{n}</option>)}
 				</select>
 			</label>
+		</>
+	);
+}
+
+type Ground = "sat" | "mask" | "both";
+
+// The Rasters page of the Map tab (left panel), as the raster list of TB: the heightmap, the satellite image, and the mask, with their
+// files and sizes. The eyes set the ground of the 3D view, as Ground in the viewport panel. The heightmap always shows. One raster
+// always shows (without a satellite image, Satellite shows the height colors).
+export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, layersCfg, ground, setGround }: {
+	terrain?: Terrain;
+	heightSrc: string;
+	sat?: { width: number; height: number };
+	satSrc: string;
+	mask?: MaskInfo;
+	maskSrc?: { path: string; width: number; height: number };
+	layersCfg?: string;
+	ground: Ground;
+	setGround: (g: Ground) => void;
+}) {
+	const size = terrain ? terrain.ncols * terrain.cell : 0;
+	const satOn = ground !== "mask";
+	const maskOn = ground !== "sat";
+	const perPx = (w: number) => (size ? `, ${(size / w).toFixed(2)} m/px` : "");
+	const rows: { name: string; on?: boolean; eye?: string; canEye?: boolean; toggle?: () => void; file: string; info: string; warn: string[] }[] = [
+		{
+			name: "Heightmap",
+			file: heightSrc,
+			info: terrain ? `Grid ${terrain.ncols} x ${terrain.nrows}, cell ${terrain.cell} m, size ${size.toLocaleString()} m, corner ${terrain.xll}, ${terrain.yll}` : "Not loaded",
+			warn: terrain && terrain.ncols !== terrain.nrows ? ["The grid is not square. TB and the game need a square map."] : [],
+		},
+		{
+			name: "Satellite image",
+			on: satOn,
+			eye: sat ? "Show or hide the satellite image in the 3D view" : "Show or hide the height colors in the 3D view (there is no satellite image)",
+			canEye: !(satOn && !maskOn),
+			toggle: () => setGround(satOn ? "mask" : "both"),
+			file: sat ? satSrc : "",
+			info: sat ? `${sat.width} x ${sat.height} px${perPx(sat.width)}` : "Not loaded",
+			warn: sat && sat.width !== sat.height ? ["The image is not square."] : [],
+		},
+		{
+			name: "Mask",
+			on: maskOn,
+			eye: "Show or hide the mask in the 3D view",
+			canEye: !!mask && !(maskOn && !satOn),
+			toggle: () => setGround(maskOn ? "sat" : "both"),
+			file: maskSrc?.path ?? "",
+			info: mask ? `${mask.width} x ${mask.height} px${perPx(mask.width)}, ${mask.colors.length} layer colors. layers.cfg: ${layersCfg}` : maskSrc ? `${maskSrc.width} x ${maskSrc.height} px` : "Not loaded",
+			warn: maskSrc && !mask ? [layersCfg ? "The mask is not made: some colors are not in layers.cfg. Open the mask again to compare the colors." : "The mask is not made: there is no layers.cfg. Set it in Map files."] : [],
+		},
+	];
+	return (
+		<>
+			<b className="sub">Rasters</b>
+			{rows.map((r) => (
+				<div key={r.name} className="raster">
+					<div className="row">
+						{r.toggle ? <button className="icon" disabled={!r.canEye} onClick={r.toggle} title={r.canEye ? r.eye : `${r.eye}. One raster always shows.`}><Icon name={r.on ? "eye-line" : "eye-off-line"} /></button> : <button className="icon" disabled title="The heightmap always shows"><Icon name="eye-line" /></button>}
+						<b className="name">{r.name}</b>
+						{!!r.warn.length && <span className="warn-text" title={r.warn.join("\n")}><Icon name="error-warning-line" /></span>}
+					</div>
+					{r.file && <div className="muted path-value selectable" title={r.file}>{r.file}</div>}
+					<div className="muted">{r.info}</div>
+					{r.warn.map((w) => <div key={w} className="warn-text">{w}</div>)}
+				</div>
+			))}
 		</>
 	);
 }

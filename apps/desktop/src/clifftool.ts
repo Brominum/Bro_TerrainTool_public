@@ -82,7 +82,7 @@ export class CliffTool {
 		if (!p) {
 			p = (async () => {
 				const lib = this.ed.lib;
-				if (!lib) throw `scan the model folders first (the model folders must include ${workRoot()}a3)`;
+				if (!lib) throw `scan the asset folders first (the asset folders must include ${workRoot()}a3)`;
 				const m = await lib.model(model);
 				if (m.error || m.empty) throw `${model}: ${m.error ?? "no visual LOD"}`;
 				const g = m.geometry;
@@ -115,7 +115,7 @@ export class CliffTool {
 		this.failed = [];
 		const loaded = await this.load(set.cliffs.map((c) => c.model));
 		const rocks = loaded.map((m) => ({ ...m, kind: set.cliffs.find((c) => c.model === m.model)!.kind }));
-		if (!rocks.length) throw `the ${this.settings.type} rocks do not load (${this.failed.join("; ")}). Check that ${workRoot()}a3 is in the model folders.`;
+		if (!rocks.length) throw `the ${this.settings.type} rocks do not load (${this.failed.join("; ")}). Check that ${workRoot()}a3 is in the asset folders.`;
 		const stones = this.settings.scree ? await this.load(set.scree) : [];
 		this.result = this.makePlan(t, this.point ?? null, rocks, stones, whole ? WHOLE_LIMIT : 5000);
 		this.draw();
