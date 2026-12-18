@@ -27,6 +27,11 @@ To build the tool:
 - Run the desktop app: in apps\desktop, run npm install, then npm run tauri dev.
 - Build the portable exe: in apps\desktop, run npm run tauri build. The file is target\release\TerrainTool.exe. run.bat does this and starts the exe.
 
-## License
+## License & Disclaimers
 
-MIT. See LICENSE.
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for the full license text and [NOTICE](NOTICE) for additional Section 7 terms.
+
+### Arma 3 EULA & Non-Affiliation Disclaimer
+* **No Affiliation:** `Bro_TerrainTool` is an independent community tool and is not affiliated with, endorsed by, or supported by Bohemia Interactive a.s. "Arma 3" is a trademark of Bohemia Interactive a.s.
+* **Authorized Use Only:** This tool is intended solely for legitimate Arma 3 terrain development in compliance with the [Bohemia Interactive End User License Agreement (EULA)](https://www.bohemia.net/community/licenses). The author does not support, condone, or accept responsibility for any third-party forks, modifications, or uses that violate Bohemia Interactive's EULA or intellectual property rights.
+* **Modified Forks:** Any third-party fork or derivative version of this software is solely the responsibility of its distributor and must be clearly marked as modified under the terms of the GPL-3.0.
