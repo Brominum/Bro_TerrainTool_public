@@ -34,6 +34,15 @@ impl Paa {
 	}
 }
 
+/// The texture path that the game reads. Binarize makes a PAA of each TGA or PNG texture, and the game and Buldozer then read the
+/// PAA. Unpacked mods (for example CUP) can have model faces and RVMATs that give the TGA path.
+pub fn game_texture(path: &str) -> String {
+	match path.rsplit_once('.') {
+		Some((stem, ext)) if ext.eq_ignore_ascii_case("tga") || ext.eq_ignore_ascii_case("png") => format!("{stem}.paa"),
+		_ => path.to_string(),
+	}
+}
+
 /// Read a PAA file.
 /// shortcut: only DXT1 and DXT5 are read. Other types (ARGB4444, ARGB1555, AI88, ARGB8888) give an error. Add them when a model needs them.
 pub fn read(b: &[u8]) -> Result<Paa, String> {
@@ -201,6 +210,14 @@ pub fn lzo1x_prefix(src: &[u8], out_len: usize) -> Result<(Vec<u8>, usize), Stri
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[test]
+	fn game_texture_is_the_paa() {
+		assert_eq!(game_texture("ca\\plants_e\\tree\\data\\t_x_can.TGA"), "ca\\plants_e\\tree\\data\\t_x_can.paa");
+		assert_eq!(game_texture("x\\s_000_lco.png"), "x\\s_000_lco.paa");
+		for same in ["a3\\data_f\\x_co.paa", "#(argb,8,8,3)color(1,1,1,1)", "a.b\\noext", ""] {
+			assert_eq!(game_texture(same), same);
+		}
+	}
 	#[test]
 	fn alpha_flag() {
 		let p = |tags: Vec<([u8; 4], Vec<u8>)>| Paa { format: Format::Dxt1, tags, mips: Vec::new() };

@@ -8,6 +8,7 @@ import { capabilities, dirExists, readText, writeText } from "./data";
 import { DEFAULTS, LIMITS, SHADOW_SIZES, isDefault, resetSettings, setSetting, setting, useSettings, type Settings } from "./settings";
 import { ACTIONS, MOUSE, SCOPES, SLOTS, actionOf, allConflicts, chordName, chordOf, codeName, conflicts, isChanged, isModifier, keysOf, keyText, resetKeys, setKeys, useKeys, type Action } from "./keys";
 import { Icon, inTauri } from "./ui";
+import { gltfFolderOf } from "./mapfiles";
 
 // A question with OK and Cancel: the Tauri dialog in the tool, the browser dialog in a plain browser.
 export const confirmed = (text: string) => (inTauri ? ask(text, { title: "Terrain Tool", kind: "warning" }) : Promise.resolve(window.confirm(text)));
@@ -252,7 +253,7 @@ function PathRow({ k, name, help, folder }: { k: "binarizeExe" | "gltfFolder"; n
 	};
 	return (
 		<Row name={name} k={k} help={help}>
-			<input className="set-path" value={text} onChange={(e) => setText(e.target.value)} onBlur={() => setSetting(k, text.trim())} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
+			<input className="set-path" value={text} placeholder={k === "gltfFolder" ? gltfFolderOf("") : undefined} onChange={(e) => setText(e.target.value)} onBlur={() => setSetting(k, text.trim())} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
 			<button onClick={pick}>…</button>
 		</Row>
 	);
@@ -270,7 +271,7 @@ function PathsSection() {
 			{!binarized && (
 				<Group name="Binarized models">
 					<PathRow k="binarizeExe" name="binarize" help="binarize_x64.exe of the Arma 3 Tools (Binarize folder). The tool uses it to export binarized models (as the vanilla models) to glTF." />
-					<PathRow k="gltfFolder" folder name="glTF folder" help="The folder for the exported models. A model goes to the same path as on the work drive, for example a3\structures\house.gltf and house.bin. You can delete the folder at any time: the tool exports the models again when it needs them." />
+					<PathRow k="gltfFolder" folder name="glTF folder" help="The folder for the exported models. Empty: bro_terraintool on the work drive. A model goes to the same path as on the work drive, for example a3\structures\house.gltf and house.bin. You can delete the folder at any time: the tool exports the models again when it needs them." />
 				</Group>
 			)}
 		</>

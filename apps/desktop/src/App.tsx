@@ -39,7 +39,7 @@ import { addShapeFiles, ShapesPanel } from "./ShapesPanel";
 import { GameExport, defaultSettings, settingsOf, type GameSettings, type TileView } from "./GameExport";
 import { MapFilesPanel, pictureSources } from "./MapFilesPanel";
 import { expandIncludes } from "./cfginclude";
-import { checkMapFiles, configCandidates, diskPath, dirOf, folderChains, joinPath, modelChains, modFolders, migrateMapFiles, nameOf, newFolders, resolveMapFiles, samePath, setPaths, workDrive, workRoot, type MapFiles } from "./mapfiles";
+import { checkMapFiles, configCandidates, diskPath, dirOf, folderChains, gltfFolderOf, joinPath, modelChains, modFolders, migrateMapFiles, nameOf, newFolders, resolveMapFiles, samePath, setPaths, workDrive, workRoot, type MapFiles } from "./mapfiles";
 import type { FillSettings } from "./data";
 import { Viewer, type Cursor } from "./viewer";
 import { MaskView, type MaskCursor } from "./maskview";
@@ -302,7 +302,12 @@ export function App() {
 	const [foldersOpen, setFoldersOpen] = useState(false);
 	// Add the mod folders of imported models (the nearest folder with a config.cpp above each model, and P:\a3 for vanilla models) to
 	// the folders of this project, when the asset folders do not have them yet. Returns a line for the import message.
-	const addModelFolders = async (models: string[]) => {
+	// With new folders and `load` (the objects load next), it waits for their scan and gives its library to the editor. So call it before
+	// the objects load: they load one time, with all their models, and the import message tells only the models that really did not load.
+	// Without `load`, the scan gives its library to the objects that are open, as usual.
+	// shortcut: a scan that runs at the call and ends before the scan of the new folders starts gives the old library. The objects then
+	// load again with the next library, but the import message can tell models that load later. Wait for a scan of the new list if this occurs.
+	const addModelFolders = async (models: string[], load = true) => {
 		const files = [...new Map(models.filter(Boolean).map((m) => [m.toLowerCase(), diskPath(m)])).values()];
 		const there = await pathsExist(files);
 		const { chains, vanilla } = modelChains(files.filter((_, i) => there[i]));
@@ -312,8 +317,14 @@ export function App() {
 		const found = [...(vanilla ? [`${workRoot()}a3`] : []), ...modFolders(chains, (d) => has.has(d))];
 		const add = newFolders(found, [...savedRoots(), ...projectRoots, ...mapMods]);
 		if (add.length) {
+			// The model panel starts the scan after the next render, and its end calls onScan(false).
+			const scanned = new Promise<void>((r) => scanEnd.current.push(r));
 			setProjectRoots((r) => [...r, ...add]);
 			opened.current++;
+			if (load) {
+				await scanned;
+				if (lastLibrary.current) editor.current!.useLibrary(lastLibrary.current);
+			}
 		}
 		const missing = there.filter((x) => !x).length;
 		return `Asset folders: ${add.length ? `added to this project: ${add.join(", ")}` : "no new folders"}${missing ? `. ${missing.toLocaleString()} models are not on the work drive ${workDrive()} (unpack their mods to see them)` : ""}`;
@@ -630,11 +641,12 @@ export function App() {
 		// The road textures come from the new library too.
 		shapeEd.current?.refreshRoads();
 	}, [library]);
+	// Returns a line for the import message when models did not load, else "".
 	const showObjects_ = async (o: Objects, name: string) => {
 		const ed = editor.current!;
 		await ed.setStore(storeFromWrp(o, name));
 		const failed = viewer.current!.failed;
-		if (failed.length) setError(`${failed.length} models did not load (red boxes). First: ${failed[0].name}: ${failed[0].error}`);
+		return failed.length ? `${failed.length} models did not load (red boxes). First: ${failed[0].name}: ${failed[0].error}` : "";
 	};
 	const importText = () =>
 		run("Importing objects", [{ name: "Object text", extensions: ["txt"] }], async (p) => {
@@ -1040,7 +1052,7 @@ export function App() {
 	// binarize and the glTF folder (Settings tab, Paths), for the core.
 	// After a change, a new model library loads the models again (as after a model scan), so that the models that did not load before
 	// come from the export now.
-	const [binarizeExe, gltfFolder] = [setting("binarizeExe"), setting("gltfFolder")];
+	const [binarizeExe, gltfFolder] = [setting("binarizeExe"), gltfFolderOf(setting("gltfFolder"))];
 	const gltfSet = useRef(false);
 	useEffect(() => {
 		if (!inTauri) return;
@@ -1601,11 +1613,12 @@ export function App() {
 			const { terrain: t, objects: o } = await loadWrp(p);
 			const t1 = performance.now();
 			useTerrain(t, p);
+			const folders = await addModelFolders(o.models);
 			const t2 = performance.now();
-			await showObjects_(o, p.split(/[\\/]/).pop()!);
+			const failed = await showObjects_(o, p.split(/[\\/]/).pop()!);
 			const t3 = performance.now();
-			note(`WRP loaded: ${o.count.toLocaleString()} objects, ${o.models.length.toLocaleString()} models. Read ${s(t0, t1)}, terrain ${s(t1, t2)}, objects and models ${s(t2, t3)}. GPU: ${viewer.current!.gpuName()}`);
-			setError(await addModelFolders(o.models));
+			note(`WRP loaded: ${o.count.toLocaleString()} objects, ${o.models.length.toLocaleString()} models. Read ${s(t0, t1)}, terrain and asset folders ${s(t1, t2)}, objects and models ${s(t2, t3)}. GPU: ${viewer.current!.gpuName()}`);
+			setError(failed ? `${folders}. ${failed}` : folders);
 			await checkIpc();
 		});
 	// The map config.cpp of a TB project: the nearest config.cpp with CfgWorlds (see configCandidates) near layers.cfg, the WRP export
@@ -1650,9 +1663,10 @@ export function App() {
 			}
 			const tb = await loadTbLayers(p, `${workRoot()}TemplateLibs`, t.xll, t.yll);
 			if (tb.model.length) {
+				const folders = await addModelFolders(tb.models);
 				await editor.current!.setTbLayers(tb, [t.xll, t.yll]);
 				const failed = viewer.current!.failed;
-				report.push(`Objects: ${tb.model.length.toLocaleString()} in the TB layers ${tb.layers.map((l) => `${l.name} (${l.count.toLocaleString()})`).join(", ")}`, await addModelFolders(tb.models));
+				report.push(`Objects: ${tb.model.length.toLocaleString()} in the TB layers ${tb.layers.map((l) => `${l.name} (${l.count.toLocaleString()})`).join(", ")}`, folders);
 				if (tb.unknown) report.push(`Not loaded: ${tb.unknown.toLocaleString()} objects with a template that is not in the template libraries (${tb.libs.join(", ") || "none"})`);
 				if (failed.length) report.push(`${failed.length} models did not load (red boxes). First: ${failed[0].name}: ${failed[0].error}`);
 				setMapSet(files);
@@ -1669,8 +1683,9 @@ export function App() {
 				else
 					try {
 						const { objects: o } = await loadWrp(wrp);
-						await showObjects_(o, nameOf(wrp));
-						report.push(`Objects: ${o.count.toLocaleString()} from ${wrp}`, await addModelFolders(o.models));
+						const folders = await addModelFolders(o.models);
+						const failed = await showObjects_(o, nameOf(wrp));
+						report.push(`Objects: ${o.count.toLocaleString()} from ${wrp}`, folders, ...(failed ? [failed] : []));
 					} catch (e) {
 						report.push(`Objects: not loaded (${e})`);
 					}
@@ -1924,7 +1939,7 @@ export function App() {
 						}} onKinds={(k) => {
 							kinds.current = k;
 							if (editor.current) editor.current.kinds = k;
-						}} onLibrary={onLibrary} onScan={onScan} onShow={setShown} onPick={setPicked} projectRoots={projectRoots} onProjectRoots={(r) => (setProjectRoots(r), opened.current++)} foldersOpen={foldersOpen} onCloseFolders={() => setFoldersOpen(false)} mapRoots={mapMods} onPlace={(md) => {
+						}} onLibrary={onLibrary} onScan={onScan} onShow={setShown} onPick={setPicked} projectRoots={projectRoots} onProjectRoots={(r) => (setProjectRoots(r), opened.current++)} foldersOpen={foldersOpen} onCloseFolders={() => setFoldersOpen(false)} onTml={(m) => addModelFolders(m, false)} mapRoots={mapMods} onPlace={(md) => {
 							// Only in the Objects tab. In the other tabs, a click picks models for the tool or the fill.
 							if (stage !== "objects") return;
 							ed!.startPlace(md);

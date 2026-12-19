@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "./ui";
 import { open } from "@tauri-apps/plugin-dialog";
-import { dirExists, scanModels, texturesChanged } from "./data";
+import { dirExists, scanModels, texturesChanged, tmlModels } from "./data";
 import { newFolders, workRoot } from "./mapfiles";
 import { buildTree, modelKinds, treeRows, type Catalog, type Kind } from "./modeltree";
 import vanilla from "./vanilla.json";
@@ -52,7 +52,7 @@ export function pickClick(list: string[], sel: string[], last: string | undefine
 // mapRoots: the mod folders of the map files (see mapfiles.ts). The scan reads them too, but they are not kept with the folders of
 // the user (not for the next start, not in the project file): they come from the map files of the open project.
 // foldersOpen shows the asset folders dialog. It shows also when the panel is hidden, so that the user can set the folders before a map opens.
-export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, projectRoots, onProjectRoots, mapRoots = [], foldersOpen, onCloseFolders }: { onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; projectRoots: string[]; onProjectRoots: (roots: string[]) => void; mapRoots?: string[]; foldersOpen: boolean; onCloseFolders: () => void }) {
+export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, projectRoots, onProjectRoots, mapRoots = [], foldersOpen, onCloseFolders, onTml }: { onTml: (models: string[]) => Promise<string>; onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; projectRoots: string[]; onProjectRoots: (roots: string[]) => void; mapRoots?: string[]; foldersOpen: boolean; onCloseFolders: () => void }) {
 	const canvas = useRef<HTMLCanvasElement>(null);
 	const preview = useRef<Preview>(null);
 	const library = useRef(new ModelLibrary());
@@ -189,6 +189,17 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 		const add = (Array.isArray(f) ? f : f ? [f] : []).filter((x) => ![...roots, ...projectRoots].some((r) => r.toLowerCase() === x.toLowerCase()));
 		if (add.length) setFolders([...roots, ...add], projectRoots);
 	};
+	// Import TML: the mod folders of the models in TB template libraries become folders of this project (onTml).
+	const importTml = async () => {
+		const f = await open({ title: "Select TB template libraries", multiple: true, defaultPath: `${workRoot()}TemplateLibs`, filters: [{ name: "TB template library", extensions: ["tml"] }] });
+		const files = Array.isArray(f) ? f : f ? [f] : [];
+		if (!files.length) return;
+		try {
+			setError(await onTml(await tmlModels(files)));
+		} catch (e) {
+			setError(String(e));
+		}
+	};
 	const click = (key: string, e: { ctrlKey: boolean; shiftKey: boolean; metaKey: boolean }) => {
 		const p = pickClick(found, picked, model?.name, key, e);
 		setPicked(p);
@@ -246,7 +257,7 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 				<div className="dialog-back" onClick={onCloseFolders}>
 					<div className="dialog asset-folders" role="dialog" aria-label="Asset folders" onClick={(e) => e.stopPropagation()}>
 						<b>Asset folders</b>
-						<div className="muted">The folders that the tool scans for all assets: models (P3D), textures, materials (RVMAT), and configs. Add P:\a3 and the mod folders of all assets that the map uses, also the ground textures of layers.cfg. Always on: the tool always scans the folder. Always off: the project file keeps the folder. An import (TB project or WRP) adds the mod folders of its models to this project.</div>
+						<div className="muted">The folders that the tool scans for all assets: models (P3D), textures, materials (RVMAT), and configs. Add P:\a3 and the mod folders of all assets that the map uses, also the ground textures of layers.cfg. Always on: the tool always scans the folder. Always off: the project file keeps the folder. An import (TB project or WRP) and Import TML add the mod folders of their models to this project.</div>
 						<table className="folder-table">
 							<thead>
 								<tr><th>Folder</th><th title="On: the tool always scans the folder (all projects). Off: the project file keeps the folder, and the tool scans it only for this project.">Always</th><th /></tr>
@@ -275,6 +286,7 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 						{error && <div className="warn">{error}</div>}
 						<div className="row">
 							<button disabled={!enabled || busy} onClick={addFolders} title="Add folders for all projects. The tool scans them now, and at each start it scans the folders that changed."><Icon name="folder-add-line" /> Add folder</button>
+							<button disabled={!enabled || busy} onClick={importTml} title="Add the mod folders of the models in TB template libraries (.tml) to this project, as an import does. Use this to get the libraries of a TB project."><Icon name="file-list-3-line" /> Import TML</button>
 							<button disabled={!enabled || busy || !(roots.length + own.length + extra.length)} onClick={() => scan(roots, true)} title="Scan all folders again, and load the models and the changed textures again. The usual scan (at each start) reads only the folders that changed. Use this when a new model does not show, or after a change of a model or a texture."><Icon name="refresh-line" /> {busy ? "Scanning..." : "Rescan"}</button>
 							<span className="spacer" />
 							<button onClick={onCloseFolders}>Close</button>

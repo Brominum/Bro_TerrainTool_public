@@ -216,6 +216,8 @@ export interface TbLayers {
 	values: Float32Array;
 	model: Uint32Array;
 }
+// The model paths of the templates in TB template libraries (.tml), each path one time.
+export const tmlModels = (paths: string[]) => invoke<string[]>("tml_models", { paths });
 export const loadTbLayers = async (path: string, templates: string, xll: number, yll: number): Promise<TbLayers> => {
 	const r = await invoke<Omit<TbLayers, "values" | "model">>("open_tb_layers", { path, templates, xll, yll });
 	const n = r.layers.reduce((a, l) => a + l.count, 0);

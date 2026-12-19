@@ -32,7 +32,7 @@ pub fn read_model(model: &Path) -> Result<Vec<u8>, String> {
 	}
 	let Some((exe, folder)) = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
 		return Err(format!(
-			"{}: Terrain Tool cannot read binarized P3D files. Set binarize and the glTF folder in the Settings (Paths).",
+			"{}: Terrain Tool cannot read binarized P3D files. Set binarize in the Settings (Paths).",
 			model.display()
 		));
 	};

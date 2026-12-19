@@ -48,6 +48,8 @@ export const gamePath = (p: string) => trim(p).replace(/^[a-z]:/i, "").replace(/
 // The work drive: its root (for example "P:\\") and its name (for example "P:"). See the Settings tab.
 export const workRoot = () => setting("workDrive");
 export const workDrive = () => workRoot().slice(0, 2);
+// The glTF folder (Settings tab, Paths). Empty: bro_terraintool on the work drive.
+export const gltfFolderOf = (f: string) => f.trim() || `${workRoot()}bro_terraintool`;
 // The disk path of a game path (on the work drive).
 export const diskPath = (g: string) => `${workRoot()}${g.trim().replace(/\//g, "\\").replace(/^\\+/, "")}`;
 // The path is on the work drive (else the game paths that the tool makes from it are wrong).

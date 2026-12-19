@@ -77,7 +77,7 @@ pub fn read_material(b: &[u8]) -> Result<Material, String> {
 		let src = gen.and_then(|g| root.class(&format!("TexGen{g}"))).unwrap_or(st);
 		let uv = src.class("uvTransform");
 		stages.push(Stage {
-			texture: st.str("texture").unwrap_or("").to_string(),
+			texture: crate::paa::game_texture(st.str("texture").unwrap_or("")),
 			uv_source: src.str("uvSource").unwrap_or("tex").to_ascii_lowercase(),
 			aside: uv.map_or([1.0, 0.0, 0.0], |u| v3(u, "aside", [1.0, 0.0, 0.0])),
 			up: uv.map_or([0.0, 1.0, 0.0], |u| v3(u, "up", [0.0, 1.0, 0.0])),

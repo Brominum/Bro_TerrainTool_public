@@ -416,9 +416,10 @@ impl Mesh {
 		self.bounds();
 	}
 
-	/// Index of the group for this texture and material. A new group is added when necessary.
+	/// Index of the group for this texture and material. A new group is added when necessary. A TGA or PNG texture becomes its PAA (see
+	/// paa::game_texture).
 	pub fn group(&mut self, texture: &str, material: &str) -> usize {
-		let (t, mat) = (texture.to_ascii_lowercase(), material.to_ascii_lowercase());
+		let (t, mat) = (crate::paa::game_texture(&texture.to_ascii_lowercase()), material.to_ascii_lowercase());
 		if let Some(i) = self.groups.iter().position(|g| g.texture == t && g.material == mat) {
 			return i;
 		}

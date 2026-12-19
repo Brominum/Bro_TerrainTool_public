@@ -1766,6 +1766,17 @@ struct TbLayers {
 	errors: Vec<String>,
 }
 
+/// The model paths of the templates in TB template libraries (`.tml`), each path one time. For Import TML of the asset folders.
+#[tauri::command(async)]
+fn tml_models(paths: Vec<String>) -> Result<Vec<String>, String> {
+	let mut out = std::collections::BTreeSet::new();
+	for p in &paths {
+		let b = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+		out.extend(alb::tml(&String::from_utf8_lossy(&b)).into_iter().map(|(_, m)| m));
+	}
+	Ok(out.into_iter().collect())
+}
+
 /// Read the object layers (`<name>.Layers\*.tv4l`) and the shape layers (`<name>.Shapes\*.tv4s`) of a TB project. The model of an
 /// object comes from the template libraries of the project, then from the libraries in `templates` (for example P:\TemplateLibs).
 /// The objects of the layers are in the large result (see `BigResult`), in the order of the layers: 7 f32 for each object (x and y in
@@ -2227,6 +2238,7 @@ fn main() {
 			result_part,
 			open_tv4p,
 			open_tb_layers,
+			tml_models,
 			scan_models,
 			model_mesh,
 			building_info,
