@@ -69,6 +69,10 @@ export type Capabilities = { binarized: boolean };
 let caps: Promise<Capabilities> | undefined;
 // binarize_x64.exe and the glTF folder for the glTF export of ODOL models (see gltf.rs).
 export const setGltf = (binarize: string, folder: string) => invoke<void>("set_gltf", { binarize, folder });
+// binarize_x64.exe of the Arma 3 Tools in Steam, for an empty binarize setting. Empty when it is not there.
+export const defaultBinarize = () => invoke<string>("default_binarize");
+// The work drive root: textures and materials that no model folder has come from their game path on it (see objdb.rs).
+export const setWorkRoot = (root: string) => invoke<void>("set_work_root", { root });
 export const capabilities = () => (caps ??= invoke<Capabilities>("capabilities").catch(() => ({ binarized: false })));
 // The game folder of the satellite tiles in the tile RVMAT files of a layers folder. null: no tile RVMAT in the folder.
 export const layersGameFolder = (dir: string) => invoke<string | null>("layers_game_folder", { dir });

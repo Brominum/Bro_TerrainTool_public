@@ -1364,9 +1364,9 @@ async fn game_export(
 		if let Ok(cfg) = std::fs::read_to_string(&ex.settings.layers_cfg).map_err(|e| e.to_string()).and_then(|t| layers_cfg::parse(&t)) {
 			for l in &cfg.layers {
 				let depth = l.material.split(['\\', '/']).filter(|p| !p.is_empty()).count();
-				if let Some(root) = db.file(&l.material).and_then(|p| p.ancestors().nth(depth)) {
-					if !ex.settings.search_roots.iter().any(|r| r == root) {
-						ex.settings.search_roots.push(root.to_path_buf());
+				if let Some(root) = db.file(&l.material).and_then(|p| p.ancestors().nth(depth).map(Path::to_path_buf)) {
+					if !ex.settings.search_roots.contains(&root) {
+						ex.settings.search_roots.push(root);
 					}
 				}
 			}
@@ -1657,6 +1657,18 @@ fn set_gltf(binarize: String, folder: String) {
 	gltf::set(&binarize, &folder);
 }
 
+/// The work drive root (Settings tab, Paths): textures and materials that no model folder has come from their game path on it.
+#[tauri::command]
+fn set_work_root(root: String) {
+	objdb::set_work_root(&root);
+}
+
+/// binarize_x64.exe of the Arma 3 Tools in Steam, for an empty binarize setting. Empty when it is not there.
+#[tauri::command]
+fn default_binarize() -> String {
+	gltf::find_binarize().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
 
 /// The game folder of the satellite tiles in the tile RVMAT files of a layers folder (see rvmat::tile_folder). None: no tile RVMAT.
 #[tauri::command(async)]
@@ -1829,7 +1841,9 @@ async fn open_tb_layers(path: String, templates: String, xll: f64, yll: f64, big
 					models.push(m.clone());
 					models.len() - 1
 				});
-				for v in [(o.x - xll) as f32, (o.y - yll) as f32, o.yaw, o.pitch, o.roll, o.scale, o.z] {
+				// The layer keeps the model origin. The tool, as the object text of TB, uses the centered origin.
+				let d = tv4p.deltas.get(&alb::model_key(m)).map_or([0.0; 2], |&d| alb::center_shift(d, o.yaw as f64, o.scale as f64));
+				for v in [(o.x + d[0] - xll) as f32, (o.y + d[1] - yll) as f32, o.yaw, o.pitch, o.roll, o.scale, o.z] {
 					values.extend(v.to_le_bytes());
 				}
 				model.extend((k as u32).to_le_bytes());
@@ -1972,7 +1986,7 @@ async fn texture_mean(path: String, models: State<'_, Models>) -> Result<[u8; 3]
 		.unwrap_or_else(PoisonError::into_inner)
 		.file(&path)
 		.map(|p| p.to_path_buf())
-		.ok_or_else(|| format!("texture {path} is not in the model folders"))?;
+		.ok_or_else(|| format!("texture {path} is not in the model folders or on the work drive"))?;
 	tauri::async_runtime::spawn_blocking(move || {
 		let m = sat::Texture::load(&file)?.resized(1);
 		Ok([m.rgb[0], m.rgb[1], m.rgb[2]])
@@ -2050,7 +2064,7 @@ async fn imprint(app: tauri::AppHandle, request: tauri::ipc::Request<'_>, mask: 
 		let file = |name: &str, model: bool| {
 			let db = app2.state::<Models>();
 			let db = db.0.lock().unwrap_or_else(PoisonError::into_inner);
-			if model { db.find(name) } else { db.file(name) }.map(|p| p.to_path_buf())
+			if model { db.find(name).map(Path::to_path_buf) } else { db.file(name) }
 		};
 		let mut textures: HashMap<String, Option<Arc<imprint::Rgba>>> = HashMap::new();
 		let mut tex = |path: &str| {
@@ -2143,7 +2157,7 @@ async fn texture(path: String, models: State<'_, Models>, times: State<'_, Textu
 		let db = models.0.lock().unwrap_or_else(PoisonError::into_inner);
 		db.file(&path)
 			.map(|p| p.to_path_buf())
-			.ok_or_else(|| format!("texture {path} is not in the model folders ({} PAA files were found in the scan)", db.texture_count()))?
+			.ok_or_else(|| format!("texture {path} is not in the model folders ({} PAA files were found in the scan) or on the work drive", db.texture_count()))?
 	};
 	let time = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
 	times.0.lock().unwrap_or_else(PoisonError::into_inner).insert(path, (file.clone(), time));
@@ -2190,7 +2204,7 @@ async fn material(path: String, models: State<'_, Models>) -> Result<rvmat::Mate
 		.unwrap_or_else(PoisonError::into_inner)
 		.file(&path)
 		.map(|p| p.to_path_buf())
-		.ok_or_else(|| format!("material {path} is not in the model folders"))?;
+		.ok_or_else(|| format!("material {path} is not in the model folders or on the work drive"))?;
 	tauri::async_runtime::spawn_blocking(move || {
 		let b = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
 		rvmat::read_material(&b).map_err(|e| format!("{}: {e}", file.display()))
@@ -2229,6 +2243,8 @@ fn main() {
 		.invoke_handler(tauri::generate_handler![
 			capabilities,
 			set_gltf,
+			default_binarize,
+			set_work_root,
 			set_undo_limits,
 			layers_game_folder,
 			read_text,

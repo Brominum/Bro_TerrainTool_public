@@ -79,8 +79,10 @@ const number = (c: CfgNode, k: string) => {
 };
 
 // The clear weather classes of a LightingNew class, sorted by the sun angle. Null when a class misses a value.
+// Classes with a negative height are the light under the water. Some lighting configs (for example sb_lighting_replacement) give
+// them the same overcast as the clear weather, so the tool removes them first.
 export function readKeys(ln: CfgNode | undefined): LightKey[] | null {
-	const all = classes(ln).map((c) => ({ c, overcast: number(c, "overcast") ?? 0 }));
+	const all = classes(ln).filter((c) => !((number(c, "height") ?? 0) < 0)).map((c) => ({ c, overcast: number(c, "overcast") ?? 0 }));
 	if (!all.length) return null;
 	const low = Math.min(...all.map((x) => x.overcast));
 	const keys: LightKey[] = [];
@@ -189,6 +191,29 @@ export function exposure(w: WorldLight, k: LightKey, sinEl: number): number {
 	const shown = d >= REF_GROUND ? d : REF_GROUND * Math.sqrt(d / REF_GROUND);
 	return e > 0 ? shown / e : 0;
 }
+
+// Mean linear luminance of the satellite image of Oregon, the map of the reference screenshot.
+const REF_ALBEDO = 0.052;
+
+// Mean linear luminance of sRGB pixels (RGBA bytes), from about 100,000 of them.
+export function meanLuminance(rgba: Uint8Array): number {
+	const lin = Array.from({ length: 256 }, (_, i) => {
+		const v = i / 255;
+		return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+	});
+	const n = rgba.length >> 2;
+	const step = Math.max(1, Math.floor(n / 100_000));
+	let [sum, count] = [0, 0];
+	for (let p = 0; p < n; p += step, count++) sum += 0.2126 * lin[rgba[p * 4]] + 0.7152 * lin[rgba[p * 4 + 1]] + 0.0722 * lin[rgba[p * 4 + 2]];
+	return count ? sum / count : REF_ALBEDO;
+}
+
+// Eye adaptation to the ground of the map (a multiplier of the exposure): Arma 3 shows a bright map (a desert) about as bright as a
+// dark map. A desert map in the game at 31.5 degrees had the screen brightness of Oregon at 31 degrees, with a satellite image 2.9 x
+// brighter (Dec 2026). Limit: -2 to +2 EV.
+// shortcut: from the mean of all the satellite image, not from the frame (Arma measures the frame); measure the frame if the view
+// must change when the camera looks at a bright or a dark part of the map.
+export const groundAdapt = (albedo: number) => Math.min(4, Math.max(0.25, REF_ALBEDO / Math.max(albedo, 1e-6)));
 
 // Day of the year (1 to 365) of a month (1 to 12) and a day.
 export function dayOfYear(month: number, day: number): number {

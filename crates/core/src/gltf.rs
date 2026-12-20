@@ -14,13 +14,48 @@ use std::sync::{Mutex, PoisonError};
 
 /// binarize_x64.exe and the glTF folder (Settings tab, Paths). None: the tool does not export models.
 static SETTINGS: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
-/// One export at a time: two exports of one model write the same files next to the model.
-static EXPORT: Mutex<()> = Mutex::new(());
+/// Up to 4 exports at a time (4 binarize processes). A model always uses the same lock (from the hash of its path), because two
+/// exports of one model write the same files next to the model.
+/// shortcut: two models with the same lock wait for each other; use a queue if the exports of a large project are still slow.
+static EXPORT: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
 
-/// Set the path of binarize_x64.exe and the glTF folder. An empty path stops the export.
+/// Set the path of binarize_x64.exe and the glTF folder. An empty binarize path uses the binarize of the Arma 3 Tools in Steam
+/// (see find_binarize). An empty folder, or no binarize, stops the export.
 pub fn set(binarize: &str, folder: &str) {
-	let (b, f) = (binarize.trim(), folder.trim());
-	*SETTINGS.lock().unwrap_or_else(PoisonError::into_inner) = (!b.is_empty() && !f.is_empty()).then(|| (PathBuf::from(b), PathBuf::from(f)));
+	let f = folder.trim();
+	let b = match binarize.trim() {
+		"" => find_binarize(),
+		b => Some(PathBuf::from(b)),
+	};
+	*SETTINGS.lock().unwrap_or_else(PoisonError::into_inner) = b.filter(|_| !f.is_empty()).map(|b| (b, PathBuf::from(f)));
+}
+
+/// binarize_x64.exe of the Arma 3 Tools in a Steam library, for an empty binarize setting. The registry gives the Steam folder
+/// (SteamPath). Its steamapps\libraryfolders.vdf gives the other libraries (for example a library on another drive).
+pub fn find_binarize() -> Option<PathBuf> {
+	let mut libs: Vec<PathBuf> = steam_path().into_iter().chain([PathBuf::from(r"C:\Program Files (x86)\Steam")]).collect();
+	let vdf = libs.iter().find_map(|l| std::fs::read_to_string(l.join("steamapps").join("libraryfolders.vdf")).ok()).unwrap_or_default();
+	libs.extend(library_paths(&vdf));
+	libs.iter().map(|l| l.join(r"steamapps\common\Arma 3 Tools\Binarize\binarize_x64.exe")).find(|p| p.is_file())
+}
+
+/// The Steam folder from the registry (HKCU\Software\Valve\Steam, SteamPath). None when Steam or reg.exe is not there.
+fn steam_path() -> Option<PathBuf> {
+	let mut cmd = std::process::Command::new("reg");
+	cmd.args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]);
+	crate::paaconv::hide_window(&mut cmd);
+	let out = cmd.output().ok()?;
+	let text = String::from_utf8_lossy(&out.stdout);
+	let v = text.lines().find_map(|l| l.split_once("REG_SZ"))?.1.trim();
+	(!v.is_empty()).then(|| PathBuf::from(v))
+}
+
+/// The library folders (the "path" values) of a Steam libraryfolders.vdf text.
+fn library_paths(vdf: &str) -> Vec<PathBuf> {
+	vdf.lines()
+		.filter_map(|l| l.trim().strip_prefix("\"path\""))
+		.map(|v| PathBuf::from(v.trim().trim_matches('"').replace("\\\\", "\\")))
+		.collect()
 }
 
 /// Read a model file. When no reader for binarized files is registered, an ODOL model comes from its export in the glTF folder,
@@ -61,7 +96,13 @@ fn fresh(out: &Path, model: &Path) -> Option<Vec<u8>> {
 
 /// Export a model with binarize and move the .gltf and .bin files to `out` (the .gltf path in the glTF folder). Gives the GLB bytes.
 fn export(exe: &Path, model: &Path, out: &Path) -> Result<Vec<u8>, String> {
-	let _one = EXPORT.lock().unwrap_or_else(PoisonError::into_inner);
+	let slot = {
+		use std::hash::{Hash, Hasher};
+		let mut h = std::collections::hash_map::DefaultHasher::new();
+		model.hash(&mut h);
+		h.finish() as usize % EXPORT.len()
+	};
+	let _one = EXPORT[slot].lock().unwrap_or_else(PoisonError::into_inner);
 	// Another thread can have exported the model while this thread waited.
 	if let Some(b) = fresh(out, model) {
 		return Ok(b);
@@ -314,6 +355,12 @@ pub fn lod(b: &[u8], o: &Odol, lod: usize) -> Result<Mesh, String> {
 mod tests {
 	use super::*;
 	use serde_json::json;
+
+	#[test]
+	fn reads_steam_libraries() {
+		let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}\n";
+		assert_eq!(library_paths(vdf), [PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"D:\SteamLibrary")]);
+	}
 
 	/// A small export: a visual LOD (one triangle), a geometry LOD with properties and a selection, and land contact points.
 	fn sample() -> Vec<u8> {

@@ -4,7 +4,7 @@
 // a question: replace (the other action loses the key), swap (the other action gets the old key), or cancel.
 import { useEffect, useState, type ReactNode } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { capabilities, dirExists, readText, writeText } from "./data";
+import { capabilities, defaultBinarize, dirExists, readText, writeText } from "./data";
 import { DEFAULTS, LIMITS, SHADOW_SIZES, isDefault, resetSettings, setSetting, setting, useSettings, type Settings } from "./settings";
 import { ACTIONS, MOUSE, SCOPES, SLOTS, actionOf, allConflicts, chordName, chordOf, codeName, conflicts, isChanged, isModifier, keysOf, keyText, resetKeys, setKeys, useKeys, type Action } from "./keys";
 import { Icon, inTauri } from "./ui";
@@ -247,13 +247,19 @@ function PathRow({ k, name, help, folder }: { k: "binarizeExe" | "gltfFolder"; n
 	const v = setting(k);
 	const [text, setText] = useState(v);
 	useEffect(() => setText(v), [v]);
+	// An empty binarize field uses the binarize of the Arma 3 Tools in Steam: the field shows it.
+	const [found, setFound] = useState("");
+	useEffect(() => {
+		if (k === "binarizeExe" && inTauri) defaultBinarize().then(setFound, () => {});
+	}, [k]);
+	const placeholder = k === "gltfFolder" ? gltfFolderOf("") : found || "Not found in Steam. Set the path of binarize_x64.exe.";
 	const pick = async () => {
-		const p = await open({ multiple: false, directory: !!folder, defaultPath: v || undefined, filters: folder ? undefined : [{ name: "binarize_x64", extensions: ["exe"] }] });
+		const p = await open({ multiple: false, directory: !!folder, defaultPath: v || (k === "binarizeExe" ? found : "") || undefined, filters: folder ? undefined : [{ name: "binarize_x64", extensions: ["exe"] }] });
 		if (typeof p === "string") setSetting(k, p);
 	};
 	return (
 		<Row name={name} k={k} help={help}>
-			<input className="set-path" value={text} placeholder={k === "gltfFolder" ? gltfFolderOf("") : undefined} onChange={(e) => setText(e.target.value)} onBlur={() => setSetting(k, text.trim())} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
+			<input className="set-path" value={text} placeholder={placeholder} onChange={(e) => setText(e.target.value)} onBlur={() => setSetting(k, text.trim())} onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()} />
 			<button onClick={pick}>…</button>
 		</Row>
 	);
@@ -270,7 +276,7 @@ function PathsSection() {
 			</Group>
 			{!binarized && (
 				<Group name="Binarized models">
-					<PathRow k="binarizeExe" name="binarize" help="binarize_x64.exe of the Arma 3 Tools (Binarize folder). The tool uses it to export binarized models (as the vanilla models) to glTF." />
+					<PathRow k="binarizeExe" name="binarize" help="binarize_x64.exe of the Arma 3 Tools (Binarize folder). The tool uses it to export binarized models (as the vanilla models) to glTF. An empty field uses the Arma 3 Tools in Steam (the field shows that path)." />
 					<PathRow k="gltfFolder" folder name="glTF folder" help="The folder for the exported models. Empty: bro_terraintool on the work drive. A model goes to the same path as on the work drive, for example a3\structures\house.gltf and house.bin. You can delete the folder at any time: the tool exports the models again when it needs them." />
 				</Group>
 			)}

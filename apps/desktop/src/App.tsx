@@ -7,7 +7,7 @@ import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
-import { setGltf, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, newTerrain, heightDeformer, missionRead, heightExport, heightOffset, heightStampLoad, layerDetail, resetState, dirExists, loadAsc, loadProject, loadTbLayers, loadWrp, maskByHeight, maskExport, maskOutline, maskPolygons, satFromMask, maskOpen, maskBuild, satPaintMask, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, projectHeights, projectSave, projectSaved, readBytes, readText, satExport, satOpen, satRegion, satTexture, writeBytes, writeText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Mission, type Objects, type Project, type Terrain } from "./data";
+import { setGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, newTerrain, heightDeformer, missionRead, heightExport, heightOffset, heightStampLoad, layerDetail, resetState, dirExists, loadAsc, loadProject, loadTbLayers, loadWrp, maskByHeight, maskExport, maskOutline, maskPolygons, satFromMask, maskOpen, maskBuild, satPaintMask, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, projectHeights, projectSave, projectSaved, readBytes, readText, satExport, satOpen, satRegion, satTexture, writeBytes, writeText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Mission, type Objects, type Project, type Terrain } from "./data";
 import { dataDir, join, storeFromBytes, storeToBytes, type ProjectFile } from "./project";
 import { HeightBrush, type TerrainTool } from "./heightbrush";
 import { Editor } from "./editor";
@@ -199,7 +199,10 @@ export function App() {
 	// textures start at its root.
 	const work = setting("workDrive");
 	useEffect(() => {
-		if (inTauri) dirExists(work).then((ok) => ok || setError(`The work drive ${work.slice(0, 2)} is not mounted. Mount it with the Arma 3 Tools (Mount the Project Drive), or set your work drive in the Settings (Paths). The game paths of models and textures need it.`), () => {});
+		if (!inTauri) return;
+		// Textures and materials that no asset folder has come from the work drive (for example ca\data\detail_maps).
+		setWorkRoot(work).catch(fail);
+		dirExists(work).then((ok) => ok || setError(`The work drive ${work.slice(0, 2)} is not mounted. Mount it with the Arma 3 Tools (Mount the Project Drive), or set your work drive in the Settings (Paths). The game paths of models and textures need it.`), () => {});
 	}, [work]);
 	// Height of the viewport panel and the status bar, so that the model preview stays above them.
 	const belowView = useRef<HTMLDivElement>(null);
@@ -407,6 +410,8 @@ export function App() {
 	const mapNotes = checkMapFiles(mapRes, mapReady ? mapDoc?.cfg : undefined, mapTiles);
 	// Progress of a long job in the core (0 to 1). 1: no job.
 	const [progress, setProgress] = useState(1);
+	// Progress of a step in this window (0 to 1), for example the models of a project that opens. 1: no step. It has no Cancel.
+	const [stepProgress, setStepProgress] = useState(1);
 	useEffect(() => {
 		if (!inTauri) return;
 		const off = listen<number>("progress", (e) => setProgress(e.payload));
@@ -904,10 +909,13 @@ export function App() {
 			// results in the same order as before. The empty catch stops a report of an error that a later await gives again.
 			const objectBytes = Promise.all([readBytes(join(dir, "objects.bin")), readBytes(join(dir, "objects_raw.txt"))]);
 			objectBytes.catch(() => {});
+			setBusy("Opening project: heightmap");
 			if (p.files.heights) useTerrain(await projectHeights(dir), path);
 			step("Heights");
+			setBusy("Opening project: satellite image");
 			if (p.files.satellite) await loadSat(join(dir, "satellite.png"));
 			step("satellite");
+			setBusy("Opening project: mask");
 			const files = migrateMapFiles(p);
 			setMapSet(files);
 			triedCfg.current = triedRoads.current = "";
@@ -930,6 +938,7 @@ export function App() {
 				useMask(join(dir, "mask.png"), cfg, info);
 			}
 			step("mask");
+			setBusy("Opening project: objects");
 			const [bin, raw] = await objectBytes;
 			const store = storeFromBytes(p, bin, raw);
 			const fixed = store.repairLayers();
@@ -939,13 +948,19 @@ export function App() {
 			if (scanning.current) {
 				setBusy("Opening project: model scan");
 				await new Promise<void>((r) => scanEnd.current.push(r));
-				setBusy("Opening project");
 				step("model scan");
 			}
+			// The first load of a binarized model exports it to glTF (binarize), which is slow. The next loads read the export.
+			setBusy("Opening project: models (binarized models are exported to glTF the first time)");
+			viewer.current!.onModels = (done, total) => setStepProgress(done / total);
 			const lib = lastLibrary.current;
 			const newLib = !!lib && lib !== ed.lib;
 			if (newLib) ed.useLibrary(lib);
-			await ed.setStore(store);
+			await ed.setStore(store).finally(() => {
+				viewer.current!.onModels = undefined;
+				setStepProgress(1);
+			});
+			setBusy("Opening project");
 			// Mission objects of a class that the model list did not have at the save (not an undo step).
 			ed.resolveClasses(classMap.current, modelKeys.current, false);
 			step("object grid and models");
@@ -1981,6 +1996,7 @@ export function App() {
 							<div className="busy-card">
 								<Icon name="loader-4-line" />
 								<span>{busy}...</span>
+								{stepProgress < 1 && progress >= 1 && <progress value={stepProgress} max={1} />}
 								{progress < 1 && (
 									<>
 										<progress value={progress} max={1} />

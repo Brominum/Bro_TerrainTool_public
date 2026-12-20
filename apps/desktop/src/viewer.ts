@@ -5,7 +5,7 @@ import type { Dds, Picture, Terrain } from "./data";
 import type { Model, ModelLibrary } from "./models";
 import type { ObjectStore } from "./store";
 import { DEFAULT_ENV, DEFAULT_LATITUDE, farShadowUniforms, fogUniforms, groundUniforms, skyLook, SURFACE_ORDER, windUniforms, withFog, type Environment } from "./env";
-import { dayOfYear, DEFAULT_LIGHT, exposure, lightAt, sunVector, type WorldLight } from "./lighting";
+import { dayOfYear, DEFAULT_LIGHT, exposure, groundAdapt, lightAt, meanLuminance, sunVector, type WorldLight } from "./lighting";
 import { Post } from "./post";
 import { codeName, held, is } from "./keys";
 import { onSettings, setting } from "./settings";
@@ -696,7 +696,7 @@ export class Viewer {
 		const k = lightAt(light, THREE.MathUtils.radToDeg(el));
 		// The light comes from the sun to 3 degrees below the horizon (the red light of the table), then from the moon (opposite to the sun).
 		const dir = el > THREE.MathUtils.degToRad(-3) ? sunDir.clone().setY(Math.max(0.03, sunDir.y)).normalize() : new THREE.Vector3(-east, Math.max(0.35, -up), north).normalize();
-		const x = exposure(light, k, dir.y) * 2 ** e.ev;
+		const x = exposure(light, k, dir.y) * 2 ** e.ev * this.adapt;
 		// Three.js divides the light by pi for a Lambert material. The view shows ground color x exposure x (sun x cos + sky light).
 		const top = Math.max(...k.diffuse, 1e-9);
 		this.sun.color.setRGB(k.diffuse[0] / top, k.diffuse[1] / top, k.diffuse[2] / top);
@@ -704,7 +704,7 @@ export class Viewer {
 		this.sun.castShadow = e.shadows;
 		this.setSkyLight(k.ambient, k.mid, k.ground, Math.PI * x);
 		const look = skyLook(el);
-		this.updateSky(sunDir, el <= 0 ? look.sky : new THREE.Color(0, 0, 0), look.sky, look.skyHaze, 2 ** e.ev);
+		this.updateSky(sunDir, el <= 0 ? look.sky : new THREE.Color(0, 0, 0), look.sky, look.skyHaze, 2 ** e.ev * this.adapt);
 		if (!this.farMaterial.uniforms.uSun.value.equals(dir)) {
 			this.farMaterial.uniforms.uSun.value.copy(dir);
 			this.farDirty = true;
@@ -945,7 +945,12 @@ export class Viewer {
 		this.redraw();
 	}
 
+	// The exposure change for the brightness of the satellite image (see groundAdapt). 1: no image.
+	private adapt = 1;
+
 	setSatellite(p: Picture) {
+		this.adapt = groundAdapt(meanLuminance(p.rgba));
+		this.setEnvironment(this.env);
 		this.satTex?.dispose();
 		this.satTex = new THREE.DataTexture(p.rgba, p.width, p.height, THREE.RGBAFormat);
 		this.satTex.colorSpace = THREE.SRGBColorSpace;
@@ -1326,6 +1331,9 @@ export class Viewer {
 		await this.refresh(ids);
 	}
 
+	// Set while a project opens: the count of the models that have their meshes, of all new models (for the progress bar).
+	onModels?: (done: number, total: number) => void;
+
 	// Update the grid cells after objects are added, moved, or removed. Makes the instanced meshes for new models.
 	async refresh(ids: ArrayLike<number>) {
 		const st = this.store;
@@ -1337,8 +1345,13 @@ export class Viewer {
 		}
 		// A few models at a time: thousands of loads at once (a large WRP with mod models) keep all their files in memory together.
 		const todo = [...models];
+		const total = todo.length;
+		let done = 0;
 		await Promise.all(Array.from({ length: Math.min(16, todo.length) }, async () => {
-			for (let m = todo.pop(); m !== undefined; m = todo.pop()) await this.makeGroup(m);
+			for (let m = todo.pop(); m !== undefined; m = todo.pop()) {
+				await this.makeGroup(m);
+				this.onModels?.(++done, total);
+			}
 		}));
 		// The store can be another one now (a project was opened while the models loaded).
 		if (st !== this.store) return;
@@ -1812,6 +1825,8 @@ export class Viewer {
 		});
 		c.addEventListener("wheel", (e) => {
 			e.preventDefault();
+			// Windows sends the wheel to an inactive window below the mouse ("Scroll inactive windows"). Only the active window changes the speed.
+			if (!document.hasFocus()) return;
 			if (this.ortho) {
 				this.orthoHalf = Math.max(10, Math.min(20000, this.orthoHalf * (e.deltaY < 0 ? 0.8 : 1.25)));
 				this.orthoProjection();

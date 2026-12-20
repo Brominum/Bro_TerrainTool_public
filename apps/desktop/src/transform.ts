@@ -62,15 +62,15 @@ export function axes(yaw: number, pitch: number, roll: number, scale: number): n
 	return [...aside2, ...up2, ...dir1].map((v) => v * scale);
 }
 
-// The reverse of axes. Returns yaw (0 to 360), pitch, roll, and scale.
+// The reverse of axes. Returns yaw (0 to 360), pitch (-90 to 90), roll (-180 to 180), and scale.
 export function angles(t: ArrayLike<number>, i = 0): { yaw: number; pitch: number; roll: number; scale: number } {
 	const len = (o: number) => Math.hypot(t[i + o], t[i + o + 1], t[i + o + 2]);
 	const scale = len(3);
 	const dir = [t[i + 6], t[i + 7], t[i + 8]].map((v) => v / len(6));
-	const aside = [t[i], t[i + 1], t[i + 2]].map((v) => v / len(0));
 	const pitch = Math.asin(Math.max(-1, Math.min(1, dir[1])));
 	const yaw = Math.atan2(dir[0], dir[2]) / rad;
-	const roll = Math.asin(Math.max(-1, Math.min(1, -aside[1] / Math.max(1e-6, Math.cos(pitch)))));
+	// atan2 gives the full range (-180 to 180): an object upside down (TB roll 198.62) keeps its roll. asin gave only -90 to 90.
+	const roll = Math.atan2(-t[i + 1] / len(0), t[i + 4] / scale);
 	return { yaw: (yaw + 360) % 360, pitch: pitch / rad, roll: roll / rad, scale };
 }
 

@@ -3,6 +3,17 @@
 //! these files its game path as the key, so that the model list shows each file.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+/// The work drive root (Settings tab, Paths), for `ObjDb::file`. The game finds a texture or a material at its game path below this
+/// root, also when no model folder has the file (for example ca\data\detail_maps, a folder without models).
+static WORK_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Set the work drive root (for example `P:\`). An empty root stops the search on the work drive.
+pub fn set_work_root(root: &str) {
+	let r = root.trim();
+	*WORK_ROOT.lock().unwrap_or_else(PoisonError::into_inner) = (!r.is_empty()).then(|| PathBuf::from(r));
+}
 
 #[derive(Debug, Default)]
 pub struct Db {
@@ -251,15 +262,16 @@ impl Db {
 	}
 	/// Find a texture or material by its game path (for example `a3\data_f\x_co.paa`): a file with the same name whose full path
 	/// ends with the game path. The model folders can be `P:\`, `P:\a3`, or both. Case and `/` or `\` do not matter.
-	pub fn file(&self, game_path: &str) -> Option<&Path> {
+	/// When no model folder has the file, the file at the game path on the work drive (see set_work_root).
+	pub fn file(&self, game_path: &str) -> Option<PathBuf> {
 		let want = game_path.trim_start_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
 		let name = want.rsplit('\\').next()?;
 		let tail = format!("\\{want}");
-		self.files
-			.get(name)?
-			.iter()
-			.find(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase().ends_with(&tail))
-			.map(|p| p.as_path())
+		let scanned = self.files.get(name).and_then(|f| f.iter().find(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase().ends_with(&tail)));
+		scanned.cloned().or_else(|| {
+			let p = WORK_ROOT.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.join(game_path.trim_start_matches(['\\', '/']));
+			p.is_file().then_some(p)
+		})
 	}
 	/// Game paths of the vanilla ground materials (`a3\...\gdt_*.rvmat`) in the model folders, sorted. For a new layers.cfg.
 	pub fn vanilla_layer_materials(&self) -> Vec<String> {
@@ -313,6 +325,12 @@ mod tests {
 		assert!(db.find("a3\\plants_f\\tree\\T_FICUS").unwrap().to_string_lossy().ends_with("T_Ficus.p3d"));
 		assert!(db.file("MOD/House_CO.paa").is_some());
 		assert!(db.file("other\\house_co.paa").is_none());
+		// A file that no model folder has comes from the work drive.
+		let empty = super::scan(&[]);
+		super::set_work_root(&d.to_string_lossy());
+		let found = empty.file("mod/house_co.paa");
+		super::set_work_root("");
+		assert!(found.is_some());
 		assert!(db.game_path("House").unwrap().ends_with("\\mod\\house.p3d"));
 		assert_eq!(db.game_path("a3\\x\\Y.p3d").as_deref(), Some("a3\\x\\Y.p3d"));
 		assert_eq!(db.game_path("missing"), None);
