@@ -14,6 +14,8 @@ const ROADWAY: f32 = 3e15;
 pub struct ModelInfo {
 	/// Footprint of the geometry LOD (or the visual LOD): min x, min z, max x, max z.
 	pub footprint: [f32; 4],
+	/// The convex hull (x, z) of the visual LOD, counterclockwise, for the overlap test of buildings. Empty when there is no visual LOD.
+	pub outline: Vec<[f32; 2]>,
 	/// Door positions (x, z), in the order door_1, door_2, ...
 	pub doors: Vec<[f32; 2]>,
 	/// Front angle in degrees (0, 90, 180, or 270).
@@ -40,6 +42,29 @@ fn door_number(name: &str, trigger: bool) -> Option<u32> {
 	let rest = n.strip_prefix("door_")?;
 	let rest = if trigger { rest.strip_suffix("_trigger")? } else { rest };
 	rest.parse().ok()
+}
+
+/// The convex hull (x, z) of the points, counterclockwise (monotone chain). Empty for fewer than 3 points not on one line.
+fn hull(points: &[[f32; 3]]) -> Vec<[f32; 2]> {
+	let mut p: Vec<[f32; 2]> = points.iter().map(|q| [q[0], q[2]]).collect();
+	p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+	p.dedup();
+	let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+	let mut h: Vec<[f32; 2]> = Vec::new();
+	for list in [p.clone(), p.into_iter().rev().collect()] {
+		let start = h.len();
+		for q in list {
+			while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], q) <= 0.0 {
+				h.pop();
+			}
+			h.push(q);
+		}
+		h.pop();
+	}
+	if h.len() < 3 {
+		h.clear();
+	}
+	h
 }
 
 /// Read the footprint, the doors, and the roadway of a model, and find its front.
@@ -78,6 +103,7 @@ pub fn model_info(b: &[u8]) -> Result<ModelInfo, String> {
 	doors.sort_by_key(|d| d.0);
 	doors.dedup_by_key(|d| d.0);
 	let f = [geo.min[0], geo.min[2], geo.max[0], geo.max[2]];
+	let outline = p3d::mesh(b, false).map(|m| hull(&m.positions)).unwrap_or_default();
 	// The side of a door: compare its offset from the footprint center with the half size (a porch puts the door some meters inside).
 	// `reach` 1 is on the footprint edge, 0 is the center. Use door_1 when its reach is 0.5 or more, else the door with the largest reach.
 	let (cx, cz, hx, hz) = ((f[0] + f[2]) / 2.0, (f[1] + f[3]) / 2.0, ((f[2] - f[0]) / 2.0).max(1e-3), ((f[3] - f[1]) / 2.0).max(1e-3));
@@ -116,6 +142,7 @@ pub fn model_info(b: &[u8]) -> Result<ModelInfo, String> {
 	snaps.dedup_by_key(|s| s.0);
 	Ok(ModelInfo {
 		footprint: f,
+		outline,
 		doors: doors.into_iter().map(|d| d.1).collect(),
 		front,
 		front_from,
@@ -123,4 +150,15 @@ pub fn model_info(b: &[u8]) -> Result<ModelInfo, String> {
 		roadway_h,
 		snaps: snaps.into_iter().map(|s| s.1).collect(),
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn hull_keeps_the_outer_points() {
+		// A square with a point in it and a point on one side: only the 4 corners stay.
+		let p = [[0.0, 5.0, 0.0], [4.0, 0.0, 0.0], [4.0, 0.0, 3.0], [0.0, 0.0, 3.0], [2.0, 1.0, 1.0], [2.0, 0.0, 0.0]];
+		assert_eq!(super::hull(&p), vec![[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]]);
+		assert!(super::hull(&[[0.0, 0.0, 0.0], [1.0, 0.0, 1.0], [2.0, 0.0, 2.0]]).is_empty());
+	}
 }

@@ -2,6 +2,7 @@
 // building model of the models within the size tolerance (or of all the models, with byWeight). Local meters (x east, y north), yaw in degrees clockwise from north. The same seed gives the same result.
 // A footprint becomes its smallest turned rectangle. A long footprint (a row of houses in one polygon) can become 2 or more parts
 // along its long side. The model turns with its long side along the long side of the part, and its front to the nearest road.
+// The large footprints come first. A building must not overlap (visual LOD outline) a building that is there or a new building.
 import type { BuildingInfo } from "./data";
 import { toWorld, overlap, type Placement } from "./buildings";
 import { weighted, type Weighted } from "./settlement";
@@ -35,7 +36,7 @@ export interface FootPlan {
 	missed: number[][][];
 	// The footprints with a random model (no model in the tolerance, with the fallback).
 	poor: number[][][];
-	// The parts that touch a building that is there.
+	// The parts where each model of the list overlaps a building (one that is there, or a new one).
 	skipped: number;
 }
 
@@ -160,6 +161,12 @@ export function nearRoad(grid: Grid<number[][]>, p: number[], reach: number): nu
 	return best;
 }
 
+// The outline of a model for the overlap test: the convex hull of the visual LOD, else the corners of the footprint.
+export function outlineOf(info: BuildingInfo): number[][] {
+	const f = info.footprint;
+	return info.outline.length >= 3 ? info.outline : [[f[0], f[1]], [f[2], f[1]], [f[2], f[3]], [f[0], f[3]]];
+}
+
 // The model in the rectangle with the yaw: the footprint center of the model on the rectangle center.
 export function placeAt(model: string, info: BuildingInfo, c: number[], yaw: number): Placement {
 	const f = info.footprint;
@@ -189,7 +196,7 @@ export function yaws(info: BuildingInfo, u: number[]): number[] {
 	return list.map((d) => (((base + d) % 360) + 360) % 360);
 }
 
-// The plan: a model in each footprint (or in each part of it). `existing` are the footprints of the buildings that are there.
+// The plan: a model in each footprint (or in each part of it). `existing` are the outlines of the buildings that are there.
 export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], roadLines: number[][][], s: FootSettings, existing: number[][][]): FootPlan {
 	const rnd = random(s.seed);
 	const out: FootPlan = { houses: [], missed: [], poor: [], skipped: 0 };
@@ -200,8 +207,9 @@ export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], 
 	const there = new Grid<number[][]>(32);
 	for (const e of existing) there.add(boxOf(e), e);
 	const maxLen = Math.max(...list.map((h) => Math.max(h.info.footprint[2] - h.info.footprint[0], h.info.footprint[3] - h.info.footprint[1])));
-	for (const poly of polys) {
-		const r = minRect(poly);
+	// The large footprints first: in a dense area the house gets its building, and the small shed next to it gets none.
+	const order = polys.map((poly) => ({ poly, r: minRect(poly) })).sort((a, b) => (b.r ? b.r.len * b.r.wid : 0) - (a.r ? a.r.len * a.r.wid : 0));
+	for (const { poly, r } of order) {
 		if (!r || r.len < 1 || r.wid < 1) {
 			out.missed.push(poly);
 			continue;
@@ -222,26 +230,35 @@ export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], 
 		if (poor) out.poor.push(poly);
 		const any = poor || s.byWeight;
 		for (const p of any ? [r] : best.rects) {
-			const pick = weighted(any ? list : fits(list, p, s.tolerance).list, rnd);
-			if (!pick) continue;
+			let pool = any ? list : fits(list, p, s.tolerance).list;
 			const road = nearRoad(roads, p.c, s.reach);
-			const options = yaws(pick.info, p.u).map((yaw) => placeAt(pick.model, pick.info, p.c, yaw));
-			let pl = options[Math.floor(rnd() * options.length)];
-			// The front to the road: the option with its front direction nearest to the direction to the road.
-			if (road) {
-				const score = (o: Placement) => {
-					const [c, t] = o.tip;
-					return ((t[0] - c[0]) * (road[0] - c[0]) + (t[1] - c[1]) * (road[1] - c[1])) / (Math.hypot(t[0] - c[0], t[1] - c[1]) || 1);
-				};
-				pl = options.reduce((a, b) => (score(b) > score(a) + 1e-9 ? b : a));
+			let found: { pl: Placement; ring: number[][] } | undefined;
+			// A model that overlaps a building: try an other model of the list, so that a dense area gets a smaller model, not none.
+			while (!found && pool.length) {
+				const pick = weighted(pool, rnd);
+				if (!pick) break;
+				pool = pool.filter((h) => h !== pick);
+				const options = yaws(pick.info, p.u).map((yaw) => placeAt(pick.model, pick.info, p.c, yaw));
+				let pl = options[Math.floor(rnd() * options.length)];
+				// The front to the road: the option with its front direction nearest to the direction to the road.
+				if (road) {
+					const score = (o: Placement) => {
+						const [c, t] = o.tip;
+						return ((t[0] - c[0]) * (road[0] - c[0]) + (t[1] - c[1]) * (road[1] - c[1])) / (Math.hypot(t[0] - c[0], t[1] - c[1]) || 1);
+					};
+					pl = options.reduce((a, b) => (score(b) > score(a) + 1e-9 ? b : a));
+				}
+				const ring = outlineOf(pick.info).map((q) => toWorld(q, [pl.x, pl.y], pl.yaw));
+				// Shrunk by 0.5 m, so that a touch at an edge is not a hit.
+				const small = shrink(ring, 0.5);
+				if (![...there.near(boxOf(small))].some((e) => overlap(e, small))) found = { pl, ring };
 			}
-			// A building that is there in the same place: no new building (shrunk by 0.5 m, so that a touch at an edge is not a hit).
-			const ring = shrink(pl.ring, 0.5);
-			if ([...there.near(boxOf(ring))].some((e) => overlap(e, ring))) {
+			if (!found) {
 				out.skipped++;
 				continue;
 			}
-			out.houses.push(pl);
+			there.add(boxOf(found.ring), found.ring);
+			out.houses.push(found.pl);
 		}
 	}
 	return out;

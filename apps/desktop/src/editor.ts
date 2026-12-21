@@ -13,7 +13,7 @@ import { stem, type Kind } from "./modeltree";
 import { formatLine, joinLines, parseObjectText, TB_CORNER, textCorner, textZMode } from "./objtext";
 import { inside, segDist } from "./shapes";
 import { ObjectStore, PackedChanges, type Change, type Fill, type Snapshot } from "./store";
-import { fromTb, fromText, fromThree, matrixOf, moveOrigin, toTb, toText, upAngles, type TextValues } from "./transform";
+import { centerShift, fromTb, fromText, fromThree, matrixOf, moveOrigin, tbAngles, toTb, toText, upAngles, type TextValues } from "./transform";
 import type { Viewer } from "./viewer";
 import { actionFor } from "./keys";
 import { onSettings, setting } from "./settings";
@@ -694,10 +694,13 @@ export class Editor {
 	// Use the object layers of a TB project (see loadTbLayers) as a new store: one layer for each TB layer, with its visible and locked
 	// state. They are text layers (relative z, TB corner), as an object text import: a new scan moves the objects to the new model
 	// offsets (see migrateOffsets).
+	// TB keeps a center for a model with autocenter = 0 too, but does not use it. Thus the center comes from the model (zero with
+	// autocenter = 0). A model that did not load uses the center of TB with the height 0, until it loads (see migrateOffsets).
 	async setTbLayers(tb: TbLayers, corner: [number, number]) {
 		const st = new ObjectStore();
 		const ids = tb.models.map((n) => st.modelId(n));
-		const offs = await Promise.all(tb.models.map(async (n) => (this.lib ? (await this.lib.model(n)).offset : [0, 0, 0])));
+		const loaded = await Promise.all(tb.models.map((n) => this.lib?.model(n)));
+		const offs = loaded.map((m, k) => (m && !m.error ? m.offset : [tb.centers[k][0], 0, tb.centers[k][1]]));
 		const g = (x: number, y: number) => this.ground(x, y);
 		const v = tb.values;
 		st.resize(tb.model.length);
@@ -708,7 +711,8 @@ export class Editor {
 			for (const end = i + l.count; i < end; i++) {
 				const o = i * 7;
 				const m = tb.model[i];
-				st.t.set(fromText(fromTb({ x: v[o], y: v[o + 1], yaw: v[o + 2], pitch: v[o + 3], roll: v[o + 4], scale: v[o + 5], z: v[o + 6] }), offs[m], 0, 0, true, g), i * 12);
+				const d = centerShift([offs[m][0], offs[m][2]], v[o + 2], v[o + 3], v[o + 4], v[o + 5]);
+				st.t.set(fromText(fromTb({ x: v[o] + d[0], y: v[o + 1] + d[1], yaw: v[o + 2], pitch: v[o + 3], roll: v[o + 4], scale: v[o + 5], z: v[o + 6] }), offs[m], 0, 0, true, g), i * 12);
 				st.model[i] = ids[m];
 				st.layer[i] = k;
 			}
@@ -1246,7 +1250,8 @@ export class Editor {
 	}
 
 	// Move the objects of the text layers from the offsets in `used` to the offsets of the library (see setLibrary). Returns true
-	// when an object moved.
+	// when an object moved. An old offset with the height 0 is the center of TB for a model that did not load (see setTbLayers). When the
+	// model then has autocenter = 0 (offset 0), its objects go back to the position in the TB layer.
 	async migrateOffsets(): Promise<boolean> {
 		const old = new Map(this.used);
 		const text = new Set(this.store.layers.flatMap((l, i) => (l.textMode ? [i] : [])));
@@ -1259,7 +1264,16 @@ export class Editor {
 			// An unknown old offset (a project file without offsets): the objects stay where they are.
 			const [a, b] = [old.get(m) ?? next.get(m)!, next.get(m)!];
 			if (a.some((v, k) => v !== b[k])) {
-				moveOrigin(this.store.t, id * 12, a, b);
+				const [t, i] = [this.store.t, id * 12];
+				moveOrigin(t, i, a, b);
+				if (!a[1] && !b.some(Boolean)) {
+					const r = tbAngles(t, i);
+					const d = centerShift([a[0], a[2]], r.yaw, r.pitch, r.roll, r.scale);
+					const [x, y] = [t[i + 9] - d[0], t[i + 11] - d[1]];
+					t[i + 10] += this.ground(x, y) - this.ground(t[i + 9], t[i + 11]);
+					t[i + 9] = x;
+					t[i + 11] = y;
+				}
 				moved.push(id);
 			}
 		}
@@ -1267,9 +1281,11 @@ export class Editor {
 		return moved.length > 0;
 	}
 
-	// Model offset of the binarizer (original origin = centered origin + offset). Zero without a model library.
+	// Model offset of the binarizer (original origin = centered origin + offset). A model that did not load keeps the offset that its
+	// objects use, else zero.
 	async offset(model: number): Promise<number[]> {
-		const off = this.lib ? (await this.lib.model(this.store.models[model])).offset : [0, 0, 0];
+		const m = await this.lib?.model(this.store.models[model]);
+		const off = m && !m.error ? m.offset : (this.used.get(model) ?? [0, 0, 0]);
 		this.used.set(model, off);
 		return off;
 	}

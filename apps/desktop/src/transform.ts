@@ -137,6 +137,17 @@ export function moveOrigin(t: Float32Array, i: number, a: ArrayLike<number>, b: 
 	for (let k = 0; k < 3; k++) t[i + 9 + k] += s[k];
 }
 
+// The shift (east, north) from the position in a TB layer (the model origin) to the position in the TB object text and the WRP (the
+// centered origin): the model center (x, z) with the TB angles (degrees) and the scale. TB does not use the height of the center.
+// TB turns the center by the roll, then the pitch, then the yaw. This is not the order of the object itself (see tbAxes).
+// Verified with the walls of a TB project, and with a scaled rock upside down (the only tilted sample, to the 1/64 m that TB shows).
+export function centerShift([x, z]: number[], yaw: number, pitch: number, roll: number, scale: number): [number, number] {
+	const [a, p, r] = [yaw * rad, pitch * rad, roll * rad];
+	const e = x * Math.cos(r);
+	const n = z * Math.cos(p) - x * Math.sin(r) * Math.sin(p);
+	return [scale * (e * Math.cos(a) + n * Math.sin(a)), scale * (n * Math.cos(a) - e * Math.sin(a))];
+}
+
 // Transform from text values with the angles of the tool (see fromTb for the angles of a TB text). ground(x, y) gives the terrain
 // height at local meters. off is the model offset.
 export function fromText(v: TextValues, off: ArrayLike<number>, xll: number, yll: number, relative: boolean, ground: (x: number, y: number) => number): Float32Array {

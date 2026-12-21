@@ -216,7 +216,7 @@ function FootprintPanel({ st, busy, redraw, onError, run, set, list, setList, nu
 			{num("Clear m", "clear", "Delete the objects that are there within this distance of each new building (visible layers that are not locked)", 0.5)}
 			<b className="sub">Actions</b>
 			{st.editing !== undefined && <div className="muted">Editing {st.ed.store.fills[st.editing]?.name}: Commit replaces it.</div>}
-			<div className="muted">{r ? `${r.houses.length} buildings, ${r.poor?.length ?? 0} random models, ${r.missed?.length ?? 0} footprints without a building, ${r.skipped ?? 0} parts with a building there` : "No plan."}</div>
+			<div className="muted">{r ? `${r.houses.length} buildings, ${r.poor?.length ?? 0} random models, ${r.missed?.length ?? 0} footprints without a building, ${r.skipped ?? 0} parts without space (overlap)` : "No plan."}</div>
 			<div className="row wrap">
 				<button disabled={busy} onClick={() => run(() => st.generate(st.point ?? [0, 0], (Math.random() * 2 ** 31) >>> 0))} title="A new plan with a new seed (other models of a near size)"><Icon name="refresh-line" /> Generate again</button>
 				<button disabled={busy || !r?.houses.length} onClick={() => run(async () => onError(await st.commit()))} title="Put the buildings on the map (one undo step; a new layer)"><Icon name="check-line" /> Commit</button>

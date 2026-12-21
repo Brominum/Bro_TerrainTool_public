@@ -1774,6 +1774,8 @@ struct TbLayer {
 struct TbLayers {
 	layers: Vec<TbLayer>,
 	models: Vec<String>,
+	/// The center (x, z) that the project keeps for each model in `models` (see `alb::Tv4p::deltas`). Zero when it has none.
+	centers: Vec<[f64; 2]>,
 	/// Objects with a template that no library has. They are not sent.
 	unknown: usize,
 	/// The template libraries that were read.
@@ -1798,6 +1800,7 @@ fn tml_models(paths: Vec<String>) -> Result<Vec<String>, String> {
 /// object comes from the template libraries of the project, then from the libraries in `templates` (for example P:\TemplateLibs).
 /// The objects of the layers are in the large result (see `BigResult`), in the order of the layers: 7 f32 for each object (x and y in
 /// map meters, from the corner `xll`, `yll`, then yaw, pitch, roll, scale, z of TB), then one u32 model index for each object.
+/// The position is the model origin, as in the layer. `Editor.setTbLayers` moves it to the centered origin.
 #[tauri::command]
 async fn open_tb_layers(path: String, templates: String, xll: f64, yll: f64, big: State<'_, BigResult>) -> Result<TbLayers, String> {
 	let out = big.0.clone();
@@ -1846,9 +1849,7 @@ async fn open_tb_layers(path: String, templates: String, xll: f64, yll: f64, big
 					models.push(m.clone());
 					models.len() - 1
 				});
-				// The layer keeps the model origin. The tool, as the object text of TB, uses the centered origin.
-				let d = tv4p.deltas.get(&alb::model_key(m)).map_or([0.0; 2], |&d| alb::center_shift(d, o.yaw as f64, o.scale as f64));
-				for v in [(o.x + d[0] - xll) as f32, (o.y + d[1] - yll) as f32, o.yaw, o.pitch, o.roll, o.scale, o.z] {
+				for v in [(o.x - xll) as f32, (o.y - yll) as f32, o.yaw, o.pitch, o.roll, o.scale, o.z] {
 					values.extend(v.to_le_bytes());
 				}
 				model.extend((k as u32).to_le_bytes());
@@ -1865,7 +1866,8 @@ async fn open_tb_layers(path: String, templates: String, xll: f64, yll: f64, big
 		}
 		values.extend(model);
 		*out.lock().unwrap_or_else(PoisonError::into_inner) = values;
-		Ok(TbLayers { layers, models, unknown, libs, shapes, errors })
+		let centers = models.iter().map(|m| tv4p.deltas.get(&alb::model_key(m)).copied().unwrap_or_default()).collect();
+		Ok(TbLayers { layers, models, centers, unknown, libs, shapes, errors })
 	})
 	.await
 	.map_err(|e| e.to_string())?

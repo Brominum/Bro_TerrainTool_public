@@ -13,7 +13,7 @@ import type { Editor, Step } from "./editor";
 import { nameLength } from "./fencetool";
 import type { HeightBrush } from "./heightbrush";
 import type { MaskView } from "./maskview";
-import { footPlan } from "./footprints";
+import { footPlan, outlineOf } from "./footprints";
 import { DEFAULT_SETTLE, plan, type FenceModel, type SettlePlan, type SettleRoad, type SettleSettings, type Tier } from "./settlement";
 import { curve, inside, roadId } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
@@ -179,10 +179,10 @@ export class SettleTool {
 			const o = id * 12;
 			const [x, y] = [st.t[o + 9], st.t[o + 11]];
 			if (Math.abs(x - p[0]) > reach || Math.abs(y - p[1]) > reach || (this.editing !== undefined && st.fill[id] === this.editing)) continue;
-			const f = this.ed.infos.get(st.models[st.model[id]])?.footprint;
-			if (!f || /fence/i.test(st.models[st.model[id]])) continue;
+			const info = this.ed.infos.get(st.models[st.model[id]]);
+			if (!info || /fence/i.test(st.models[st.model[id]])) continue;
 			const w = (mx: number, mz: number) => [st.t[o] * mx + st.t[o + 6] * mz + x, st.t[o + 2] * mx + st.t[o + 8] * mz + y];
-			out.push([w(f[0], f[1]), w(f[2], f[1]), w(f[2], f[3]), w(f[0], f[3])]);
+			out.push(outlineOf(info).map((q) => w(q[0], q[1])));
 		}
 		return out;
 	}

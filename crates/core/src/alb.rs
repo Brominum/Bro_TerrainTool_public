@@ -186,8 +186,8 @@ pub struct Tv4p {
 	/// Template libraries (`.tml`), relative to the project folder.
 	pub libs: Vec<String>,
 	/// The center shift of each model (`objManager.mobjectsDelta`, x and z in model space), by its lowercase game path (see
-	/// `model_key`). The layers keep the position of the model origin. The object text and the WRP export add this shift (see
-	/// `center_shift`).
+	/// `model_key`). The layers keep the position of the model origin. The object text and the WRP export add this shift, but not
+	/// for a model with `autocenter = 0`: TB keeps the center of such a model here too.
 	#[serde(skip)]
 	pub deltas: std::collections::HashMap<String, [f64; 2]>,
 }
@@ -195,16 +195,6 @@ pub struct Tv4p {
 /// The key of a model path in `Tv4p::deltas`: lowercase, `\`, no leading `\`.
 pub fn model_key(path: &str) -> String {
 	path.replace('/', "\\").trim_start_matches('\\').to_ascii_lowercase()
-}
-
-/// The shift (east, north) from the position that a TB layer keeps (the model origin) to the position of the object text and
-/// the WRP (the centered origin): the center shift `delta` of the model, turned by the yaw (degrees) and scaled.
-/// Verified with the walls of a TB project (Wall_L_2m5_EP1 and others, against the TB object text, to 0.001 mm).
-/// shortcut: the pitch and the roll are not used, and the scale is not verified (the walls have scale 1). Check a tilted, scaled
-/// object against the TB object text when one is available.
-pub fn center_shift(delta: [f64; 2], yaw: f64, scale: f64) -> [f64; 2] {
-	let (s, c) = yaw.to_radians().sin_cos();
-	[scale * (delta[0] * c + delta[1] * s), scale * (delta[1] * c - delta[0] * s)]
 }
 
 /// Read the project settings and the imported files of a `.tv4p` file.
@@ -395,16 +385,12 @@ pub fn tv4s(b: &[u8]) -> Result<Tv4s, String> {
 mod tests {
 	use super::*;
 
-	// One tree with a root (child 0 only), a cell node (cell 1 only), and one cell with one group of two objects.
 	#[test]
-	fn shifts_the_layer_position_to_the_center() {
-		// Wall_L_2m5_EP1 of a TB project: the position in the layer, and the position in the object text of TB.
-		let d = super::center_shift([-1.2499985694885254, 0.20266717672348022], 332.57269287109375, 1.0);
-		assert!((204191.98409438133 + d[0] - 204190.781247).abs() < 1e-5);
-		assert!((4671.45448268618 + d[1] - 4671.058591).abs() < 1e-5);
+	fn makes_model_keys() {
 		assert_eq!(super::model_key("\\CA/Structures_E\\x.p3d"), "ca\\structures_e\\x.p3d");
 	}
 
+	// One tree with a root (child 0 only), a cell node (cell 1 only), and one cell with one group of two objects.
 	#[test]
 	fn reads_object_tree() {
 		let node = |kind: u8, extra: &[u8]| {

@@ -140,7 +140,7 @@ export interface SettlePlan {
 	props: Prop[];
 	// The connector road (local meters), when one was made.
 	connector?: number[][];
-	// Footprints: the footprints without a building, the footprints with a random model, and the number of parts with a building there.
+	// Footprints: the footprints without a building, the footprints with a random model, and the number of parts without space (each model overlaps a building).
 	missed?: number[][][];
 	poor?: number[][][];
 	skipped?: number;

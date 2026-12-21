@@ -209,9 +209,11 @@ export interface Project {
 export const loadProject = (path: string) => invoke<Project>("open_tv4p", { path });
 // The object layers and the shape layers of a TB project (see open_tb_layers in main.rs). `values`: 7 for each object (x and y in map
 // meters, yaw, pitch, roll, scale, and z of TB), `model`: the index in `models` of each object. The objects are in the order of `layers`.
+// The position is the model origin. `centers` has the center (x, z) that TB keeps for each model.
 export interface TbLayers {
 	layers: { name: string; visible: boolean; locked: boolean; count: number }[];
 	models: string[];
+	centers: [number, number][];
 	// Objects with a template that no library has (not in `values`).
 	unknown: number;
 	libs: string[];
@@ -542,6 +544,8 @@ export const maskTileFix = (tilePx: number, overlapPx: number, layersCfg: string
 export interface BuildingInfo {
 	// min x, min z, max x, max z of the geometry LOD.
 	footprint: number[];
+	// The convex hull [x, z] of the visual LOD (empty without a visual LOD).
+	outline: number[][];
 	doors: number[][];
 	front: number;
 	frontFrom: string;
