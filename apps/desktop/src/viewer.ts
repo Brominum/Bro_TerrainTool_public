@@ -4,15 +4,14 @@ import * as THREE from "three";
 import type { Dds, Picture, Terrain } from "./data";
 import type { Model, ModelLibrary } from "./models";
 import type { ObjectStore } from "./store";
-import { DEFAULT_ENV, DEFAULT_LATITUDE, farShadowUniforms, fogUniforms, groundUniforms, skyLook, SURFACE_ORDER, windUniforms, withFog, type Environment } from "./env";
-import { dayOfYear, DEFAULT_LIGHT, exposure, groundAdapt, lightAt, meanLuminance, sunVector, type WorldLight } from "./lighting";
+import { DEFAULT_ENV, DEFAULT_LATITUDE, farShadowUniforms, fogUniforms, groundUniforms, SURFACE_ORDER, windUniforms, withFog, type Environment } from "./env";
+import { dayOfYear, DEFAULT_LIGHT, exposure, HAZE, lightAt, shadowStrength, SKY_FROM, SKY_LIGHT, SKY_TO, skyColors, sunVector, type WorldLight } from "./lighting";
 import { Post } from "./post";
 import { codeName, held, is } from "./keys";
 import { onSettings, setting } from "./settings";
 import { toThree } from "./transform";
 import { Clutter, type ClutterItem } from "./clutter";
 import { Reflector } from "three/examples/jsm/objects/Reflector.js";
-import { Sky } from "three/examples/jsm/objects/Sky.js";
 import { SEA_COLOR, waterMaterial, waterUniforms } from "./water";
 import type { CutGrid } from "./cutter";
 import { ObjectGrid, type Bucket } from "./cells";
@@ -427,32 +426,38 @@ function chunkGeometry(cells: number): THREE.BufferGeometry {
 	return g;
 }
 
-// The sky dome (Preetham sky of three.js) from the sun position, without clouds. Its values are about 8 times too bright for this view, so
-// `uSkyScale` brings them down (the sun disc is cut at 4, so that the bloom stays small). At night `uSkyFloor` keeps the night color.
-const SKY_SCALE = 0.12;
-// The haze color is the fogColor of the lighting table times the exposure times this value. 0.5 matched the far hills of an Arma 3
-// screenshot at 08:25 (the user, Nov 2026).
-const HAZE_SCALE = 0.5;
-function makeSky(): Sky {
-	const sky = new Sky();
-	const u = sky.material.uniforms;
-	u.turbidity.value = 4;
-	u.rayleigh.value = 1.5;
-	u.mieCoefficient.value = 0.004;
-	u.mieDirectionalG.value = 0.8;
-	u.cloudCoverage.value = 0;
-	u.showSunDisc.value = 1;
-	u.uSkyScale = { value: SKY_SCALE };
-	u.uSkyFloor = { value: new THREE.Color() };
-	u.uSkyHaze = { value: new THREE.Color() };
-	u.uSkyHazeK = { value: 0 };
-	// The haze (skyLook in env.ts) is stronger near the horizon. The sun disc stays.
-	sky.material.fragmentShader = sky.material.fragmentShader
-		.replace("uniform float time;", "uniform float time;\nuniform float uSkyScale;\nuniform vec3 uSkyFloor;\nuniform vec3 uSkyHaze;\nuniform float uSkyHazeK;")
-		.replace(
-			"gl_FragColor = vec4( texColor, 1.0 );",
-			"float skyF = uSkyHazeK * (0.7 + 0.3 * (1.0 - clamp(direction.y, 0.0, 1.0)));\nvec3 skyC = mix(texColor * uSkyScale, uSkyHaze, skyF) + sundiscColor * uSkyScale * skyF;\ngl_FragColor = vec4( min( max( skyC, uSkyFloor ), vec3( 4.0 ) ), 1.0 );",
-		);
+// The sky dome: the horizon color up to SKY_FROM degrees, then a linear blend to the zenith color at SKY_TO degrees (see skyColors in
+// lighting.ts), and the sun disc. The colors are scene values (the table x the exposure); the tone curve comes after, as for all
+// materials.
+function makeSky(): THREE.Mesh<THREE.SphereGeometry, THREE.ShaderMaterial> {
+	const m = new THREE.ShaderMaterial({
+		uniforms: { uHorizon: { value: new THREE.Color() }, uZenith: { value: new THREE.Color() }, uSunDir: { value: new THREE.Vector3(0, 1, 0) }, uSunDisc: { value: 0 } },
+		vertexShader: `varying vec3 vDir;
+void main() {
+	vec4 w = modelMatrix * vec4(position, 1.0);
+	vDir = w.xyz - cameraPosition;
+	gl_Position = projectionMatrix * viewMatrix * w;
+	gl_Position.z = gl_Position.w;
+}`,
+		fragmentShader: `uniform vec3 uHorizon;
+uniform vec3 uZenith;
+uniform vec3 uSunDir;
+uniform float uSunDisc;
+varying vec3 vDir;
+void main() {
+	vec3 d = normalize(vDir);
+	float e = degrees(asin(clamp(d.y, -1.0, 1.0)));
+	vec3 c = mix(uHorizon, uZenith, clamp((e - ${SKY_FROM.toFixed(1)}) / ${(SKY_TO - SKY_FROM).toFixed(1)}, 0.0, 1.0));
+	// The sun disc (0.5 degrees): bright enough to be white after the tone curve.
+	c += vec3(uSunDisc * 50.0 * smoothstep(0.99996, 0.99998, dot(d, uSunDir)));
+	gl_FragColor = vec4(c, 1.0);
+	#include <tonemapping_fragment>
+	#include <colorspace_fragment>
+}`,
+		side: THREE.BackSide,
+		depthWrite: false,
+	});
+	const sky = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), m);
 	sky.frustumCulled = false;
 	sky.renderOrder = -1;
 	return sky;
@@ -696,20 +701,29 @@ export class Viewer {
 		const k = lightAt(light, THREE.MathUtils.radToDeg(el));
 		// The light comes from the sun to 3 degrees below the horizon (the red light of the table), then from the moon (opposite to the sun).
 		const dir = el > THREE.MathUtils.degToRad(-3) ? sunDir.clone().setY(Math.max(0.03, sunDir.y)).normalize() : new THREE.Vector3(-east, Math.max(0.35, -up), north).normalize();
-		const x = exposure(light, k, dir.y) * 2 ** e.ev * this.adapt;
+		const x = exposure(k) * 2 ** e.ev;
 		// Three.js divides the light by pi for a Lambert material. The view shows ground color x exposure x (sun x cos + sky light).
 		const top = Math.max(...k.diffuse, 1e-9);
 		this.sun.color.setRGB(k.diffuse[0] / top, k.diffuse[1] / top, k.diffuse[2] / top);
 		this.sun.intensity = Math.PI * x * top;
+		// As in the game, the shadows fade out when the sun is low.
+		const shade = e.shadows ? shadowStrength(THREE.MathUtils.radToDeg(el)) : 0;
+		// castShadow stays on: a change of it compiles all the materials again.
 		this.sun.castShadow = e.shadows;
-		this.setSkyLight(k.ambient, k.mid, k.ground, Math.PI * x);
-		const look = skyLook(el);
-		this.updateSky(sunDir, el <= 0 ? look.sky : new THREE.Color(0, 0, 0), look.sky, look.skyHaze, 2 ** e.ev * this.adapt);
+		this.sun.shadow.intensity = shade;
+		this.setSkyLight(k.ambient, k.mid, k.ground, Math.PI * x * SKY_LIGHT);
+		const sk = skyColors(k);
+		const horizon = new THREE.Color(sk.horizon[0] * x, sk.horizon[1] * x, sk.horizon[2] * x);
+		const u = this.sky.material.uniforms;
+		u.uHorizon.value.copy(horizon);
+		u.uZenith.value.setRGB(sk.zenith[0] * x, sk.zenith[1] * x, sk.zenith[2] * x);
+		u.uSunDir.value.copy(sunDir);
+		u.uSunDisc.value = el > THREE.MathUtils.degToRad(-1) ? 1 : 0;
 		if (!this.farMaterial.uniforms.uSun.value.equals(dir)) {
 			this.farMaterial.uniforms.uSun.value.copy(dir);
 			this.farDirty = true;
 		}
-		farShadowUniforms.uFarOn.value = e.shadows ? 1 : 0;
+		farShadowUniforms.uFarOn.value = shade;
 		this.sunDir.copy(dir);
 		this.sea.visible = e.sea;
 		detailUniforms.uDetailOn.value = this.detailReady && e.detail ? 1 : 0;
@@ -718,13 +732,14 @@ export class Viewer {
 		overlayUniforms.uContour.value = e.contours ? setting("contourStep") : 0;
 		const [a0, a1] = [Math.min(e.slopeMin, e.slopeMax), Math.max(e.slopeMin, e.slopeMax)].map((a) => THREE.MathUtils.degToRad(Math.max(0, Math.min(90, a))));
 		(overlayUniforms.uSlope.value as THREE.Vector3).set(e.slope ? 1 : 0, Math.cos(a1), Math.cos(a0));
-		(this.scene.background as THREE.Color).copy(look.sky);
-		fogUniforms.uFogColor.value.copy(look.sky);
+		(this.scene.background as THREE.Color).copy(horizon);
+		// The height fog and the water without a reflection use the horizon color of the sky.
+		fogUniforms.uFogColor.value.copy(horizon);
 		fogUniforms.uFogK.value = (Math.max(0, e.fogDensity) / 100) * 0.05;
 		fogUniforms.uHazeK.value = e.haze ? 1 : 0;
 		fogUniforms.uHaze.value.set(light.hazeBeta, light.hazeDecay, light.hazeBase);
 		fogUniforms.uRayleigh.value.set(k.rayleigh[0] / 1000, k.rayleigh[1] / 1000, k.rayleigh[2] / 1000);
-		fogUniforms.uHazeColor.value.setRGB(k.fog[0] * x * HAZE_SCALE, k.fog[1] * x * HAZE_SCALE, k.fog[2] * x * HAZE_SCALE);
+		fogUniforms.uHazeColor.value.copy(horizon).multiplyScalar(HAZE);
 		fogUniforms.uFogBase.value = e.fogBase;
 		fogUniforms.uFogDecay.value = Math.max(0, e.fogDecay) / 100;
 		this.redraw();
@@ -747,16 +762,6 @@ export class Viewer {
 			c[8].setComponent(i, (-0.5 * q) / 0.429043);
 		}
 		this.probe.intensity = 1;
-	}
-
-	// The sky dome for a sun position. `scale` is the exposure change (2^EV).
-	private updateSky(sunDir: THREE.Vector3, floor: THREE.Color, haze: THREE.Color, hazeK: number, scale: number) {
-		const u = this.sky.material.uniforms;
-		u.sunPosition.value.copy(sunDir);
-		u.uSkyFloor.value.copy(floor).multiplyScalar(scale);
-		u.uSkyHaze.value.copy(haze).multiplyScalar(scale);
-		u.uSkyHazeK.value = hazeK;
-		u.uSkyScale.value = SKY_SCALE * scale;
 	}
 
 	// Make the far terrain shadows again when the heights or the sun changed.
@@ -945,12 +950,7 @@ export class Viewer {
 		this.redraw();
 	}
 
-	// The exposure change for the brightness of the satellite image (see groundAdapt). 1: no image.
-	private adapt = 1;
-
 	setSatellite(p: Picture) {
-		this.adapt = groundAdapt(meanLuminance(p.rgba));
-		this.setEnvironment(this.env);
 		this.satTex?.dispose();
 		this.satTex = new THREE.DataTexture(p.rgba, p.width, p.height, THREE.RGBAFormat);
 		this.satTex.colorSpace = THREE.SRGBColorSpace;
@@ -1731,11 +1731,10 @@ export class Viewer {
 	}
 
 	private resize() {
-		const w = this.canvas.clientWidth;
-		const h = this.canvas.clientHeight;
+		let [w, h, ratio] = [this.canvas.clientWidth, this.canvas.clientHeight, window.devicePixelRatio];
 		if (!w || !h) return;
 		// The UI size (Settings tab) changes the pixel ratio of the window, and the view size in CSS pixels with it.
-		if (this.renderer.getPixelRatio() !== window.devicePixelRatio) this.renderer.setPixelRatio(window.devicePixelRatio);
+		if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
 		this.renderer.setSize(w, h, false);
 		this.post.setSize(Math.round(w * this.renderer.getPixelRatio()), Math.round(h * this.renderer.getPixelRatio()));
 		this.reflector.getRenderTarget().setSize(Math.ceil((w * this.renderer.getPixelRatio()) / 2), Math.ceil((h * this.renderer.getPixelRatio()) / 2));
@@ -2006,6 +2005,7 @@ export class Viewer {
 		this.look.set(0, 0);
 		this.redraw();
 	}
+
 
 	// Camera smoothing: the velocity follows the keys, and the mouse look not applied yet. A higher rate is less smooth.
 	private vel = new THREE.Vector3();

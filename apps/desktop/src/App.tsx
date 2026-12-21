@@ -1141,8 +1141,9 @@ export function App() {
 		}, 500);
 		return () => clearInterval(timer);
 	}, [sat]);
-	const loadSat = async (path: string) => {
-		const { maskScaled, ...z } = await satOpen(path);
+	// `open`: makes the image in the core from the path (a file, or a layers folder for satFromTiles).
+	const loadSat = async (path: string, open: typeof satOpen = satOpen) => {
+		const { maskScaled, ...z } = await open(path);
 		opened.current++;
 		setSat(z);
 		setSatSrc(path);

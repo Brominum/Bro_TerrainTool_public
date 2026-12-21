@@ -187,6 +187,7 @@ if (uFogK > 0.0 || uHazeK > 0.0) {
 // camera the shadow map gives the shadows. It changes only the sun light (not the sky light).
 export const farShadowUniforms = {
 	uFarShadow: { value: null as THREE.Texture | null },
+	// The strength of the far shadows: 0 is off (see shadowStrength in lighting.ts).
 	uFarOn: { value: 0 },
 	// Map size in meters (east, north).
 	uFarSize: { value: new THREE.Vector2(1, 1) },
@@ -199,11 +200,11 @@ uniform float uFarOn;
 uniform vec2 uFarSize;
 uniform vec3 uFarFocus;
 float farShadow(vec3 w) {
-	if (uFarOn < 0.5) return 1.0;
+	if (uFarOn <= 0.0) return 1.0;
 	vec2 uv = vec2(w.x, -w.z) / uFarSize;
 	if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 1.0;
 	float f = smoothstep(0.7, 0.95, length(w.xz - uFarFocus.xy) / uFarFocus.z);
-	return mix(1.0, texture2D(uFarShadow, uv).r, f);
+	return mix(1.0, texture2D(uFarShadow, uv).r, f * uFarOn);
 }`;
 
 // Add the height fog and the far terrain shadows to a built-in material (Lambert, Phong, basic). An onBeforeCompile of the
@@ -258,20 +259,4 @@ mvPosition = modelViewMatrix * mvPosition;`,
 	};
 	m.customProgramCacheKey = () => `${key}|wind`;
 	return m;
-}
-
-// The look of the sky dome for a sun height (radians): the horizon color (also the color of the height fog and of the water without a
-// reflection) and how much the sky dome goes to it (0 to 1), as the pale haze sky of Arma 3. 0 at night and at the horizon, for the
-// sunset colors. The values are sRGB (as a color picker shows them).
-// The day color matches the sky of an Arma 3 screenshot at 08:25 (the user, Nov 2026).
-export function skyLook(el: number): { sky: THREE.Color; skyHaze: number } {
-	const srgb = (c: number[]) => new THREE.Color().setRGB(c[0], c[1], c[2], THREE.SRGBColorSpace);
-	const mix = (a: number[], b: number[], t: number) => srgb(a.map((x, i) => x + (b[i] - x) * t));
-	const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
-	// 0 at the horizon, 1 from 15 degrees up.
-	const high = clamp01(el / THREE.MathUtils.degToRad(15));
-	// Twilight: from 8 degrees below the horizon to the horizon.
-	const dusk = clamp01((el + THREE.MathUtils.degToRad(8)) / THREE.MathUtils.degToRad(8));
-	if (el > 0) return { sky: mix([0.93, 0.6, 0.45], [0.89, 0.94, 1], high), skyHaze: 0.9 * high };
-	return { sky: mix([0.03, 0.05, 0.1], [0.6, 0.4, 0.4], dusk), skyHaze: 0 };
 }

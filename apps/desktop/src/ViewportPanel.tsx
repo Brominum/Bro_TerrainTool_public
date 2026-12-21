@@ -101,7 +101,7 @@ export function ViewportGroups({ env, setEnv, terrain, viewer, redraw, drawDist,
 			</Group>
 			<Group label="Air">
 				<Stack>
-					<SBtn icon="haze-2-line" label="Haze" on={env.haze} onClick={() => envSet({ haze: !env.haze })} title="The haze of the air, as Arma 3: far ground goes to the fog color of the lighting table (hazeBaseBeta0 and hazeDensityDecay of the world, and the Rayleigh values of the table)" />
+					<SBtn icon="haze-2-line" label="Haze" on={env.haze} onClick={() => envSet({ haze: !env.haze })} title="The haze of the air, as Arma 3: far ground goes to the horizon color (fogColor of the lighting table). It uses hazeBaseBeta0 and hazeDensityDecay of the world, and the Rayleigh values of the table" />
 				</Stack>
 				<div className="rcol">
 					<label title="Fog density as in 3DEN, 0 to 10 %">Fog {env.fogDensity.toFixed(1)} % <input type="range" min={0} max={10} step={0.1} value={env.fogDensity} onChange={(e) => envSet({ fogDensity: Number(e.target.value) })} /></label>

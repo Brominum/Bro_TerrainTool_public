@@ -856,23 +856,28 @@ async fn sat_open(path: String, state: State<'_, SatState>, mask: State<'_, Mask
 	let (s, m) = (state.0.clone(), mask.0.clone());
 	tauri::async_runtime::spawn_blocking(move || {
 		// The old image stays until the new image is complete, so that a failed import does not lose it (two images are in memory for a short time).
-		let img = Sat::import(std::path::Path::new(&path))?;
-		// An open mask of another size is scaled to the image (nearest neighbor). The third value tells the UI that the mask changed.
-		let mut mask = m.lock().unwrap_or_else(PoisonError::into_inner);
-		let scaled = match mask.as_ref() {
-			Some(old) if (old.width, old.height) != (img.width, img.height) => {
-				*mask = Some(old.resized(img.width, img.height));
-				true
-			}
-			_ => false,
-		};
-		let size = (img.width, img.height, scaled);
-		*s.lock().unwrap_or_else(PoisonError::into_inner) = Some(img);
-		Ok(size)
+		Ok(use_sat(Sat::import(std::path::Path::new(&path))?, &s, &m))
 	})
 	.await
 	.map_err(|e| e.to_string())?
 }
+
+/// Make a new satellite image the open image. An open mask of another size is scaled to the image (nearest neighbor). Returns the
+/// image size and true when the mask changed.
+fn use_sat(img: Sat, s: &Mutex<Option<Sat>>, m: &Mutex<Option<Mask>>) -> (u32, u32, bool) {
+	let mut mask = m.lock().unwrap_or_else(PoisonError::into_inner);
+	let scaled = match mask.as_ref() {
+		Some(old) if (old.width, old.height) != (img.width, img.height) => {
+			*mask = Some(old.resized(img.width, img.height));
+			true
+		}
+		_ => false,
+	};
+	let size = (img.width, img.height, scaled);
+	*s.lock().unwrap_or_else(PoisonError::into_inner) = Some(img);
+	size
+}
+
 
 /// Binary result: w x h RGBA pixels at a level of the mip pyramid. Alpha 0 is outside the image. See `Sat::region`.
 #[tauri::command]

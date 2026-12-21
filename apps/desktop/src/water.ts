@@ -146,7 +146,7 @@ vec3 sLit = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;
 float sAlpha = sFres + (1.0 - sFres) * sBody;
 vec3 sCol = sRefl * sFres + sLit * (1.0 - sFres) * sBody;
 float sF = sFoam * 0.45;
-sCol = mix(sCol, vec3(0.9) * min(1.0, dot(uSky, vec3(0.4))), sF);
+sCol = mix(sCol, vec3(0.9 * dot(uSky, vec3(0.2126, 0.7152, 0.0722))), sF);
 sAlpha = mix(sAlpha, 1.0, sF);
 // Normal blending gives color x alpha + ground x (1 - alpha). Divide by alpha so the result is the sum above. The sun highlights add on top.
 float sA = clamp(sAlpha, 0.02, 1.0);

@@ -13,11 +13,12 @@ export interface LightKey {
 	ground: number[];
 	// Color of the haze and the fog.
 	fog: number[];
+	// Color of the sky at the zenith (see skyColors).
+	sky: number[];
 	// Rayleigh scattering in 1/km for red, green, blue (as the air of the earth at sea level).
 	rayleigh: number[];
-	// Limits of the eye adaptation.
-	apMin: number;
-	apMax: number;
+	// apertureStandard: the aperture of the eye adaptation of the game (see exposure).
+	apStd: number;
 }
 
 export interface WorldLight {
@@ -35,24 +36,24 @@ export interface WorldLight {
 }
 
 // CAWorld of a3\map_data (the same table as Altis and Stratis), overcast 0.25. Order: angle, diffuse, ambient, ambientMid,
-// groundReflection, fogColor, rayleigh, apertureMin, apertureMax.
+// groundReflection, fogColor, rayleigh, apertureStandard, sky.
 const CAWORLD: (number | number[])[][] = [
-	[-24, [2.24, 3.04, 4.8], [0.346, 0.478, 0.746], [0.2547, 0.3519, 0.5492], [0.3107, 0.4292, 0.6699], [0.0916, 0.1394, 0.2238], [0.007, 0.01388, 0.035], 4, 8],
-	[-12, [0.1, 0.18, 0.3], [0.346, 0.478, 0.746], [0.3184, 0.4398, 0.6865], [0.3107, 0.4292, 0.6699], [0.0956, 0.1435, 0.235], [0.007, 0.01388, 0.035], 4, 8],
-	[-10, [0.1, 0.18, 0.3], [0.346, 0.478, 0.746], [0.3184, 0.4398, 0.6865], [0.3107, 0.4292, 0.6699], [0.0956, 0.1435, 0.235], [0.007, 0.01388, 0.035], 4, 10],
-	[-5, [1.28, 1.44, 2.24], [4.1955, 5.7961, 9.0458], [2.8616, 3.9534, 6.1699], [2.5578, 3.5337, 5.5149], [2.784, 4.2285, 7.0124], [0.007, 0.01388, 0.035], 5, 18],
-	[-2, [8, 6.72, 6.4], [23.4079, 32.8428, 50.1599], [13.1859, 18.5006, 28.2555], [11.1428, 15.6341, 23.8775], [14.8056, 22.7469, 38.4947], [0.007, 0.038, 0.0675], 6, 20],
-	[0, [48, 24.32, 14.08], [55.6484, 69.0869, 104.0761], [29.5988, 36.5763, 54.3985], [22.6301, 30.6229, 44.9714], [30.1035, 45.9206, 79.0854], [0.007, 0.038, 0.0675], 7, 22],
-	[2, [320.9043, 141.8735, 74.3147], [103.365, 120.5925, 156.3986], [61.3065, 60.6347, 66.5134], [56.9244, 51.9983, 53.093], [48.8403, 75.0187, 128.5477], [0.007, 0.038, 0.0675], 8, 24],
-	[6, [1117.4538, 646.9469, 411.6935], [261.5278, 313.5229, 407.4246], [143.8794, 142.4825, 154.7053], [131.2414, 120.1895, 119.0843], [121.8953, 186.9672, 327.1925], [0.007, 0.027, 0.045], 8, 26],
-	[12, [5042.7675, 3277.7989, 2269.2454], [741.4104, 900.0111, 1169.4412], [432.6645, 426.381, 454.208], [380.9213, 348.7789, 337.8369], [334.6768, 517.018, 914.0139], [0.007, 0.018, 0.04], 20, 35],
-	[24, [57052.4017, 42789.3013, 35372.4891], [6204.4487, 7602.2325, 9955.6441], [3616.3739, 3589.8317, 3775.6271], [2963.299, 2706.6353, 2599.3032], [2717.4437, 4547.189, 8840.75], [0.007, 0.01388, 0.035], 45, 80],
-	[45, [150562.1908, 130989.106, 127977.8622], [14206.048, 17172.7729, 21965.1747], [14754.102, 14754.102, 15404.6766], [14157.0429, 12750.84, 12218.7632], [9830.4, 14417.92, 24248.32], [0.007, 0.01388, 0.035], 70, 120],
-	[90, [150562.1908, 130989.106, 127977.8622], [14206.048, 17172.7729, 21965.1747], [14754.102, 14754.102, 15404.6766], [14157.0429, 12750.84, 12218.7632], [9830.4, 14417.92, 24248.32], [0.007, 0.01388, 0.035], 70, 120],
+	[-24, [2.24, 3.04, 4.8], [0.346, 0.478, 0.746], [0.2547, 0.3519, 0.5492], [0.3107, 0.4292, 0.6699], [0.0916, 0.1394, 0.2238], [0.007, 0.01388, 0.035], 4, [0.231, 0.314, 0.467]],
+	[-12, [0.1, 0.18, 0.3], [0.346, 0.478, 0.746], [0.3184, 0.4398, 0.6865], [0.3107, 0.4292, 0.6699], [0.0956, 0.1435, 0.235], [0.007, 0.01388, 0.035], 4, [0.424, 0.604, 1.02]],
+	[-10, [0.1, 0.18, 0.3], [0.346, 0.478, 0.746], [0.3184, 0.4398, 0.6865], [0.3107, 0.4292, 0.6699], [0.0956, 0.1435, 0.235], [0.007, 0.01388, 0.035], 5, [0.424, 0.604, 1.02]],
+	[-5, [1.28, 1.44, 2.24], [4.1955, 5.7961, 9.0458], [2.8616, 3.9534, 6.1699], [2.5578, 3.5337, 5.5149], [2.784, 4.2285, 7.0124], [0.007, 0.01388, 0.035], 6, [4.8503, 7.2269, 13.12]],
+	[-2, [8, 6.72, 6.4], [23.4079, 32.8428, 50.1599], [13.1859, 18.5006, 28.2555], [11.1428, 15.6341, 23.8775], [14.8056, 22.7469, 38.4947], [0.007, 0.038, 0.0675], 8, [22.4525, 34.6342, 68.7907]],
+	[0, [48, 24.32, 14.08], [55.6484, 69.0869, 104.0761], [29.5988, 36.5763, 54.3985], [22.6301, 30.6229, 44.9714], [30.1035, 45.9206, 79.0854], [0.007, 0.038, 0.0675], 9, [38.5549, 62.8468, 136.391]],
+	[2, [320.9043, 141.8735, 74.3147], [103.365, 120.5925, 156.3986], [61.3065, 60.6347, 66.5134], [56.9244, 51.9983, 53.093], [48.8403, 75.0187, 128.5477], [0.007, 0.038, 0.0675], 10, [53.0337, 92.8934, 219.904]],
+	[6, [1117.4538, 646.9469, 411.6935], [261.5278, 313.5229, 407.4246], [143.8794, 142.4825, 154.7053], [131.2414, 120.1895, 119.0843], [121.8953, 186.9672, 327.1925], [0.007, 0.027, 0.045], 16, [112.527, 204.1, 532.368]],
+	[12, [5042.7675, 3277.7989, 2269.2454], [741.4104, 900.0111, 1169.4412], [432.6645, 426.381, 454.208], [380.9213, 348.7789, 337.8369], [334.6768, 517.018, 914.0139], [0.007, 0.018, 0.04], 25, [246.5, 494.911, 1379.63]],
+	[24, [57052.4017, 42789.3013, 35372.4891], [6204.4487, 7602.2325, 9955.6441], [3616.3739, 3589.8317, 3775.6271], [2963.299, 2706.6353, 2599.3032], [2717.4437, 4547.189, 8840.75], [0.007, 0.01388, 0.035], 60, [1683.05, 3580.04, 10740.1]],
+	[45, [150562.1908, 130989.106, 127977.8622], [14206.048, 17172.7729, 21965.1747], [14754.102, 14754.102, 15404.6766], [14157.0429, 12750.84, 12218.7632], [9830.4, 14417.92, 24248.32], [0.007, 0.01388, 0.035], 120, [285.262, 1711.57, 11410.5]],
+	[90, [150562.1908, 130989.106, 127977.8622], [14206.048, 17172.7729, 21965.1747], [14754.102, 14754.102, 15404.6766], [14157.0429, 12750.84, 12218.7632], [9830.4, 14417.92, 24248.32], [0.007, 0.01388, 0.035], 120, [285.262, 1711.57, 11410.5]],
 ];
 
 export const DEFAULT_LIGHT: WorldLight = {
-	keys: CAWORLD.map((k) => ({ angle: k[0] as number, diffuse: k[1] as number[], ambient: k[2] as number[], mid: k[3] as number[], ground: k[4] as number[], fog: k[5] as number[], rayleigh: k[6] as number[], apMin: k[7] as number, apMax: k[8] as number })),
+	keys: CAWORLD.map((k) => ({ angle: k[0] as number, diffuse: k[1] as number[], ambient: k[2] as number[], mid: k[3] as number[], ground: k[4] as number[], fog: k[5] as number[], rayleigh: k[6] as number[], apStd: k[7] as number, sky: k[8] as number[] })),
 	hazeBeta: 8e-5,
 	hazeDecay: 3.6e-4,
 	hazeBase: 0,
@@ -89,10 +90,10 @@ export function readKeys(ln: CfgNode | undefined): LightKey[] | null {
 	for (const { c, overcast } of all) {
 		if (overcast !== low) continue;
 		const angle = number(c, "sunAngle");
-		const [diffuse, ambient, mid, ground, fog] = ["diffuse", "ambient", "ambientMid", "groundReflection", "fogColor"].map((k) => color(value(c, k)));
+		const [diffuse, ambient, mid, ground, fog, sky] = ["diffuse", "ambient", "ambientMid", "groundReflection", "fogColor", "sky"].map((k) => color(value(c, k)));
 		const rayleigh = numsOf(value(c, "rayleigh"));
 		if (angle === undefined || !diffuse || !ambient || !fog) return null;
-		keys.push({ angle, diffuse, ambient, mid: mid ?? ambient, ground: ground ?? ambient, fog, rayleigh: rayleigh?.length === 3 ? rayleigh : [0.007, 0.01388, 0.035], apMin: number(c, "apertureMin") ?? 4, apMax: number(c, "apertureMax") ?? 120 });
+		keys.push({ angle, diffuse, ambient, mid: mid ?? ambient, ground: ground ?? ambient, fog, sky: sky ?? fog, rayleigh: rayleigh?.length === 3 ? rayleigh : [0.007, 0.01388, 0.035], apStd: number(c, "apertureStandard") ?? number(c, "apertureMin") ?? 4 });
 	}
 	keys.sort((a, b) => a.angle - b.angle);
 	return keys.length >= 2 ? keys : null;
@@ -155,65 +156,63 @@ export function lightAt(w: WorldLight, angle: number): LightKey {
 		mid: lerpLog(a.mid, b.mid, t),
 		ground: lerpLog(a.ground, b.ground, t),
 		fog: lerpLog(a.fog, b.fog, t),
+		sky: lerpLog(a.sky, b.sky, t),
 		rayleigh: a.rayleigh.map((x, j) => lerp(x, b.rayleigh[j], t)),
-		apMin: lerp(a.apMin, b.apMin, t),
-		apMax: lerp(a.apMax, b.apMax, t),
+		apStd: lerp(a.apStd, b.apStd, t),
 	};
 }
 
 export const luminance = (c: number[]) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 
-// Light on flat ground (luminance): the sun (or moon) at its height and the sky light from above.
-function groundLight(k: LightKey, sinEl: number): number {
-	return luminance(k.diffuse) * Math.max(0, sinEl) + luminance(k.ambient);
+// Exposure of the view (a multiplier of the table values) for a light key. As the eye adaptation of Arma 3: the aperture is the
+// apertureStandard of the table, the same for all views (the game does not measure the frame), and the screen value before the tone
+// curve is the light x EXPOSURE_K / aperture^2. Measured in game screenshots of Livonia at 10 sun heights (Dec 2026), with panels of
+// known gray values (procedural textures) and the aperture of apertureParams: the auto aperture was apertureStandard at each sun height
+// (within 0.15 EV). With SKY_LIGHT, the panels fit this to 11 % RMS and the terrain of 3 views to 13 %.
+const EXPOSURE_K = 0.6;
+export const exposure = (k: LightKey) => EXPOSURE_K / k.apStd ** 2;
+
+// The sky light of the game (ambient, ambientMid, groundReflection) is this many times the table values, relative to the sun. Without
+// it the terrain at a sun of 3 to 6 degrees was 2.5 x too dark for the noon brightness, and the sun at its height did not explain it
+// (Lambert, half Lambert, wrap). shortcut: one map (Livonia); check it with Altis (CAWorld).
+export const SKY_LIGHT = 3.75;
+
+// The strength of the shadows (0 to 1) at a sun height in degrees. In the game screenshots the shadows start at a sun of 12 degrees,
+// are soft at 15, clear at 19, and full at 24.
+export const shadowStrength = (deg: number) => Math.max(0, Math.min(1, (deg - 12) / 12));
+
+// The sky of the game, before the exposure (game screenshots of Livonia, Dec 2026). The colors come from the table: fogColor at the horizon,
+// sky at the zenith. The brightness comes from the sky light, because the maps scale fogColor and sky in other ways (fogColor of
+// CAWorld is about 5 x brighter for its ambient than the one of Livonia, which made a white sky): up to 20 degrees up the sky is
+// SKY_HORIZON x the sky light on flat ground (0.6 to 0.8 in the screenshots from a sun of 3 degrees), from 20 to 45 degrees up it goes
+// to half of that in the sky color (0.8 at 30 degrees in the screenshots, as this blend). shortcut: the zenith is extrapolated from 32 degrees.
+export const SKY_FROM = 20;
+export const SKY_TO = 45;
+const SKY_HORIZON = 0.69;
+// The far haze goes to this part of the horizon color. With fogColor x 0.5 (the old value) the far hills of Livonia were 0.3 EV too
+// dark; this is about 1.3 x that on Livonia and 0.8 x on CAWorld, where 0.5 matched Oregon (Nov 2026).
+export const HAZE = 0.125;
+export function skyColors(k: LightKey): { horizon: number[]; zenith: number[] } {
+	const y = SKY_HORIZON * SKY_LIGHT * luminance(k.ambient);
+	const hue = (c: number[], v: number) => c.map((x) => (x * v) / Math.max(luminance(c), 1e-9));
+	return { horizon: hue(k.fog, y), zenith: hue(k.sky, y / 2) };
 }
 
-// The brightness of flat ground in the view (a multiplier of the ground color) at the reference sun angle: the 3D view kept this
-// brightness when it was matched to an Arma 3 screenshot at 08:25 in April (sun about 31 degrees high, Nov 2026).
-const REF_ANGLE = 31;
-const REF_GROUND = 3;
-
-// Exposure of the view (a multiplier of the table values) for a light key and the sine of the light height.
-// As the eye adaptation of Arma 3: the aperture follows the light (the ground light at 45 degrees gives apertureMax there), inside
-// apertureMin and apertureMax of the table. Under the reference brightness, the view gets darker by the square root of the
-// change, not linearly.
-// shortcut: Arma's tone mapping is not known; the square root is a guess so that dawn and night stay visible. Calibrate it with
-// screenshots of the game at other hours.
-export function exposure(w: WorldLight, k: LightKey, sinEl: number): number {
-	const top = lightAt(w, 45);
-	const target = groundLight(top, Math.sin((45 * Math.PI) / 180)) / top.apMax;
-	const aperture = (kk: LightKey, s: number) => Math.min(kk.apMax, Math.max(kk.apMin, groundLight(kk, s) / target));
-	const ref = lightAt(w, REF_ANGLE);
-	const refSin = Math.sin((REF_ANGLE * Math.PI) / 180);
-	const s0 = (REF_GROUND * aperture(ref, refSin)) / groundLight(ref, refSin);
-	const e = groundLight(k, sinEl);
-	const d = (s0 * e) / aperture(k, sinEl);
-	const shown = d >= REF_GROUND ? d : REF_GROUND * Math.sqrt(d / REF_GROUND);
-	return e > 0 ? shown / e : 0;
+// The tone curve of Arma 3: the filmic curve with the values that the game uses for terrains (BI wiki, setToneMappingParams). It fit
+// the gray panels in the game screenshots better than no curve (12 % against 22 % RMS). Input: the light on the screen (linear), output 0 to 1.
+export const TONE = { a: 0.22, b: 0.3, c: 0.1, d: 0.2, e: 0.01, f: 0.3, w: 11.2 };
+const hable = (x: number) => {
+	const { a, b, c, d, e, f } = TONE;
+	return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
+};
+export const tone = (x: number) => Math.min(1, hable(Math.max(0, x)) / hable(TONE.w));
+// The input of the tone curve that gives the output y (for example a screen value as the bloom threshold).
+export function untone(y: number): number {
+	const { a, b, c, d, e, f } = TONE;
+	const h = Math.max(0, Math.min(1, y)) * hable(TONE.w) + e / f;
+	const [qa, qb, qc] = [a * (1 - h), c * b - h * b, d * e - h * d * f];
+	return (-qb + Math.sqrt(Math.max(0, qb * qb - 4 * qa * qc))) / (2 * qa);
 }
-
-// Mean linear luminance of the satellite image of Oregon, the map of the reference screenshot.
-const REF_ALBEDO = 0.052;
-
-// Mean linear luminance of sRGB pixels (RGBA bytes), from about 100,000 of them.
-export function meanLuminance(rgba: Uint8Array): number {
-	const lin = Array.from({ length: 256 }, (_, i) => {
-		const v = i / 255;
-		return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-	});
-	const n = rgba.length >> 2;
-	const step = Math.max(1, Math.floor(n / 100_000));
-	let [sum, count] = [0, 0];
-	for (let p = 0; p < n; p += step, count++) sum += 0.2126 * lin[rgba[p * 4]] + 0.7152 * lin[rgba[p * 4 + 1]] + 0.0722 * lin[rgba[p * 4 + 2]];
-	return count ? sum / count : REF_ALBEDO;
-}
-
-// Eye adaptation to the ground of the map (a multiplier of the exposure): Arma 3 shows a bright map (a desert) about as bright as a
-// dark map. A desert map in the game at 31.5 degrees had the screen brightness of Oregon at 31 degrees, with a satellite image 2.9 x
-// brighter (Dec 2026). Limit: -2 to +2 EV.
-// shortcut: from the mean of all the satellite image, not from the frame (Arma measures the frame); measure the frame if the view
-// must change when the camera looks at a bright or a dark part of the map.
-export const groundAdapt = (albedo: number) => Math.min(4, Math.max(0.25, REF_ALBEDO / Math.max(albedo, 1e-6)));
 
 // Day of the year (1 to 365) of a month (1 to 12) and a day.
 export function dayOfYear(month: number, day: number): number {

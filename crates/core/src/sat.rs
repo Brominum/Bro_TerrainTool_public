@@ -677,6 +677,7 @@ impl Sat {
 	}
 }
 
+
 #[cfg(test)]
 mod tests {
 	use super::*;

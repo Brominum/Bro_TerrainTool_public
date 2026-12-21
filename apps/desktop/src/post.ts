@@ -1,10 +1,21 @@
-// Post effects of the 3D view: ambient occlusion (GTAO) and bloom. Each one can be off. There is no tone mapping (the user's choice).
+// Post effects of the 3D view: ambient occlusion (GTAO) and bloom. Each one can be off. The tone curve of Arma 3 (TONE in lighting.ts)
+// is the custom tone mapping of three.js: the materials use it when they draw to the screen, the OutputPass after the effects.
 // The scene renders into one target with a depth texture. GTAO reads that depth (the normals come from the depth), because its own
 // normal pass would draw the terrain flat: the terrain gets its heights in the vertex shader.
 import * as THREE from "three";
 import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
+import { TONE, untone } from "./lighting";
+
+const f = (x: number) => x.toFixed(6);
+const { a, b, c, d, e, f: ff, w } = TONE;
+const hable = (x: string) => `((${x} * (${f(a)} * ${x} + ${f(c * b)}) + ${f(d * e)}) / (${x} * (${f(a)} * ${x} + ${f(b)}) + ${f(d * ff)}) - ${f(e / ff)})`;
+const white = (w * (a * w + c * b) + d * e) / (w * (a * w + b) + d * ff) - e / ff;
+THREE.ShaderChunk.tonemapping_pars_fragment = THREE.ShaderChunk.tonemapping_pars_fragment.replace(
+	"vec3 CustomToneMapping( vec3 color ) { return color; }",
+	`vec3 CustomToneMapping( vec3 color ) { vec3 x = max(color * toneMappingExposure, vec3(0.0)); return min(${hable("x")} / ${f(white)}, vec3(1.0)); }`,
+);
 
 export interface PostSettings {
 	ao: boolean;
@@ -23,6 +34,7 @@ export class Post {
 		this.scene = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, depthTexture: new THREE.DepthTexture(1, 1) });
 		this.mid = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
 		this.out.renderToScreen = true;
+		renderer.toneMapping = THREE.CustomToneMapping;
 	}
 
 	setSize(w: number, h: number) {
@@ -65,7 +77,8 @@ export class Post {
 		if (s.bloom) {
 			if (!this.bloom) {
 				// A gentle bloom: only the brightest parts (the sky near the sun, bright sand, lit roofs) glow a little, close around them.
-				this.bloom = new UnrealBloomPass(this.size.clone(), 0.035, 0.3, 0.95);
+				// The threshold is in scene values before the tone curve: the value that shows as 0.95.
+				this.bloom = new UnrealBloomPass(this.size.clone(), 0.035, 0.3, untone(0.95));
 				this.bloom.setSize(this.size.x, this.size.y);
 			}
 			// The bloom adds its glow into the input target.
