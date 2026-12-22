@@ -38,6 +38,11 @@ pub struct Mask {
 	pub s: Store,
 }
 
+/// The pixel at the center of pixel `o`, when an image row with `from` pixels is scaled to `to` pixels (nearest neighbor).
+pub fn nearest(o: u32, to: u32, from: u32) -> u32 {
+	((2 * o as u64 + 1) * from as u64 / (2 * to as u64)) as u32
+}
+
 /// Random value from 0 to 1 for a pixel. The same pixel and seed give the same value, so the dabs of one stroke do not add up.
 pub(crate) fn rnd(x: u32, y: u32, seed: u32) -> f64 {
 	let mut h = ((x as u64) << 32 | y as u64) ^ (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -81,99 +86,83 @@ impl Mask {
 	}
 	/// Read a source mask (PNG or 24-bit BMP) row by row. Each pixel gets the nearest palette color.
 	/// Returns the mask and the number of pixels that are not an exact palette color.
+	/// A PNG of the tool (a project file) is read on all cores.
 	pub fn import(path: &Path, cfg: &LayersCfg) -> Result<(Mask, u64), String> {
-		Mask::import_sized(path, cfg, None).map(|(m, n, _)| (m, n))
-	}
-	/// As `import`, and with `size` the mask gets that size: each pixel takes the source pixel at its center (nearest neighbor), so
-	/// each pixel keeps an exact palette index (no blend of two layer colors). The third value is the size of the source image.
-	/// A PNG of the tool (a project file) that needs no scale is read on all cores.
-	pub fn import_sized(path: &Path, cfg: &LayersCfg, size: Option<(u32, u32)>) -> Result<(Mask, u64, (u32, u32)), String> {
 		if cfg.palette.len() > OUTSIDE as usize {
 			return Err(format!("layers.cfg has {} palette colors. The mask painter supports {} at most.", cfg.palette.len(), OUTSIDE));
 		}
-		let rows = Rows::open(path)?;
-		if size.is_none_or(|s| s == (rows.width, rows.height)) {
-			let inexact = std::sync::atomic::AtomicU64::new(0);
-			// Exact colors first. With two equal colors, the first entry wins.
-			let exact: HashMap<[u8; 3], (u8, bool)> = cfg.palette.iter().enumerate().rev().map(|(i, p)| (p.0, (i as u8, true))).collect();
-			let store = Store::load_png_bands(path, 1, || {
-				let mut cache = exact.clone();
-				let inexact = &inexact;
-				move |rgb: &[u8], out: &mut [u8]| {
-					// Masks have long runs of one color: look up each run one time.
-					let mut last = ([0u8; 3], (0u8, true));
-					let mut n = 0u64;
-					for (i, (p, o)) in rgb.chunks_exact(3).zip(out.iter_mut()).enumerate() {
-						let key = [p[0], p[1], p[2]];
-						if i == 0 || key != last.0 {
-							last = (key, *cache.entry(key).or_insert_with(|| (cfg.nearest_entry(key) as u8, false)));
-						}
-						*o = last.1 .0;
-						n += !last.1 .1 as u64;
+		let inexact = std::sync::atomic::AtomicU64::new(0);
+		// Exact colors first. With two equal colors, the first entry wins.
+		let exact: HashMap<[u8; 3], (u8, bool)> = cfg.palette.iter().enumerate().rev().map(|(i, p)| (p.0, (i as u8, true))).collect();
+		let store = Store::load_png_bands(path, 1, || {
+			let mut cache = exact.clone();
+			let inexact = &inexact;
+			move |rgb: &[u8], out: &mut [u8]| {
+				// Masks have long runs of one color: look up each run one time.
+				let mut last = ([0u8; 3], (0u8, true));
+				let mut n = 0u64;
+				for (i, (p, o)) in rgb.chunks_exact(3).zip(out.iter_mut()).enumerate() {
+					let key = [p[0], p[1], p[2]];
+					if i == 0 || key != last.0 {
+						last = (key, *cache.entry(key).or_insert_with(|| (cfg.nearest_entry(key) as u8, false)));
 					}
-					if n > 0 {
-						inexact.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-					}
+					*o = last.1 .0;
+					n += !last.1 .1 as u64;
 				}
-			})?;
-			if let Some(s) = store {
-				let size = (s.width, s.height);
-				return Ok((Mask::new(s, cfg.palette.iter().map(|p| p.0).collect()), inexact.into_inner(), size));
+				if n > 0 {
+					inexact.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+				}
 			}
+		})?;
+		if let Some(s) = store {
+			return Ok((Mask::new(s, cfg.palette.iter().map(|p| p.0).collect()), inexact.into_inner()));
 		}
-		let (mut m, inexact, size) = Mask::import_rows(rows, cfg, size)?;
-		// A scaled mask is a new image. The next project save writes it.
+		let (mut m, inexact) = Mask::import_rows(Rows::open(path)?, cfg)?;
 		m.s.plain_png = true;
-		Ok((m, inexact, size))
+		Ok((m, inexact))
 	}
-	/// As `import_sized`, from rows (for example a source image in memory, see mask_src.rs).
-	pub fn import_rows(mut rows: Rows, cfg: &LayersCfg, size: Option<(u32, u32)>) -> Result<(Mask, u64, (u32, u32)), String> {
+	/// As `import`, from rows (for example a source image in memory, see mask_src.rs).
+	pub fn import_rows(mut rows: Rows, cfg: &LayersCfg) -> Result<(Mask, u64), String> {
 		if cfg.palette.len() > OUTSIDE as usize {
 			return Err(format!("layers.cfg has {} palette colors. The mask painter supports {} at most.", cfg.palette.len(), OUTSIDE));
 		}
 		let (w, h) = (rows.width, rows.height);
-		let (ow, oh) = size.unwrap_or((w, h));
-		// The source column of each output column.
-		let xs: Vec<usize> = (0..ow as u64).map(|x| (((2 * x + 1) * w as u64) / (2 * ow as u64)) as usize).collect();
 		// Exact colors first. With two equal colors, the first entry wins.
 		let mut cache: HashMap<[u8; 3], (u8, bool)> = cfg.palette.iter().enumerate().rev().map(|(i, p)| (p.0, (i as u8, true))).collect();
-		let mut b = Builder::new(ow, oh, 1);
-		let mut src = vec![(0u8, true); w as usize];
-		let mut ids = vec![0u8; ow as usize];
+		let mut b = Builder::new(w, h, 1);
+		let mut ids = vec![0u8; w as usize];
 		let mut inexact = 0u64;
-		let mut done: Option<u32> = None;
-		for y in 0..oh {
-			let sy = (((2 * y as u64 + 1) * h as u64) / (2 * oh as u64)) as u32;
-			// The source rows only go forward (the output rows go down), so each source row is read and converted one time.
-			if done != Some(sy) {
-				rows.fill_to(sy)?;
-				let mut last = ([0u8; 3], (0u8, false));
-				let mut first = true;
-				for (x, p) in rows.row(sy).chunks_exact(3).enumerate() {
-					let key = [p[0], p[1], p[2]];
-					if first || key != last.0 {
-						let v = *cache.entry(key).or_insert_with(|| (cfg.nearest_entry(key) as u8, false));
-						last = (key, v);
-						first = false;
-					}
-					src[x] = last.1;
+		for y in 0..h {
+			rows.fill_to(y)?;
+			let mut last = ([0u8; 3], (0u8, false));
+			let mut first = true;
+			for (p, o) in rows.row(y).chunks_exact(3).zip(ids.iter_mut()) {
+				let key = [p[0], p[1], p[2]];
+				if first || key != last.0 {
+					last = (key, *cache.entry(key).or_insert_with(|| (cfg.nearest_entry(key) as u8, false)));
+					first = false;
 				}
-				rows.drop_before(sy);
-				done = Some(sy);
+				*o = last.1 .0;
+				inexact += !last.1 .1 as u64;
 			}
-			for (o, &x) in ids.iter_mut().zip(&xs) {
-				*o = src[x].0;
-				inexact += !src[x].1 as u64;
-			}
+			rows.drop_before(y + 1);
 			b.row(y, &ids);
 		}
-		Ok((Mask::new(b.finish(), cfg.palette.iter().map(|p| p.0).collect()), inexact, (w, h)))
+		Ok((Mask::new(b.finish(), cfg.palette.iter().map(|p| p.0).collect()), inexact))
 	}
 	/// The mask scaled to another size: each pixel takes the pixel at its center (nearest neighbor), so the palette indices stay exact.
-	/// The new mask has no undo steps, and erase gives back the scaled mask.
+	/// The new mask has no undo steps. Erase gives back the imported mask, scaled the same way.
 	pub fn resized(&self, w: u32, h: u32) -> Mask {
-		let src = |o: u32, n: u32, s: u32| (((2 * o as u64 + 1) * s as u64) / (2 * n as u64)) as u32;
-		Mask::from_fn(w, h, self.colors.clone(), |x, y| self.get(src(x, w, self.width), src(y, h, self.height)))
+		// The tile column and the pixel in the tile row for each new column.
+		let xs: Vec<(usize, usize)> = (0..w).map(|x| nearest(x, w, self.width)).map(|x| ((x / TILE) as usize, (x % TILE) as usize)).collect();
+		let s = self.s.scaled(w, h, |tiles, y, out| {
+			let y = nearest(y, h, self.height);
+			let (first, r) = ((y / TILE * self.s.cols) as usize, ((y % TILE) * TILE) as usize);
+			for (o, &(t, x)) in out.iter_mut().zip(&xs) {
+				*o = tiles[first + t][r + x];
+			}
+		});
+		Mask::new(s, self.colors.clone())
 	}
 	pub fn get(&self, x: u32, y: u32) -> u8 {
 		let (t, o) = self.s.index(x, y);
@@ -394,9 +383,9 @@ impl Mask {
 		self.end_step();
 		r
 	}
-	/// The layers of each game tile (see tiles::tile_layers). `layer`: the layer number of each palette index.
+	/// The layers of each game tile (see tiles::tile_layers). The layout can be for an image of another size (the satellite image). `layer`: the layer number of each palette index.
 	pub fn tile_layers(&self, l: &Layout, layer: &[u8]) -> Vec<TileLayers> {
-		tiles::tile_layers(l, |x, y| layer[self.get(x, y) as usize])
+		tiles::tile_layers(l, self.width, |x, y| layer[self.get(x, y) as usize])
 	}
 	/// Give each pixel in the rectangle with a dropped palette index (`drop`) the value of the nearest pixel in the rectangle that is not
 	/// dropped (4 neighbours, so the edges of the other layers grow into the area). The open undo step stays open.
@@ -734,23 +723,19 @@ mod tests {
 		let m = Mask::from_fn(1100, 1300, COLORS.to_vec(), f);
 		let path = std::env::temp_dir().join(format!("tt_mask_bands_{}.png", std::process::id()));
 		m.export_png(&path).unwrap();
-		let (r, inexact, size) = Mask::import_sized(&path, &cfg, Some((1100, 1300))).unwrap();
-		assert_eq!((inexact, size, r.s.plain_png), (0, (1100, 1300), false));
+		let (r, inexact) = Mask::import(&path, &cfg).unwrap();
+		assert_eq!((inexact, r.width, r.height, r.s.plain_png), (0, 1100, 1300, false));
 		assert!((0..1300).all(|y| (0..1100).all(|x| r.get(x, y) == f(x, y))));
-		// Another size: the mask is scaled (row by row), and the next project save writes it.
-		let (r, _, size) = Mask::import_sized(&path, &cfg, Some((2200, 2600))).unwrap();
-		assert_eq!((size, r.width, r.s.plain_png), ((1100, 1300), 2200, true));
-		assert!((0..2600).all(|y| (0..2200).all(|x| r.get(x, y) == f(x / 2, y / 2))));
 		// The source image of a mask is the imported mask, without the paint changes.
-		let mut r = Mask::import_sized(&path, &cfg, None).unwrap().0;
+		let mut r = Mask::import(&path, &cfg).unwrap().0;
 		r.fill(0, 600, Paint::Color(2));
 		let src = r.source();
 		assert_eq!((src.width, src.height), (1100, 1300));
-		let (back, inexact, _) = Mask::import_rows(src.rows(), &cfg, None).unwrap();
+		let (back, inexact) = Mask::import_rows(src.rows(), &cfg).unwrap();
 		assert!(inexact == 0 && (0..1300).all(|y| (0..1100).all(|x| back.get(x, y) == f(x, y))));
 		// A color that is not in the palette gets the nearest color and is counted.
 		Mask::from_fn(600, 10, vec![[0, 250, 0], [0, 0, 255]], |x, _| (x % 2) as u8).export_png(&path).unwrap();
-		let (r, inexact, _) = Mask::import_sized(&path, &cfg, None).unwrap();
+		let (r, inexact) = Mask::import(&path, &cfg).unwrap();
 		assert_eq!((inexact, r.get(0, 0), r.get(1, 0)), (3000, 0, 1));
 		std::fs::remove_file(&path).unwrap();
 	}
@@ -775,6 +760,29 @@ mod tests {
 		}
 		let small = big.resized(3, 2);
 		assert_eq!(small.region(0, 0, 0, 3, 2), m.region(0, 0, 0, 3, 2));
+	}
+	#[test]
+	fn resized_keeps_the_paint_and_the_imported_mask() {
+		let mut m = mask(1100, 600);
+		m.polygons(&[vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]], Paint::Color(2));
+		let mut big = m.resized(2200, 2200);
+		assert_eq!((big.get(0, 0), big.get(199, 300), big.get(200, 300), big.get(2199, 2199)), (2, 2, 0, 1));
+		assert!(!big.can_undo());
+		big.polygons(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]], Paint::Erase);
+		assert_eq!((big.get(5, 5), big.get(15, 15)), (0, 2));
+	}
+	#[test]
+	fn tile_layers_and_fix_of_a_mask_with_another_size_than_the_tiles() {
+		// The tiles are for an image of 1024 px, the mask has 512 px: the same layers as the scaled mask.
+		let colors = vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]];
+		let mut m = Mask::from_fn(512, 512, colors, |x, y| if (x, y) == (3, 3) { 2 } else { (x >= 256) as u8 });
+		let l = Layout::new(1024, 256, 16, 1.0).unwrap();
+		let layer = [0u8, 1, 2];
+		let ids = |t: Vec<TileLayers>| t.into_iter().map(|t| t.layers.iter().map(|v| v.0).collect::<Vec<_>>()).collect::<Vec<_>>();
+		assert_eq!(ids(m.tile_layers(&l, &layer)), ids(m.resized(1024, 1024).tile_layers(&l, &layer)));
+		assert_eq!(m.tile_layers(&l, &layer)[0].rect, [0, 0, 124, 124]);
+		let (r, left) = m.fix_tiles(&l, &layer, 1, Some((0, 0, &[2])));
+		assert!(r.is_some() && m.get(3, 3) == 0 && left.iter().all(|t| t.tx > 0));
 	}
 	fn mask(w: u32, h: u32) -> Mask {
 		Mask::from_fn(w, h, COLORS.to_vec(), |x, _| (x >= w / 2) as u8)

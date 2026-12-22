@@ -1,5 +1,5 @@
 // Map and Terrain tabs: the ribbons, the project panel (map folder, new map), the brush settings, and the heightmap panel (height offset, ASC export).
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { MaskInfo, Terrain } from "./data";
 import type { HeightBrush, TerrainTool } from "./heightbrush";
 import type { ObjectStore } from "./store";
@@ -18,37 +18,23 @@ const TERRAIN_HELP: Record<TerrainTool, string> = {
 const TERRAIN_ICON: Record<TerrainTool, string> = { raise: "arrow-up-line", lower: "arrow-down-line", smooth: "blur-off-line", flatten: "subtract-line", plane: "contrast-2-line", noise: "pulse-line", stamp: "hammer-line", blend: "contrast-drop-2-line" };
 type Job = () => void;
 
-// Map tab: a new map, the files that make a map (DEM, TB project, WRP, satellite image, mask, Deformer edits), and the export of
-// the mask and the satellite image. The map files are in the property panel.
+// Map tab: a new map, the files that make a map (DEM, TB project, WRP, satellite image, mask). The map files are in the property panel.
 export function MapRibbon({
 	busy,
-	terrain,
-	hasMask,
-	sat,
 	startOver,
 	openAsc,
 	openTv4p,
 	openWrp,
 	openSat,
 	openMaskImage,
-	importDeformer,
-	exportMask,
-	exportSat,
 }: {
 	busy: string;
-	terrain?: Terrain;
-	// A mask or a source mask image is open.
-	hasMask: boolean;
-	sat: boolean;
 	startOver: Job;
 	openAsc: Job;
 	openTv4p: Job;
 	openWrp: Job;
 	openSat: Job;
 	openMaskImage: Job;
-	importDeformer: Job;
-	exportMask: Job;
-	exportSat: Job;
 }) {
 	const busyOrNo = !inTauri || !!busy;
 	return (
@@ -62,28 +48,28 @@ export function MapRibbon({
 				<RBtn icon="map-2-line" label="WRP" disabled={busyOrNo} onClick={openWrp} title="Read a WRP: the heights and the objects. To write a WRP, use the Export tab." />
 				<RBtn icon="image-add-line" label="Satellite" disabled={busyOrNo} onClick={openSat} title="Read the satellite image (PNG or BMP)" />
 				<RBtn icon="stack-line" label="Mask" disabled={busyOrNo} onClick={openMaskImage} title="Read the source mask image (PNG or BMP). With layers.cfg (Map files), the tool then compares the colors." />
-				<RBtn icon="file-upload-line" label="Deformer" disabled={busyOrNo || !terrain} onClick={importDeformer} title="Read the terrain edits of the Deformer mod from a mission.sqm (text or binarized). Only the points that Deformer changed get new heights. One undo step." />
-			</Group>
-			<Group label="Export">
-				<RBtn icon="file-download-line" label="Mask PNG" disabled={!hasMask || !!busy} onClick={exportMask} title="Write the mask as one RGB PNG with the palette colors. Without layers.cfg: write the mask image (for example after Clean)." />
-				<RBtn icon="file-download-line" label="Satellite PNG" disabled={!sat || !!busy} onClick={exportSat} title="Write the satellite image as one 8-bit RGB PNG" />
 			</Group>
 		</>
 	);
 }
 
 // Terrain tab: the heightmap brushes, the Deformer import, and the ASC export.
-export function TerrainRibbon({ busy, terrain, hb, hasAsc, pickBrush, exportAsc }: {
+export function TerrainRibbon({ busy, terrain, hb, hasAsc, pickBrush, importDeformer, exportAsc, exportTer }: {
 	busy: string;
 	terrain?: Terrain;
 	hb: HeightBrush | null;
 	hasAsc: boolean;
 	pickBrush: (t: TerrainTool | null) => void;
+	importDeformer: Job;
 	exportAsc: Job;
+	exportTer: Job;
 }) {
 	const busyOrNo = !inTauri || !!busy;
 	return (
 		<>
+			<Group label="Import">
+				<RBtn icon="file-upload-line" label="Deformer" disabled={busyOrNo || !terrain} onClick={importDeformer} title="Read the terrain edits of the Deformer mod from a mission.sqm (text or binarized). Only the points that Deformer changed get new heights. One undo step." />
+			</Group>
 			{hb && <Group label="Sculpt">
 				{(["raise", "lower", "smooth", "flatten", "plane", "noise", "stamp", "blend"] as TerrainTool[]).map((t) => (
 					<RBtn key={t} icon={TERRAIN_ICON[t]} label={t[0].toUpperCase() + t.slice(1)} on={hb.tool === t} disabled={!terrain} onClick={() => pickBrush(hb.tool === t ? null : t)} title={`${TERRAIN_HELP[t]} Click again to stop.`} />
@@ -91,6 +77,7 @@ export function TerrainRibbon({ busy, terrain, hb, hasAsc, pickBrush, exportAsc 
 			</Group>}
 			<Group label="Export">
 				<RBtn icon="file-download-line" label="ASC" disabled={busyOrNo || !hasAsc} onClick={exportAsc} title="Write the heightmap as an ASC with the header of the source. The decimals are in the property panel." />
+				<RBtn icon="file-download-line" label="Terragen" disabled={busyOrNo || !hasAsc} onClick={exportTer} title="Write the heightmap as a Terragen file (.ter) for terrain programs, for example Terragen or World Machine. The heights are 16-bit numbers (a map with a height range of 800 m has steps of about 1 cm), and the file has no map corner." />
 			</Group>
 		</>
 	);
@@ -154,16 +141,13 @@ export function ProjectPanel(p: {
 	busy: string;
 	newMap: NewMap;
 	setNewMap: (m: NewMap) => void;
-	recent: string[];
 	mask?: MaskInfo;
 	st?: ObjectStore;
 	offMap: string;
 	setOffMap: (v: string) => void;
 	createMap: Job;
-	openProjectFile: (path?: string) => void;
 }) {
-	const { busy, newMap, setNewMap, recent, mask, st, offMap, setOffMap, createMap, openProjectFile } = p;
-	const busyOrNo = !inTauri || !!busy;
+	const { busy, newMap, setNewMap, mask, st, offMap, setOffMap, createMap } = p;
 	const m = newMap;
 	return (
 		<>
@@ -176,12 +160,6 @@ export function ProjectPanel(p: {
 			<label className="field-row" title="Height of the flat terrain in meters">Height m {num(m.height, (v) => setNewMap({ ...m, height: v }))}</label>
 			<div className="muted">Map size {(m.cells * m.cell).toLocaleString()} m</div>
 			<Btn icon="file-add-line" disabled={!inTauri || !!busy} onClick={createMap}>Make the map</Btn>
-			{!!recent.length && <>
-				<b className="sub">Recent projects</b>
-				{recent.map((p) => (
-					<Btn key={p} icon="history-line" disabled={busyOrNo} onClick={() => openProjectFile(p)} title={p}>{p.split(/[\\/]/).pop()}</Btn>
-				))}
-			</>}
 			<b className="sub">This map</b>
 			<div className="muted">{st?.count ? `${st.count.toLocaleString()} objects in ${st.shown().length} layers` : "No objects"}. The Rasters page (left panel) shows the heightmap, the satellite image, and the mask.</div>
 			<label className="field-row" title="The ground outside the map in the 3D view when config.cpp has no class OutsideTerrain: the texture of this mask layer (no satellite image, no clutter). With class OutsideTerrain, the Config tab (Outside) sets the ground. Only for the view, the export does not use it.">Outside Terrain
@@ -196,10 +174,25 @@ export function ProjectPanel(p: {
 
 type Ground = "sat" | "mask" | "both";
 
+// The edge length of a raster in pixels: type a number, then Apply.
+function SizeField({ px, help, set, meters, busy }: { px: number; help: string; set: (px: number) => void; meters: number; busy: string }) {
+	const [v, setV] = useState(px);
+	const ok = Number.isInteger(v) && v >= 16 && v <= 32768;
+	return (
+		<>
+			<div className="row size-row">
+				<label title={`The edge length of the image in pixels: 10240 gives 10240 x 10240 px. ${help} The two images can have different sizes.`}>Size px {num(v, setV, 1024, 16)}</label>
+				<Btn icon="check-line" disabled={!inTauri || !!busy || !ok || v === px} onClick={() => set(v)} title="Scale the image to this size (the tool asks first)">Apply</Btn>
+			</div>
+			{v !== px && <div className="muted">{ok ? `New size: ${v} x ${v} px, ${+(meters / v).toFixed(4)} m/px` : "The size is 16 to 32768 px"}</div>}
+		</>
+	);
+}
+
 // The Rasters page of the Map tab (left panel), as the raster list of TB: the heightmap, the satellite image, and the mask, with their
 // files and sizes. The eyes set the ground of the 3D view, as Ground in the viewport panel. The heightmap always shows. One raster
 // always shows (without a satellite image, Satellite shows the height colors).
-export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, layersCfg, ground, setGround }: {
+export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, layersCfg, ground, setGround, busy, resize }: {
 	terrain?: Terrain;
 	heightSrc: string;
 	sat?: { width: number; height: number };
@@ -209,12 +202,14 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 	layersCfg?: string;
 	ground: Ground;
 	setGround: (g: Ground) => void;
+	busy: string;
+	resize: (which: "sat" | "mask", px: number) => void;
 }) {
 	const size = terrain ? terrain.ncols * terrain.cell : 0;
 	const satOn = ground !== "mask";
 	const maskOn = ground !== "sat";
 	const perPx = (w: number) => (size ? `, ${(size / w).toFixed(2)} m/px` : "");
-	const rows: { name: string; on?: boolean; eye?: string; canEye?: boolean; toggle?: () => void; file: string; info: string; warn: string[] }[] = [
+	const rows: { name: string; on?: boolean; eye?: string; canEye?: boolean; toggle?: () => void; file: string; info: string; warn: string[]; size?: { px: number; help: string; set: (px: number) => void } }[] = [
 		{
 			name: "Heightmap",
 			file: heightSrc,
@@ -230,6 +225,7 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 			file: sat ? satSrc : "",
 			info: sat ? `${sat.width} x ${sat.height} px${perPx(sat.width)}` : "Not loaded",
 			warn: sat && sat.width !== sat.height ? ["The image is not square."] : [],
+			size: sat && { px: sat.width, help: "Larger: bilinear. Smaller: the mean of the pixels.", set: (px) => resize("sat", px) },
 		},
 		{
 			name: "Mask",
@@ -240,6 +236,7 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 			file: maskSrc?.path ?? "",
 			info: mask ? `${mask.width} x ${mask.height} px${perPx(mask.width)}, ${mask.colors.length} layer colors. layers.cfg: ${layersCfg}` : maskSrc ? `${maskSrc.width} x ${maskSrc.height} px` : "Not loaded",
 			warn: maskSrc && !mask ? [layersCfg ? "The mask is not made: some colors are not in layers.cfg. Open the mask again to compare the colors." : "The mask is not made: there is no layers.cfg. Set it in Map files."] : [],
+			size: mask && { px: mask.width, help: "Nearest neighbor: each pixel keeps an exact color of layers.cfg.", set: (px) => resize("mask", px) },
 		},
 	];
 	return (
@@ -255,6 +252,7 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 					{r.file && <div className="muted path-value selectable" title={r.file}>{r.file}</div>}
 					<div className="muted">{r.info}</div>
 					{r.warn.map((w) => <div key={w} className="warn-text">{w}</div>)}
+					{r.size && !!size && <SizeField key={r.size.px} {...r.size} meters={size} busy={busy} />}
 				</div>
 			))}
 		</>
@@ -290,7 +288,7 @@ export function HeightPanel({ busy, terrain, version, offsetDh, setOffsetDh, dec
 			<label className="field-row" title="Meters to add to all heights. A negative value lowers the terrain.">Offset m {num(offsetDh, setOffsetDh, 1)}</label>
 			<Btn icon="arrow-up-down-line" disabled={!inTauri || !!busy || !terrain || !offsetDh} onClick={applyOffset} title="Raise or lower the whole heightmap. This is one undo step. The objects follow when 'Objects follow the terrain' is on (brush settings).">Apply offset</Btn>
 			<b className="sub">ASC export</b>
-			<label className="field-row" title="Decimal places of the changed rows. Empty: as in the source ASC. Rows without a change keep their original text. Export ASC is in the ribbon.">Decimals <input type="number" min={0} max={9} placeholder="auto" value={decimals} onChange={(e) => setDecimals(e.target.value)} /></label>
+			<label className="field-row" title="Decimal places of the changed rows. Empty: as in the source ASC, and 2 or more. Rows without a change keep their original text. Export ASC is in the ribbon.">Decimals <input type="number" min={0} max={9} placeholder="auto" value={decimals} onChange={(e) => setDecimals(e.target.value)} /></label>
 		</>
 	);
 }

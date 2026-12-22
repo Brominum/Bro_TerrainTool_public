@@ -8,6 +8,7 @@ import { collapseIncludes, expandIncludes, type IncFile } from "./cfginclude";
 import { parse, type CfgDoc } from "./cfgtext";
 import { readConfig, readVanilla, VANILLA_CONFIGS, type MapConfig, type Vanilla } from "./mapconfig";
 import { workRoot } from "./mapfiles";
+import type { Say } from "./messages";
 
 // The text of a file and its encoding.
 interface FileText {
@@ -73,7 +74,7 @@ export class ConfigDoc {
 	// Each file (the main file and the #include files) at the last read or save.
 	private files = new Map<string, FileText>();
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 
 	constructor(private ed: () => Editor | null) {}
 
@@ -100,7 +101,7 @@ export class ConfigDoc {
 		this.disk = e.text;
 		this.gen++;
 		this.set(e.text);
-		if (e.missing.length) this.onError?.(`config.cpp: the tool did not find these #include files: ${e.missing.join(", ")}. Their values are not in the Config tab.`);
+		if (e.missing.length) this.onError?.(`config.cpp: the tool did not find these #include files: ${e.missing.join(", ")}. Their values are not in the Config tab.`, "warning");
 	}
 
 	close() {
@@ -123,14 +124,14 @@ export class ConfigDoc {
 	// Change the text as one undo step. `after` runs after the change, the undo, and the redo (for example to set the selection).
 	edit(label: string, f: (text: string) => string, after?: () => void): boolean {
 		if (!this.path) {
-			this.onError?.("Set the map config.cpp on the Map tab (Map files) first. The Config tab edits it.");
+			this.onError?.("Set the map config.cpp on the Map tab (Map files) first. The Config tab edits it.", "warning");
 			return false;
 		}
 		let next: string;
 		try {
 			next = f(this.text);
 		} catch (e) {
-			this.onError?.(String(e));
+			this.onError?.(String(e), "error");
 			return false;
 		}
 		if (next === this.text) return false;

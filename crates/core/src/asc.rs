@@ -15,11 +15,11 @@ pub struct Asc {
 }
 
 pub fn parse(text: &str) -> Result<Asc, String> {
-	let mut lines = text.lines();
+	let mut lines = text.lines().peekable();
 	let mut header = Vec::new();
 	let (mut ncols, mut nrows, mut xll, mut yll, mut cellsize, mut nodata) = (0usize, 0usize, 0.0, 0.0, 1.0, -9999.0);
-	for _ in 0..6 {
-		let l = lines.next().ok_or("ASC: header is too short")?;
+	// The header has 5 or 6 lines (NODATA_value is optional). It ends at the first line that starts with a number.
+	while let Some(l) = lines.next_if(|l| l.split_whitespace().next().is_none_or(|v| v.parse::<f64>().is_err())) {
 		let mut it = l.split_whitespace();
 		let (k, v) = (it.next().unwrap_or("").to_ascii_lowercase(), it.next().unwrap_or(""));
 		let num = || v.parse::<f64>().map_err(|_| format!("ASC: bad header line '{l}'"));
@@ -33,6 +33,9 @@ pub fn parse(text: &str) -> Result<Asc, String> {
 			_ => return Err(format!("ASC: unknown header line '{l}'")),
 		}
 		header.push(l.to_string());
+	}
+	if ncols < 2 || nrows < 2 {
+		return Err("ASC: the header has no ncols and nrows".into());
 	}
 	let mut data = Vec::with_capacity(ncols * nrows);
 	for (r, l) in lines.take(nrows).enumerate() {
@@ -112,5 +115,13 @@ mod tests {
 		assert_eq!(a.write(2), t);
 		let b = super::Asc::from_south_rows(3, 2, &a.data, a.xll, a.yll, a.cellsize);
 		assert_eq!(b.data[0], -1.57);
+	}
+
+	#[test]
+	fn header_without_nodata() {
+		let t = "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 5\n1 2\n3 4\n";
+		let a = super::parse(t).unwrap();
+		assert_eq!((a.nodata, a.header.len(), a.data.as_slice()), (-9999.0, 5, [1.0, 2.0, 3.0, 4.0].as_slice()));
+		assert!(super::parse("1 2\n3 4\n").is_err());
 	}
 }

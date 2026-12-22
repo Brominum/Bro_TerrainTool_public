@@ -106,7 +106,7 @@ export const Group = ({ label, children }: { label: string; children: ReactNode 
 // The viewport settings are in a panel at the bottom.
 export const STAGES = [
 	{ id: "map", name: "Map", icon: "map-2-line", help: "1. Map folder, new map, and open a DEM, a TB project, or a WRP" },
-	{ id: "terrain", name: "Terrain", icon: "landscape-line", help: "2. Heightmap brushes, height offset, and ASC export" },
+	{ id: "terrain", name: "Terrain", icon: "landscape-line", help: "2. Deformer import, heightmap brushes, height offset, and ASC and Terragen export" },
 	{ id: "imagery", name: "Paint", icon: "paint-brush-line", help: "3. Open, repair, paint, and export the satellite image and the mask" },
 	{ id: "shapes", name: "Shapes", icon: "road-map-line", help: "4. SHP files, roads, lines, polygons, power lines, and building footprints" },
 	{ id: "objects", name: "Objects", icon: "box-3-line", help: "5. Object import, selection, transform, edit, compositions, and map check" },

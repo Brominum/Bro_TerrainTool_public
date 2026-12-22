@@ -16,10 +16,11 @@ import { roadsRead, type FillSettings, type RoadType } from "./data";
 import type { Editor } from "./editor";
 import { along, curve, joinPoints, joinProps, junctions, prop, propConflicts, roadId, simplifyAngle, simplifyRing, snapEnds, splinePlaces, splitPieces, type Junction, type Shape, type ShapeKind } from "./shapes";
 import { polePlaces, POWER_SETS, wirePlaces } from "./powerline";
-import type { Change } from "./store";
+import { NEW, type Change } from "./store";
 import { fromText } from "./transform";
 import type { Viewer } from "./viewer";
 import { is } from "./keys";
+import type { Say } from "./messages";
 
 // Pick distance in CSS pixels. The point markers have a fixed screen size (device pixels times the pixel ratio).
 const PICK_PX = 14;
@@ -33,6 +34,32 @@ interface Band {
 }
 const COLORS: Record<ShapeKind, number> = { line: 0xffd040, polygon: 0x40d0ff, point: 0xff60ff };
 const MIN_POINTS: Record<ShapeKind, number> = { line: 2, polygon: 3, point: 1 };
+
+// The drawn parts of a shape. `xy` and `mode` have the points and the settings that they come from.
+interface Part {
+	xy: Float64Array;
+	mode: number;
+	// A new number for each change.
+	rev: number;
+	// The line on the terrain: segment pairs (x, up, -y).
+	line?: Float32Array;
+}
+
+// A copy of plain data (the shapes are JSON data). structuredClone is much slower for thousands of small arrays.
+function copy<T>(x: T): T {
+	if (Array.isArray(x)) return x.map(copy) as T;
+	if (!x || typeof x !== "object") return x;
+	const o: Record<string, unknown> = {};
+	for (const k in x) o[k] = copy(x[k]);
+	return o as T;
+}
+function same(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+	const [p, q] = [a as Record<string, unknown>, b as Record<string, unknown>];
+	const keys = Object.keys(p);
+	return keys.length === Object.keys(q).length && keys.every((k) => same(p[k], q[k]));
+}
 
 export class ShapeEditor {
 	enabled = false;
@@ -62,7 +89,7 @@ export class ShapeEditor {
 	// The selected points (Ctrl+drag box): the point indices for each shape id.
 	pts = new Map<number, Set<number>>();
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private group = new THREE.Group();
 	// Road types of RoadsLib.cfg by ID, and one material for each.
 	roads = new Map<number, RoadType>();
@@ -82,8 +109,14 @@ export class ShapeEditor {
 	// The road lines and the distance of the last check. The check runs again only when they change (it takes about 0.3 s on a large map).
 	private gapKey = "";
 	private heightsTimer = 0;
-	// A point drag. `group`: the start positions of all selected points (they move with the dragged point).
-	private drag?: { id: number; i: number; before: Shape[]; moved: boolean; group?: Map<number, number[][]> };
+	// The parts of each shape (by id), and the road meshes with the parts that they have (`sig`). `draw` makes only the changed ones again.
+	private parts = new Map<number, Part>();
+	private roadMeshes = new Map<string, { sig: string; mesh: THREE.Mesh }>();
+	private rev = 0;
+	// The terrain of the parts. Undefined: make all parts again (the heights or the road types changed).
+	private partsOf?: unknown;
+	// A point drag. `from`: the points of the shape before it. `group`: the start positions of all selected points (they move with the dragged point).
+	private drag?: { id: number; i: number; from: number[][]; moved: boolean; group?: Map<number, number[][]> };
 	// Box selection: the start of the drag (client pixels), and add (Shift) or set. `points`: select points (Ctrl), and the
 	// Ctrl+click to do when the mouse does not move.
 	private box?: { x: number; y: number; add: boolean; points?: PointerEvent };
@@ -109,6 +142,7 @@ export class ShapeEditor {
 		canvas.addEventListener("keydown", (e) => this.key(e));
 		// After a change of the terrain, put the roads on the new heights (not more than 5 times a second).
 		viewer.onHeights = () => {
+			this.partsOf = undefined;
 			if (!this.roads.size || this.heightsTimer) return;
 			this.heightsTimer = window.setTimeout(() => ((this.heightsTimer = 0), this.draw()), 200);
 		};
@@ -167,26 +201,34 @@ export class ShapeEditor {
 
 	async edit(f: (shapes: Shape[]) => number[]) {
 		const st = this.ed.store;
-		const before = structuredClone(st.shapes);
+		const list = st.shapes.slice();
+		const old = copy(list);
 		const ids = f(st.shapes);
 		const changes: Change[] = [];
 		for (const id of ids) {
 			const s = st.shapes.find((x) => x.id === id);
 			if (s) for (const c of await this.regenerate(s)) changes.push(c);
 		}
-		const after = structuredClone(st.shapes);
+		// The step keeps only the shapes that changed, and the list when shapes were added or removed.
+		const now = st.shapes.slice();
+		const pairs = list.flatMap((s, i) => (same(s, old[i]) ? [] : [{ s, before: old[i], after: copy(s) }]));
+		const moved = now.length !== list.length || now.some((s, i) => s !== list[i]);
 		st.apply(changes, true);
-		let now = "after";
-		this.ed.pushStep({
-			label: "Shape change",
-			changes,
-			flip: () => {
-				st.shapes = structuredClone(now === "after" ? before : after);
-				now = now === "after" ? "before" : "after";
-				this.draw();
-				this.onChange?.();
-			},
-		});
+		const put = (undo: boolean) => {
+			for (const { s, before, after } of pairs) {
+				for (const k of Object.keys(s)) delete (s as unknown as Record<string, unknown>)[k];
+				Object.assign(s, copy(undo ? before : after));
+			}
+			st.shapes = (moved ? (undo ? list : now) : st.shapes).slice();
+			// A shape that is not in the list (a new shape that has no points in an earlier step) comes back.
+			const has = new Set(st.shapes);
+			for (const { s } of pairs) if (!has.has(s)) st.shapes.push(s);
+			this.draw();
+			this.onChange?.();
+		};
+		const size = (s: Shape) => 1000 + s.points.length * 100;
+		const bytes = pairs.reduce((n, p) => n + size(p.before) + size(p.after), 0) + (moved ? (list.length + now.length) * 8 : 0);
+		this.ed.pushStep({ label: "Shape change", changes, bytes, flip: () => put(true), redo: () => put(false) });
 		this.draw();
 		this.onChange?.();
 	}
@@ -209,13 +251,7 @@ export class ShapeEditor {
 		const fill = st.fills[k];
 		fill.name = `${label}: ${s.name}`;
 		const ground = (x: number, y: number) => this.ed.ground(x, y);
-		let id = st.newId();
-		const used = new Set(changes.map((c) => c.id));
-		// A deleted object of this shape can take its id again: the change then replaces it.
-		const add = (model: number, t: Float32Array) => {
-			while (st.alive(id) || used.has(id)) id++;
-			changes.push({ id: id++, before: null, after: { model, t, layer: fill.layer, fill: k } });
-		};
+		const add = (model: number, t: Float32Array) => changes.push({ id: NEW, before: null, after: { model, t, layer: fill.layer, fill: k } });
 		for (const pw of pws) {
 			const { poles, closed } = polePlaces(s, pw);
 			const ts: Float32Array[] = [];
@@ -436,7 +472,7 @@ export class ShapeEditor {
 		if (this.maskPicking) {
 			this.maskPicking = false;
 			this.onChange?.();
-			if (g) this.fromMask(g.x, g.y).catch((err) => this.onError?.(String(err)));
+			if (g) this.fromMask(g.x, g.y).catch((err) => this.onError?.(String(err), "error"));
 			return;
 		}
 		const open = this.shape(this.drawing);
@@ -478,7 +514,7 @@ export class ShapeEditor {
 			// A selected point: all selected points move with it. Else the point selection ends.
 			const group = this.pts.get(v.id)?.has(v.i) ? new Map([...this.pts.keys()].map((id) => [id, structuredClone(this.shape(id)?.points ?? [])])) : undefined;
 			if (!group && !ctrl) this.pts.clear();
-			if (!ctrl) this.drag = { ...v, before: structuredClone(this.shapes), moved: false, group };
+			if (!ctrl) this.drag = { ...v, from: copy(this.shape(v.id)?.points ?? []), moved: false, group };
 			this.draw();
 			this.onChange?.();
 			return;
@@ -570,16 +606,16 @@ export class ShapeEditor {
 		const d = this.drag;
 		this.drag = undefined;
 		if (!d?.moved) return;
-		const ids = d.group ? [...d.group.keys()] : [d.id];
-		const moved = new Map(ids.map((id) => [id, structuredClone(this.shape(id)?.points ?? [])]));
-		this.ed.store.shapes = d.before;
-		this.edit((all) => {
-			for (const [id, p] of moved) {
-				const s = all.find((x) => x.id === id);
-				if (s) s.points = p;
-			}
-			return ids;
+		// Put the old points back, so that the undo step has them.
+		const from = d.group ?? new Map([[d.id, d.from]]);
+		const moved = [...from].flatMap(([id, p]) => {
+			const s = this.shape(id);
+			if (!s) return [];
+			const to = s.points;
+			s.points = copy(p);
+			return [{ s, to }];
 		});
+		this.edit(() => moved.map(({ s, to }) => ((s.points = to), s.id)));
 	}
 
 	private key(e: KeyboardEvent) {
@@ -609,7 +645,7 @@ export class ShapeEditor {
 			if (!s || this.point === null || !this.usable(s)) return;
 			e.stopPropagation();
 			if (s.points.length <= MIN_POINTS[s.kind]) {
-				this.onError?.(`A ${s.kind} needs ${MIN_POINTS[s.kind]} points at least. Use "Delete shape" to remove it.`);
+				this.onError?.(`A ${s.kind} needs ${MIN_POINTS[s.kind]} points at least. Use "Delete shape" to remove it.`, "warning");
 				return;
 			}
 			const i = this.point;
@@ -690,7 +726,7 @@ export class ShapeEditor {
 			}
 			return ids;
 		});
-		if (skip.length) this.onError?.(`${skip.length} shape(s) keep their points (a ${MIN_POINTS.line}-point line or a ${MIN_POINTS.polygon}-point polygon at least): ${skip.slice(0, 5).join(", ")}. Use "Delete shape" to remove a shape.`);
+		if (skip.length) this.onError?.(`${skip.length} shape(s) keep their points (a ${MIN_POINTS.line}-point line or a ${MIN_POINTS.polygon}-point polygon at least): ${skip.slice(0, 5).join(", ")}. Use "Delete shape" to remove a shape.`, "warning");
 		return skip;
 	}
 
@@ -871,6 +907,7 @@ export class ShapeEditor {
 	// Make the road materials again from the model library (a new library after a model scan: a texture that was not in the folders
 	// of an earlier scan can load now).
 	refreshRoads() {
+		this.partsOf = undefined;
 		this.roadMats.forEach((m) => m.dispose());
 		this.roadMats.clear();
 		this.draw();
@@ -887,7 +924,7 @@ export class ShapeEditor {
 		const mat = m;
 		this.ed.lib?.texture(texture).then((tex) => {
 			if (typeof tex === "string") {
-				this.onError?.(`Road type ${t.id} shows its map color: ${tex}. Add the folder of the texture to the model folders.`);
+				this.onError?.(`Road type ${t.id} shows its map color: ${tex}. Add the folder of the texture to the model folders.`, "warning");
 				return;
 			}
 			// No wrap change and no needsUpdate: a library texture repeats (see ddsTexture) and has no pixels after its upload (see ModelLibrary.upload).
@@ -987,9 +1024,33 @@ export class ShapeEditor {
 		return m;
 	}
 
-	// Make the lines, the roads, and the point markers again.
+	// The part of a shape. A new one when its points or its form changed.
+	private part(s: Shape): Part {
+		const mode = Number(!!s.smooth) + 2 * Number(!!s.closed) + 4 * Number(s.kind === "polygon");
+		const old = this.parts.get(s.id);
+		if (old && old.mode === mode && old.xy.length === s.points.length * 2 && s.points.every((p, i) => old.xy[i * 2] === p[0] && old.xy[i * 2 + 1] === p[1])) return old;
+		const part: Part = { mode, xy: Float64Array.from({ length: s.points.length * 2 }, (_, i) => s.points[i >> 1][i & 1]), rev: ++this.rev };
+		this.parts.set(s.id, part);
+		return part;
+	}
+
+	private dropRoad(key: string) {
+		const m = this.roadMeshes.get(key)!.mesh;
+		this.group.remove(m);
+		m.geometry.dispose();
+		this.roadMeshes.delete(key);
+	}
+
+	// Make the lines, the roads, and the point markers again. A shape or a road mesh without a change stays as it is.
 	draw() {
+		if (this.partsOf !== this.viewer.terrain) {
+			this.partsOf = this.viewer.terrain;
+			this.parts.clear();
+			for (const key of [...this.roadMeshes.keys()]) this.dropRoad(key);
+		}
+		const keep = new Set<THREE.Object3D>([...this.roadMeshes.values()].map((r) => r.mesh));
 		for (const c of [...this.group.children]) {
+			if (keep.has(c)) continue;
 			this.group.remove(c);
 			(c as THREE.Line).geometry.dispose();
 			// The point materials are made for each draw; the road and line materials are kept.
@@ -998,10 +1059,9 @@ export class ShapeEditor {
 		const t = this.viewer.terrain;
 		if (!t) return;
 		const lift = (p: number[]) => [p[0], (this.viewer.heightAt(p[0], p[1]) ?? 0) + 0.6, -p[1]];
-		const bands = new Map<string, { t: RoadType; order: number; b: Band }>();
+		const bands = new Map<string, { t: RoadType; order: number; shapes: Shape[]; sig: string }>();
 		// All lines in one draw call: segment pairs with a color for each vertex.
-		const linePos: number[] = [];
-		const lineCol: number[] = [];
+		const lines: { v: Float32Array; col: number[] }[] = [];
 		for (const s of this.shapes) {
 			if (s.deleted || !s.points.length || this.hidden.has(s.group)) continue;
 			const sel = s.id === this.selected || this.picked.has(s.id);
@@ -1010,20 +1070,26 @@ export class ShapeEditor {
 				const order = Number(prop(s, "ORDER")) || 0;
 				// One mesh for each road type, ORDER, and 4 km tile (by the first point), so that the view skips the tiles it does not see.
 				const key = `${road.id}|${order}|${Math.floor(s.points[0][0] / 4096)}|${Math.floor(s.points[0][1] / 4096)}`;
-				if (!bands.has(key)) bands.set(key, { t: road, order, b: { pos: [], uv: [], idx: [[], []] } });
-				this.roadBand(s, road, bands.get(key)!.b);
+				let b = bands.get(key);
+				if (!b) bands.set(key, (b = { t: road, order, shapes: [], sig: "" }));
+				b.shapes.push(s);
+				b.sig += `${this.part(s).rev},`;
 			}
 			if (s.kind !== "point" && (this.showLines || sel)) {
-				const c = curve(s, 2);
-				const ring = s.kind === "polygon" ? [...c, c[0]] : c;
-				// Points on the terrain, about one cell apart, so that the line follows the ground.
-				const pts = ring.length > 1 ? [...along(ring, t.cell).map((p) => [p.x, p.y]), ring[ring.length - 1]] : ring;
-				const col = new THREE.Color(sel ? 0xffffff : COLORS[s.kind]).toArray();
-				const v = pts.map(lift);
-				for (let i = 0; i + 1 < v.length; i++) {
-					linePos.push(...v[i], ...v[i + 1]);
-					lineCol.push(...col, ...col);
+				const part = this.part(s);
+				if (!part.line) {
+					const c = curve(s, 2);
+					const ring = s.kind === "polygon" ? [...c, c[0]] : c;
+					// Points on the terrain, about one cell apart, so that the line follows the ground.
+					const pts = ring.length > 1 ? [...along(ring, t.cell).map((p) => [p.x, p.y]), ring[ring.length - 1]] : ring;
+					const v = pts.map(lift);
+					part.line = new Float32Array(Math.max(0, v.length - 1) * 6);
+					for (let i = 0; i + 1 < v.length; i++) {
+						part.line.set(v[i], i * 6);
+						part.line.set(v[i + 1], i * 6 + 3);
+					}
 				}
+				lines.push({ v: part.line, col: new THREE.Color(sel ? 0xffffff : COLORS[s.kind]).toArray() });
 			}
 			const ps = this.pts.get(s.id);
 			if (sel || ps || s.kind === "point") {
@@ -1037,11 +1103,27 @@ export class ShapeEditor {
 				this.group.add(m);
 			}
 		}
-		for (const { t: rt, order, b } of bands.values()) this.group.add(this.bandMesh(rt, order, b));
-		if (linePos.length) {
+		for (const [key, r] of [...this.roadMeshes]) if (bands.get(key)?.sig !== r.sig) this.dropRoad(key);
+		for (const [key, { t: rt, order, shapes, sig }] of bands) {
+			if (this.roadMeshes.has(key)) continue;
+			const b: Band = { pos: [], uv: [], idx: [[], []] };
+			for (const s of shapes) this.roadBand(s, rt, b);
+			const mesh = this.bandMesh(rt, order, b);
+			this.roadMeshes.set(key, { sig, mesh });
+			this.group.add(mesh);
+		}
+		const count = lines.reduce((n, l) => n + l.v.length, 0);
+		if (count) {
+			const [pos, color] = [new Float32Array(count), new Float32Array(count)];
+			let o = 0;
+			for (const { v, col } of lines) {
+				pos.set(v, o);
+				for (let i = 0; i < v.length; i++) color[o + i] = col[i % 3];
+				o += v.length;
+			}
 			const g = new THREE.BufferGeometry();
-			g.setAttribute("position", new THREE.Float32BufferAttribute(linePos, 3));
-			g.setAttribute("color", new THREE.Float32BufferAttribute(lineCol, 3));
+			g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+			g.setAttribute("color", new THREE.BufferAttribute(color, 3));
 			g.computeBoundingSphere();
 			this.group.add(new THREE.LineSegments(g, this.lineMat));
 		}

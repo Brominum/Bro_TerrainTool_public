@@ -10,6 +10,7 @@
 	--accent: #5b9bd5;
 	--accent-soft: rgba(91, 155, 213, 0.35);
 	--error: #f07070;
+	--warn: #e6b450;
 	font-family: "Segoe UI", system-ui, sans-serif;
 	font-size: 13px;
 	color: var(--text);
@@ -28,6 +29,7 @@
 	--accent: #2f78c4;
 	--accent-soft: rgba(47, 120, 196, 0.25);
 	--error: #c62828;
+	--warn: #8a5a00;
 	color-scheme: light;
 }
 html, body, #root {
@@ -240,11 +242,6 @@ button.on {
 .bar input[type="number"] {
 	width: 50px;
 }
-.view.overlay {
-	position: absolute;
-	inset: 0;
-	cursor: crosshair;
-}
 .swatch {
 	width: 14px;
 	height: 14px;
@@ -415,6 +412,12 @@ button.on {
 	padding: 6px 0;
 	border-bottom: 1px solid var(--border);
 }
+.size-row {
+	white-space: nowrap;
+}
+.size-row input {
+	width: 90px;
+}
 /* Asset folders dialog (ModelPanel.tsx): the path cell takes the free width and cuts long paths. */
 .dialog.asset-folders {
 	width: min(820px, calc(100vw - 32px));
@@ -444,7 +447,7 @@ button.on {
 	width: min(820px, calc(100vw - 32px));
 }
 .dialog .warn {
-	color: var(--error);
+	color: var(--warn);
 }
 .remap-table {
 	border-collapse: collapse;
@@ -1015,6 +1018,23 @@ details.section.models > .panel {
 .status-float.open {
 	border-radius: 8px;
 }
+/* The level of a message (see messages.ts): the icon and the border have its color. */
+.status-float.warning {
+	border-color: var(--warn);
+}
+.status-float.error {
+	border-color: var(--error);
+	color: inherit;
+}
+.level.result {
+	color: var(--accent);
+}
+.level.warning {
+	color: var(--warn);
+}
+.level.error {
+	color: var(--error);
+}
 .status-float .row {
 	display: flex;
 	align-items: center;
@@ -1136,7 +1156,7 @@ input, textarea, select, .selectable, .report {
 	color: var(--error);
 }
 .warn-text {
-	color: var(--error);
+	color: var(--warn);
 }
 .dialog.config-diff {
 	width: min(1100px, calc(100vw - 32px));
@@ -1172,6 +1192,10 @@ input, textarea, select, .selectable, .report {
 }
 /* Config tab: long class names and paths stay inside the property panel. */
 .side.props select {
+	background: var(--input);
+	color: var(--text);
+	border: 1px solid var(--border);
+	border-radius: 4px;
 	max-width: 100%;
 	min-width: 0;
 }
@@ -1372,6 +1396,12 @@ button.key-slot.bad {
 }
 .set-num input, .set-short {
 	width: 80px;
+}
+.ribbon .set-num {
+	display: inline-flex;
+}
+.ribbon .set-num input {
+	width: 50px;
 }
 .set-path {
 	width: 160px;

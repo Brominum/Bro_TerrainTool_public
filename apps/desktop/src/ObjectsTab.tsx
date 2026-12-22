@@ -13,21 +13,21 @@ import { openComposition } from "./CompositionPanel";
 import { DEFAULT_FENCE, type FenceTool } from "./fencetool";
 import type { ScatterBrush } from "./scatter";
 import type { EraseArea } from "./area";
-import type { ClearTest } from "./clearbox";
-import type { Kind } from "./modeltree";
+import type { Say } from "./messages";
 import type { RoadDecalTool } from "./roaddecaltool";
 import { DECAL_SETS } from "./roaddecals";
 import { Group, Icon, inTauri, num, RBtn, SBtn, Stack, Tool } from "./ui";
 import { keyText } from "./keys";
-import { setting } from "./settings";
+import { SetNum } from "./SettingsTab";
 
 type Switch = { enabled: boolean; setEnabled: (on: boolean) => void } | null;
 
-// Objects tab: import, select, transform, snap, random, edit, show and lock, compositions, and check.
+// Objects tab: import, export, select, transform, snap, imprint, show and lock, compositions, and check. The tools with settings (random,
+// sink, clear around, and so on) are in the property panel (ObjectTools.tsx).
 // The page of the property panel of the Objects tab (null: the selected objects).
 export type ObjectPage = "check" | "export" | "imprint" | "composition" | null;
 
-export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, importText, importMission, page, setPage, onMessage, shown }: {
+export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, importText, importMission, page, setPage, onMessage }: {
 	ed: Editor;
 	busy: string;
 	terrain?: Terrain;
@@ -40,34 +40,25 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 	// The page of the property panel: the map check, the object export, the imprint, the composition, or (null) the selected objects.
 	page: ObjectPage;
 	setPage: (p: ObjectPage) => void;
-	onMessage: (m: string) => void;
-	// The model in the preview of the model list (for Replace).
-	shown?: string;
+	onMessage: Say;
 }) {
 	const busyOrNo = !inTauri || !!busy;
-	// The layer for "Move to layer": the active layer until the user selects another one.
-	const [pick, setTarget] = useState<number | null>(null);
 	const [same, setSame] = useToolState<"view" | "layer" | "map">("objects.same", "layer");
-	const [turn, setTurn] = useState(false);
-	// Select by slope: the slope range (degrees), the kind ("": all), and where it looks. Sink: meters down.
-	const [slope, setSlope] = useToolState<{ min: number; max: number; kind: "" | Kind; scope: "selection" | "view" | "map" }>("objects.slope", { min: 30, max: 90, kind: "tree", scope: "view" });
-	const [sinkBy, setSinkBy] = useToolState("objects.sinkBy", 1.5);
-	// Clear around: the distance (meters), the test, and only the other layers.
-	const [clear, setClear] = useToolState<{ dist: number; test: ClearTest; other: boolean }>("objects.clear", { dist: 1, test: "under", other: true });
-	const target = pick !== null && ed.store.layers[pick] && !ed.store.layers[pick].deleted ? pick : ed.activeLayer;
 	const none = !ed.selection.size;
 	return (
 		<>
 			<Group label="Import">
 				<RBtn icon="file-upload-line" label="Object text" disabled={busyOrNo || !terrain} onClick={importText} title="Read object text (the layer export of TB) into a new layer. When the Z values show clearly that they are relative or absolute, the import uses that and changes the choice here." />
-				<Stack>
-					<label title="Z of the object text: relative (above the terrain)"><input type="radio" checked={relative} onChange={() => setRelative(true)} />Relative z</label>
-					<label title="Z of the object text: absolute (above sea level)"><input type="radio" checked={!relative} onChange={() => setRelative(false)} />Absolute z</label>
-				</Stack>
 				<RBtn icon="file-code-line" label="Mission" disabled={busyOrNo || !terrain} onClick={importMission} title="Read an Eden mission (mission.sqm): its objects, its Hide Terrain Objects modules, and its Deformer heights. A dialog shows the choices." />
 			</Group>
 			<Group label="Export">
 				<RBtn icon="file-download-line" label="Object text" on={page === "export"} disabled={!inTauri} onClick={() => setPage(page === "export" ? null : "export")} title="Show the object export in the property panel: all objects on the map, or the layers that you check, as object text (one file, or one file for each layer). Click again to hide it." />
+			</Group>
+			<Group label="Z">
+				<Stack>
+					<label title="Z is the height above the terrain: in the property panel, and in the object text import and export"><input type="radio" checked={relative} onChange={() => setRelative(true)} />Relative z</label>
+					<label title="Z is the height above sea level: in the property panel, and in the object text import and export"><input type="radio" checked={!relative} onChange={() => setRelative(false)} />Absolute z</label>
+				</Stack>
 			</Group>
 			<Group label="Select">
 				<RBtn icon="checkbox-multiple-line" label="Same model" disabled={none} onClick={() => onMessage(`${ed.selectSame(same).toLocaleString()} object(s) selected.`)} title="Select all objects of the models of the selection: in the view, in the same layers, or on the full map" />
@@ -78,24 +69,6 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 						<option value="map">Map</option>
 					</select></label>
 					<SBtn icon="stack-line" label="Layer only" on={ed.layerOnly} onClick={() => ed.setLayerOnly(!ed.layerOnly)} title="Click and box select pick only the objects of the selected layer (Layers page). For example, select the buildings in a forest with the buildings layer selected." />
-				</Stack>
-				<RBtn icon="filter-3-line" label="By slope" disabled={!terrain || (none && slope.scope === "selection")} onClick={() => {
-					const n = ed.selectBySlope(Math.min(slope.min, slope.max), Math.max(slope.min, slope.max), slope.kind || null, slope.scope);
-					onMessage(n || !slope.kind || ed.kinds.size ? `${n.toLocaleString()} object(s) selected.` : "0 objects selected: the kinds come from the model scan. Scan the asset folders (Models page) first.");
-				}} title="Select the objects on terrain with a slope in the range, of one kind (trees, bushes, or rocks): in the selection, in the view, or on the map. For example, select the trees on steep ground, then Sink them (Edit) so that their roots do not stick out." />
-				<Stack>
-					<label title="The terrain slope under the object position, from to (degrees)">Slope ° {num(slope.min, (v) => setSlope({ ...slope, min: Math.max(0, Math.min(90, v)) }), 5, 0)} to {num(slope.max, (v) => setSlope({ ...slope, max: Math.max(0, Math.min(90, v)) }), 5, 0)}</label>
-					<label title="Only objects of this kind (from the model scan: the model property, the editor subcategory, or the t_ and b_ name prefixes of mod models)">Kind <select value={slope.kind} onChange={(e) => setSlope({ ...slope, kind: e.target.value as "" | Kind })}>
-						<option value="">All</option>
-						<option value="tree">Trees</option>
-						<option value="bush">Bushes</option>
-						<option value="rock">Rocks</option>
-					</select></label>
-					<label title="Where 'By slope' looks: the objects of the selection (filter it), the objects in the view, or all objects of the map">In <select value={slope.scope} onChange={(e) => setSlope({ ...slope, scope: e.target.value as typeof slope.scope })}>
-						<option value="selection">Selection</option>
-						<option value="view">View</option>
-						<option value="map">Map</option>
-					</select></label>
 				</Stack>
 				<Stack>
 					<SBtn icon="focus-2-line" label="Go to" disabled={none} onClick={() => ed.focus()} title={`Move the camera to the selected objects (${keyText("view.focus")}). Next or previous object: ${keyText("view.focusNext")}, ${keyText("view.focusPrev")}`} />
@@ -115,7 +88,7 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 			<Group label="Snap">
 				<Stack>
 					<label title="Grid snap for move, in meters. 0 is off."><Icon name="grid-line" /> Grid m {num(ed.gridSnap, (v) => ed.setSnap(Math.max(0, v), ed.rotateSnap, ed.snapGround), 0.5, 0)}</label>
-					<label title={`Rotate in steps of ${setting("turnSnap")} degrees (Settings tab, Editing)`}><input type="checkbox" checked={ed.rotateSnap} onChange={() => ed.setSnap(ed.gridSnap, !ed.rotateSnap, ed.snapGround)} />{setting("turnSnap")}° steps</label>
+					<label title={`Rotate in steps of this many degrees: the rotate gizmo, and ${keyText("tool.turn")} and Alt+wheel while you place. Type the step (1 to 90) and push Enter.`}><input type="checkbox" checked={ed.rotateSnap} onChange={() => ed.setSnap(ed.gridSnap, !ed.rotateSnap, ed.snapGround)} />Rotate <SetNum k="turnSnap" step={1} /></label>
 				</Stack>
 				<Stack>
 					<label title="Objects stay on the ground when they move"><input type="checkbox" checked={ed.snapGround} onChange={() => ed.setSnap(ed.gridSnap, ed.rotateSnap, !ed.snapGround)} />Ground</label>
@@ -123,56 +96,8 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 					<label title="Modular pieces: a snap_N point snaps to a snap_N point of a placed piece of the same kit (the model name up to its second _) within 1 m"><input type="checkbox" checked={ed.snapPoints} onChange={() => ((ed.snapPoints = !ed.snapPoints), ed.setSnap(ed.gridSnap, ed.rotateSnap, ed.snapGround))} />Snap points</label>
 				</Stack>
 			</Group>
-			<Group label="Random">
-				<Stack>
-					<label title="Each placed object gets a random yaw"><input type="checkbox" checked={ed.randomYaw} onChange={() => ((ed.randomYaw = !ed.randomYaw), ed.reroll())} />Yaw</label>
-					<label title="Each placed object gets a random scale in this range"><input type="checkbox" checked={ed.randomScale} onChange={() => ((ed.randomScale = !ed.randomScale), ed.reroll())} />Scale</label>
-					{ed.randomScale && <label title="The scale range">{num(ed.scaleRange[0], (v) => ((ed.scaleRange = [Math.max(0.01, v), ed.scaleRange[1]]), ed.reroll()), 0.05, 0.01)} to {num(ed.scaleRange[1], (v) => ((ed.scaleRange = [ed.scaleRange[0], Math.max(0.01, v)]), ed.reroll()), 0.05, 0.01)}</label>}
-				</Stack>
-				<RBtn icon="shuffle-line" label="Randomize" disabled={none || (!ed.randomYaw && !ed.randomScale)} onClick={() => onMessage(`${ed.randomize(ed.randomYaw, ed.randomScale)} object(s) changed.`)} title="Give the selected objects a random yaw and/or scale, with the options at the left (one undo step). The options also apply to the objects that you place from the model list." />
-			</Group>
-			<Group label="Edit">
-				<Stack>
-					<label title="The layer for 'Move to layer'. The default is the active layer.">Layer <select value={target} onChange={(e) => setTarget(Number(e.target.value))}>{ed.store.shown().map((l) => <option key={l} value={l}>{ed.store.layers[l].name}</option>)}</select></label>
-					<SBtn icon="folder-transfer-line" label="Move to layer" disabled={none || !ed.store.layers[target] || ed.store.layers[target].deleted} onClick={() => {
-						const n = ed.moveToLayer(target);
-						onMessage(n ? `${n.toLocaleString()} object(s) moved to the layer ${ed.store.layers[target].name}.` : `No objects moved: the selected objects are already in the layer ${ed.store.layers[target].name}, or their layers are locked or hidden.`);
-					}} title="Move all selected objects (also from more than one layer) into the layer above. One undo step." />
-					<SBtn icon="exchange-line" label="Replace model" disabled={none || !shown} onClick={async () => {
-						const n = await ed.replaceModel(shown!);
-						onMessage(`${n.toLocaleString()} object(s) now use ${shown}.`);
-					}} title={shown ? `Change the model of the selected objects to ${shown} (the model in the preview). The positions stay. One undo step.` : "Click a model in the model list first"} />
-				</Stack>
-				<Stack>
-					<SBtn icon="landscape-line" label="To terrain" disabled={none} onClick={() => ed.align(true)} title="Turn the selected objects to the slope of the terrain under them. The yaw and the height above the terrain stay. One undo step." />
-					<SBtn icon="ruler-line" label="Upright" disabled={none} onClick={() => ed.align(false)} title="Turn the selected objects upright (flat, as the sea surface). The yaw and the height above the terrain stay. One undo step." />
-				</Stack>
-				<Stack>
-					<SBtn icon="arrow-down-line" label="Sink" disabled={none || !sinkBy} onClick={() => onMessage(`${ed.sink(sinkBy).toLocaleString()} object(s) moved ${Math.abs(sinkBy)} m ${sinkBy > 0 ? "down" : "up"}.`)} title="Move the selected objects down by this distance (negative: up). For example tree roots that stick out on steep ground. One undo step." />
-					<label title="The distance for Sink in meters (negative: up)">m {num(sinkBy, setSinkBy, 0.25)}</label>
-				</Stack>
-				<Stack>
-					<SBtn icon="more-line" label="Distribute" disabled={ed.selection.size < 2} onClick={() => onMessage(`${ed.distribute(turn)} object(s) spread evenly.`)} title="Spread the selected objects evenly on the line between the two end objects (one undo step)" />
-					<label title="Distribute also turns each object along the line"><input type="checkbox" checked={turn} onChange={(e) => setTurn(e.target.checked)} />Turn to line</label>
-				</Stack>
-			</Group>
-			<Group label="Clear around">
-				<RBtn icon="eraser-line" label="Clear around" disabled={!ed.selection.size || !!busy} onClick={async () => {
-					const n = await ed.clearAround(clear.dist, clear.test, clear.other);
-					onMessage(`${n.toLocaleString()} object(s) near the selected objects deleted.`);
-				}} title="Delete the objects near the bounding boxes of the selected objects (for example trees that clip into cliff rocks). The selected objects stay. One undo step." />
-				<Stack>
-					<label title="The distance from each selected object: from its faces (Under the model) or from its bounding box (0: in the model or the box only)">Within m {num(clear.dist, (v) => setClear({ ...clear, dist: Math.max(0, v) }), 0.5, 0)}</label>
-					<label title="Under the model: the bottom center of an object (the foot of a tree trunk) must be in or under the faces of a selected model, not only in its box. Use it for large rocks: their boxes are much larger than the rocks. Base point: the bottom center must be near the box. Some trees can stay with their crowns over the box. Any part: a part of the object box must be near the box (more objects).">Test <select value={clear.test} onChange={(e) => setClear({ ...clear, test: e.target.value as ClearTest })}>
-						<option value="under">Under the model</option>
-						<option value="base">Base point</option>
-						<option value="box">Any part</option>
-					</select></label>
-					<label title="On: the objects in the layers of the selected objects stay (for example the scree stones of the cliff layer)"><input type="checkbox" checked={clear.other} onChange={(e) => setClear({ ...clear, other: e.target.checked })} />Other layers only</label>
-				</Stack>
-			</Group>
 			<Group label="Imprint">
-				<RBtn icon="stamp-line" label="Imprint" on={page === "imprint"} onClick={() => setPage(page === "imprint" ? null : "imprint")} title="Show the imprint in the property panel: paint the top view of the selected objects on the satellite image (colors, contact darkening) or their outline in a mask layer. Click again to hide it." />
+				<RBtn icon="footprint-line" label="Imprint" on={page === "imprint"} onClick={() => setPage(page === "imprint" ? null : "imprint")} title="Show the imprint in the property panel: paint the top view of the selected objects on the satellite image (colors, contact darkening) or their outline in a mask layer. Click again to hide it." />
 			</Group>
 			<Group label="Hide and lock">
 				<Stack>
@@ -251,7 +176,7 @@ export function PopulateRibbon({ terrain, sb, ft, stl, cl, rg, rd, erase, toolOn
 }
 
 // The object layers of the store, with the models of the open layers and the fills.
-export function LayersPanel({ ed, redraw, exportText, onEditSettlement }: { ed: Editor; redraw: () => void; exportText: (layer: number) => void; onEditSettlement?: (k: number) => void }) {
+export function LayersPanel({ ed, redraw, onEditSettlement }: { ed: Editor; redraw: () => void; onEditSettlement?: (k: number) => void }) {
 	const st = ed.store;
 	// Layer with an open name field.
 	const [renaming, setRenaming] = useState<number | null>(null);
@@ -363,7 +288,6 @@ export function LayersPanel({ ed, redraw, exportText, onEditSettlement }: { ed: 
 						) : (
 							<span className="name" title="Click: make this the active layer (new objects go into it). Double-click: rename." onClick={() => pickLayer(i)} onDoubleClick={() => setRenaming(i)}>{l.name}</span>
 						)}
-						<button className="icon" disabled={!inTauri} onClick={() => exportText(i)} title="Export the layer as object text"><Icon name="file-download-line" /></button>
 					</div>,
 					...(layerModels.has(i) ? [
 						<div key={`m${i}`} className="model-scroll">
@@ -435,7 +359,7 @@ export function FencePanel({ ft, redraw }: { ft: FenceTool; redraw: () => void }
 
 // The selected objects: TB text values (x and y with the TB offset). With more than one object, a field with different values shows
 // "(mixed)" and changes nothing until a value is typed. Enter or a click away applies the value to all objects (one undo step).
-export function ObjectProps({ ed, relative, setRelative }: { ed: Editor; relative: boolean; setRelative: (v: boolean) => void }) {
+export function ObjectProps({ ed, relative }: { ed: Editor; relative: boolean }) {
 	// The selection changes only with a new key (the app draws again often, for example for the FPS).
 	const key = `${[...ed.selection].slice(0, 50).join(",")}|${ed.selection.size}|${ed.version}|${relative}`;
 	const vals = useMemo(() => ed.values(relative), [key]);
@@ -458,10 +382,7 @@ export function ObjectProps({ ed, relative, setRelative }: { ed: Editor; relativ
 			<b>{vals.length === 1 ? ed.store.models[ed.store.model[[...ed.selection][0]]] : `${vals.length.toLocaleString()} objects selected`}</b>
 			{field("X", "x", 3, "Easting in TB coordinates (with the map offset)")}
 			{field("Y", "y", 3, "Northing in TB coordinates (with the map offset)")}
-			<div className="row">
-				{field(relative ? "Z (above terrain)" : "Z (above sea)", "z", 3, "The height of the model origin, as in the object text")}
-				<button className={relative ? "on" : ""} onClick={() => setRelative(!relative)} title="Z above the terrain (relative) or above sea level (absolute). The same choice as the object text import.">{relative ? "Rel" : "ASL"}</button>
-			</div>
+			{field(relative ? "Z (above terrain)" : "Z (above sea)", "z", 3, "The height of the model origin, as in the object text. Relative or absolute: see Z in the ribbon.")}
 			{field("Yaw °", "yaw", 2, "Compass direction, clockwise from north")}
 			{field("Pitch °", "pitch", 2, "Positive lifts the front")}
 			{field("Roll °", "roll", 2, "Positive lowers the right side")}

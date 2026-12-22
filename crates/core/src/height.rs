@@ -213,6 +213,9 @@ fn build(ncols: usize, nrows: usize, data: &[f32]) -> Store {
 	b.finish()
 }
 
+/// Fewest decimals of the rows that the ASC export formats.
+const MIN_DECIMALS: usize = 2;
+
 impl Heights {
 	/// Heights without a source text (for example from a WRP). The export formats all rows.
 	pub fn from_asc(a: &Asc) -> Heights {
@@ -234,18 +237,21 @@ impl Heights {
 	pub fn parse(text: String) -> Result<Heights, String> {
 		let a = asc::parse(&text)?;
 		let mut h = Heights::from_asc(&a);
-		// Line starts. The ASC has 6 header lines, then one line for each row.
+		// Line starts. The ASC has the header lines, then one line for each row.
+		let n = a.header.len();
 		let mut starts = vec![0usize];
 		starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-		if starts.len() < 7 + a.nrows {
+		if starts.len() < n + 1 + a.nrows {
 			starts.push(text.len());
 		}
-		let rows: Vec<(usize, usize)> = (0..a.nrows).map(|r| (starts[6 + r], starts[7 + r].min(text.len()))).collect();
+		let rows: Vec<(usize, usize)> = (0..a.nrows).map(|r| (starts[n + r], starts[n + 1 + r].min(text.len()))).collect();
 		let nl = if text[..starts[1]].ends_with("\r\n") { "\r\n" } else { "\n" };
-		let first = text[rows[0].0..rows[0].1].split_whitespace().next().unwrap_or("");
-		h.decimals = first.split_once('.').map_or(0, |(_, d)| d.len());
+		// The most decimals in the first rows (a value can have less, for example 3 for 3.00), at least 2: a brush changes a height by
+		// less than 0.1 m.
+		let places = |v: &str| v.split_once('.').map_or(0, |(_, d)| d.bytes().take_while(u8::is_ascii_digit).count());
+		h.decimals = rows.iter().take(16).flat_map(|r| text[r.0..r.1].split_whitespace()).map(places).max().unwrap_or(0).clamp(MIN_DECIMALS, 9);
 		h.source = Some(Source {
-			header_end: starts[6],
+			header_end: starts[n],
 			tail: rows[a.nrows - 1].1,
 			rows,
 			nl,
@@ -280,6 +286,13 @@ impl Heights {
 				out.push(self.get(c, r));
 			}
 		}
+		out
+	}
+	/// Values of a rectangle of cells before the last undo step.
+	pub fn region_before(&self, c0: usize, r0: usize, w: usize, h: usize) -> Vec<f32> {
+		let mut out = self.region(c0, r0, w, h);
+		let (c1, r1) = ((c0 + w).min(self.ncols), (r0 + h).min(self.nrows));
+		self.s.last_before([c0, r0, c1, r1].map(|v| v as u32), |x, y, b| out[(y as usize - r0) * (c1 - c0) + x as usize - c0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
 		out
 	}
 	/// Height at local meters (bilinear), the same as the 3D view. Points outside use the nearest edge.
@@ -709,24 +722,30 @@ impl Heights {
 		}
 		std::fs::rename(&tmp, path).map_err(|e| err(&e))
 	}
-	/// Save into a project folder: `source.asc` (the source text, written when the folder does not have it) and `heights.bin`
-	/// (magic `TTH1`, ncols u32, nrows u32, xll, yll, cellsize, nodata f64, decimals u32, then the values as f32, row 0 north).
-	pub fn save(&self, dir: &Path) -> Result<(), String> {
+	/// Write the heights as a Terragen file (see ter.rs). Gives the height step of the file in meters.
+	pub fn export_ter(&self, path: &Path) -> Result<f64, String> {
+		let (b, step) = crate::ter::write(self.ncols, self.nrows, self.cellsize, self.nodata, &self.values())?;
+		write_atomic(path, &b)?;
+		Ok(step)
+	}
+	/// Save for the project folder `dir` into the folder `to` (see saveset.rs): `source.asc` (the source text, written when `dir` does
+	/// not have it, and empty when the heights have no source) and `heights.bin` (magic `TTH1`, ncols u32, nrows u32, xll, yll,
+	/// cellsize, nodata f64, decimals u32, then the values as f32, row 0 north).
+	pub fn save(&self, to: &Path, dir: &Path) -> Result<(), String> {
 		let src = dir.join("source.asc");
+		let new = to.join("source.asc");
 		match (&self.source, &self.lazy) {
-			(Some(s), _) if std::fs::metadata(&src).map_or(true, |m| m.len() != s.text.len() as u64) => write_atomic(&src, s.text.as_bytes())?,
+			(Some(s), _) if std::fs::metadata(&src).map_or(true, |m| m.len() != s.text.len() as u64) => write_atomic(&new, s.text.as_bytes())?,
 			(Some(_), _) => {}
 			// The source text is not in memory: copy the file of the folder that the heights came from (not onto itself).
 			(None, Some(from)) if from.is_file() => {
 				let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
 				if from != &src && len(from) != len(&src) {
-					let tmp = dir.join("source.asc.tmp");
-					std::fs::copy(from, &tmp).and_then(|_| std::fs::rename(&tmp, &src)).map_err(|e| format!("{}: {e}", src.display()))?;
+					std::fs::copy(from, &new).map_err(|e| format!("{}: {e}", new.display()))?;
 				}
 			}
-			_ => {
-				let _ = std::fs::remove_file(&src);
-			}
+			_ if src.is_file() => write_atomic(&new, b"")?,
+			_ => {}
 		}
 		let mut b = Vec::with_capacity(48 + self.ncols * self.nrows * 4);
 		b.extend(b"TTH1");
@@ -739,7 +758,7 @@ impl Heights {
 		for v in self.values() {
 			b.extend(v.to_le_bytes());
 		}
-		write_atomic(&dir.join("heights.bin"), &b)
+		write_atomic(&to.join("heights.bin"), &b)
 	}
 	/// Load from a project folder (see `save`). The values come from `heights.bin` only. `source.asc` is not read here: the ASC export
 	/// reads it, to keep the text of the rows that did not change.
@@ -760,10 +779,10 @@ impl Heights {
 		a.data = values;
 		a.nodata = f(36);
 		let mut h = Heights::from_asc(&a);
-		h.decimals = u(44);
+		h.decimals = u(44).max(MIN_DECIMALS);
 		// The source text (hundreds of MB for a large map) stays in its file until the ASC export needs it.
 		let src = dir.join("source.asc");
-		h.lazy = src.is_file().then_some(src);
+		h.lazy = std::fs::metadata(&src).is_ok_and(|m| m.is_file() && m.len() > 0).then_some(src);
 		Ok(h)
 	}
 }
@@ -789,6 +808,8 @@ mod tests {
 			assert!((a - b).abs() < 1e-3, "{a} {b}");
 		}
 		assert!(h.at(42.0, 22.0) > h.at(12.0, 22.0) + 5.0);
+		assert_eq!(h.region_before(0, 0, n, n), before);
+		assert_eq!(h.region_before(12, 30, 2, 1), before[30 * n + 12..30 * n + 14]);
 		assert!(h.undo().is_some());
 		assert_eq!(h.values(), before);
 	}
@@ -831,6 +852,18 @@ mod tests {
 		std::fs::remove_file(&p).unwrap();
 	}
 	#[test]
+	fn a_changed_row_keeps_its_decimals() {
+		let text = "ncols 3\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n3 4.125 5\n1 1 1\n";
+		let mut h = Heights::parse(text.to_string()).unwrap();
+		assert_eq!((h.decimals, h.get(1, 0)), (3, 4.125));
+		assert!(h.set_cells(vec![(0, 0, 3.5)]).is_some());
+		let p = tmp("decimals");
+		h.export_asc(&p, None).unwrap();
+		assert_eq!(std::fs::read_to_string(&p).unwrap(), text.replace("3 4.125 5", "3.500 4.125 5.000"));
+		std::fs::remove_file(&p).unwrap();
+		assert_eq!(Heights::parse("ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n3 4\n1 1\n".into()).unwrap().decimals, 2);
+	}
+	#[test]
 	fn project_save_and_load() {
 		let dir = std::env::temp_dir().join(format!("terrain_hproj_{}", std::process::id()));
 		std::fs::create_dir_all(&dir).unwrap();
@@ -845,7 +878,7 @@ mod tests {
 				tool: Tool::Raise,
 			},
 		);
-		h.save(&dir).unwrap();
+		h.save(&dir, &dir).unwrap();
 		let l = Heights::load(&dir).unwrap();
 		assert_eq!(l.values(), h.values());
 		let (a, b) = (dir.join("a.asc"), dir.join("b.asc"));
@@ -854,18 +887,18 @@ mod tests {
 		assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
 		// The loaded heights do not have the source text in memory. A save into the same folder keeps source.asc, and a save into
 		// another folder copies it.
-		l.save(&dir).unwrap();
+		l.save(&dir, &dir).unwrap();
 		assert_eq!(std::fs::read_to_string(dir.join("source.asc")).unwrap(), TEXT);
 		let other = dir.join("other");
 		std::fs::create_dir_all(&other).unwrap();
-		l.save(&other).unwrap();
+		l.save(&other, &other).unwrap();
 		assert_eq!(std::fs::read_to_string(other.join("source.asc")).unwrap(), TEXT);
 		Heights::load(&other).unwrap().export_asc(&b, None).unwrap();
 		assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
 		// Without a source text (for example from a WRP).
 		let w = flat(8, 3.0);
 		std::fs::remove_file(dir.join("source.asc")).unwrap();
-		w.save(&dir).unwrap();
+		w.save(&dir, &dir).unwrap();
 		let l = Heights::load(&dir).unwrap();
 		assert_eq!((l.values(), l.cellsize, l.decimals), (w.values(), 1.0, 2));
 		std::fs::remove_dir_all(&dir).unwrap();

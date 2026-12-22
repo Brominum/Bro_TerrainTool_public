@@ -1,5 +1,5 @@
 //! Reader for P3D models. MLOD is verified with Bro_MSWR_Doorway.p3d (4 LODs).
-//! ODOL (binarized) goes to the registered reader (see binarized.rs), or to the glTF export (see gltf.rs).
+//! ODOL (binarized) comes from the glTF export (see gltf.rs and binarized.rs).
 //! The output stays in Arma model space: x right, y up, z forward.
 
 /// One LOD of an MLOD file.
@@ -454,19 +454,19 @@ pub struct Odol {
 	pub bounding_center: [f32; 3],
 }
 
-/// Read the ODOL header and find the byte range of each LOD. Gives an error when no reader for binarized files is registered.
+/// Read the ODOL header and find the byte range of each LOD. Gives an error for a binarized file that the tool cannot read (see binarized.rs).
 /// A GLB file of the glTF export (gltf.rs) reads as an ODOL file.
 pub fn read_odol(b: &[u8]) -> Result<Odol, String> {
 	if b.starts_with(b"glTF") {
 		return crate::gltf::read(b);
 	}
-	crate::binarized::reader()?.read_odol(b)
+	crate::binarized::read_odol(b)
 }
 
-/// Read one ODOL LOD and make a mesh. Gives an error when no reader for binarized files is registered.
+/// Read one ODOL LOD and make a mesh. Gives an error for a binarized file that the tool cannot read (see binarized.rs).
 pub fn odol_lod(b: &[u8], o: &Odol, lod: usize) -> Result<Mesh, String> {
 	if b.starts_with(b"glTF") {
 		return crate::gltf::lod(b, o, lod);
 	}
-	crate::binarized::reader()?.odol_lod(b, o, lod)
+	crate::binarized::odol_lod(b, o, lod)
 }

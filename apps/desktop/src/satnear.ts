@@ -1,4 +1,4 @@
-// The full resolution satellite window around the camera (App.tsx, Viewer.setSatNear and Viewer.moveSatNear). Pure functions.
+// The full resolution satellite window around the camera (App.tsx, and satwindow.ts). Pure functions.
 // The start (pixels) of the full resolution window on one axis: the camera at p, the window size w, the image size size, the start now.
 // The start stays while the camera is less than a quarter of the window from the place where it wants the window (the window cut to
 // the image). Else the start goes to that place, in steps of a quarter of the window, so that a move loads strips of a quarter at least.

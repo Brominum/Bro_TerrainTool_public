@@ -195,7 +195,7 @@ export function ConfigBrowser({ doc, cv, layers, terrain, redraw }: { doc: Confi
 								);
 							})}
 						</ul>
-						{!doc.vanilla && <Btn icon="download-line" onClick={() => doc.loadVanilla().catch((e) => doc.onError?.(String(e)))} title="Read the vanilla surfaces and clutter classes from P:\a3\map_*\config.cpp (for the vanilla textures and the templates)">Read vanilla surfaces</Btn>}
+						{!doc.vanilla && <Btn icon="download-line" onClick={() => doc.loadVanilla().catch((e) => doc.onError?.(String(e), "error"))} title="Read the vanilla surfaces and clutter classes from P:\a3\map_*\config.cpp (for the vanilla textures and the templates)">Read vanilla surfaces</Btn>}
 					</>
 				)}
 				{cfg?.world && doc.page === "outside" && <div className="muted">The ground outside the map: class OutsideTerrain of {cfg.world.name}. The 3D view shows it around the map. The settings and the satout tint are in the property panel. The tint is a preview until "Save satout".</div>}
@@ -370,7 +370,7 @@ function AirportProps({ a, id, doc, cv, edit, mask, hasSat, paint }: { a: Airpor
 		try {
 			await paint(a, po);
 		} catch (e) {
-			doc.onError?.(String(e));
+			doc.onError?.(String(e), "error");
 		} finally {
 			setPainting(false);
 		}
@@ -521,7 +521,7 @@ function OutsideProps({ doc, ot, satout, paaExe, edit }: { doc: ConfigDoc; ot: O
 	const [msg, setMsg] = useState("");
 	const run = (f: () => Promise<string>) => {
 		setMsg("");
-		f().then(setMsg, (e) => ot.onError?.(String(e)));
+		f().then(setMsg, (e) => ot.onError?.(String(e), "error"));
 	};
 	if (!o) return <div className="muted">The world class has no class OutsideTerrain, so the game uses the one of the parent class. Add class OutsideTerrain to the world class (satellite, enableTerrainSynth, Layers, analysisLength) to see and edit it here.</div>;
 	const t = ot.tint;
@@ -635,7 +635,7 @@ function ClutterProps({ doc, layers, shown, edit }: { doc: ConfigDoc; layers: La
 									))}
 								</select>
 							</Row>
-							{!v && <Btn icon="download-line" onClick={() => doc.loadVanilla().catch((e) => doc.onError?.(String(e)))}>Read vanilla surfaces</Btn>}
+							{!v && <Btn icon="download-line" onClick={() => doc.loadVanilla().catch((e) => doc.onError?.(String(e), "error"))}>Read vanilla surfaces</Btn>}
 							<Btn
 								icon="add-line"
 								onClick={() => {
@@ -646,7 +646,7 @@ function ClutterProps({ doc, layers, shown, edit }: { doc: ConfigDoc; layers: La
 										missing = r.missing;
 										return r.text;
 									});
-									if (missing.length) doc.onError?.(`No vanilla clutter class ${missing.join(", ")}. Add these classes, or remove them from the character.`);
+									if (missing.length) doc.onError?.(`No vanilla clutter class ${missing.join(", ")}. Add these classes, or remove them from the character.`, "warning");
 									setNewName("");
 								}}
 								title={`Add the surface with files "${layerPattern(l.layer)}"`}
@@ -701,7 +701,7 @@ function ClutterProps({ doc, layers, shown, edit }: { doc: ConfigDoc; layers: La
 										missing = r.missing;
 										return r.text;
 									});
-									if (missing.length) doc.onError?.(`The vanilla configs have no clutter class ${missing.join(", ")}.`);
+									if (missing.length) doc.onError?.(`The vanilla configs have no clutter class ${missing.join(", ")}.`, "warning");
 								}} title={v ? "Copy the missing clutter classes from the vanilla configs into the clutter class of the world" : "Read the vanilla surfaces first"}>
 									Copy missing clutter classes
 								</Btn>

@@ -209,6 +209,9 @@ export function decalRank(positions: ArrayLike<number>, land: ArrayLike<number>)
 	return 1 + Math.round(Math.min(60, Math.max(0, 5 * Math.log2(4096 / Math.max(1, (x1 - x0) * (z1 - z0))))));
 }
 
+// Helpers (the roadway of a clutter cutter) are not in the game view, and decals that lie fully on the terrain are flat: no shadow.
+export const castsShadow = (materials: THREE.Material[]) => !materials.some((m) => m.userData.helper || m.userData.surface);
+
 // Add the terrain changes above to a material. `contact` holds 0 to 2 LandContact points (Three.js model space).
 function withGround<T extends THREE.Material>(m: T, contact: THREE.Vector3[]): T {
 	const prev = m.onBeforeCompile.bind(m);

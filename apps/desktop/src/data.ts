@@ -64,16 +64,12 @@ async function resultRange(offset: number, len: number): Promise<ArrayBuffer> {
 	return out.buffer;
 }
 
-// What the tool can do. binarized: it reads binarized files (ODOL P3D, OPRW WRP) without the glTF export. The app asks one time.
-export type Capabilities = { binarized: boolean };
-let caps: Promise<Capabilities> | undefined;
 // binarize_x64.exe and the glTF folder for the glTF export of ODOL models (see gltf.rs).
 export const setGltf = (binarize: string, folder: string) => invoke<void>("set_gltf", { binarize, folder });
 // binarize_x64.exe of the Arma 3 Tools in Steam, for an empty binarize setting. Empty when it is not there.
 export const defaultBinarize = () => invoke<string>("default_binarize");
 // The work drive root: textures and materials that no model folder has come from their game path on it (see objdb.rs).
 export const setWorkRoot = (root: string) => invoke<void>("set_work_root", { root });
-export const capabilities = () => (caps ??= invoke<Capabilities>("capabilities").catch(() => ({ binarized: false })));
 // The game folder of the satellite tiles in the tile RVMAT files of a layers folder. null: no tile RVMAT in the folder.
 export const layersGameFolder = (dir: string) => invoke<string | null>("layers_game_folder", { dir });
 
@@ -243,8 +239,6 @@ export interface MaskInfo {
 	// Pixels that were not an exact palette color. They got the nearest color.
 	inexact: number;
 	warnings: string[];
-	// The size of the source mask when the core scaled it to the satellite image (nearest neighbor).
-	scaledFrom?: [number, number] | null;
 }
 
 // Changed area: x0, y0, x1, y1 in mask pixels (x1 and y1 not included). Row 0 is the north row.
@@ -368,11 +362,14 @@ export async function fillRun(settings: FillSettings, limit: number, polygon?: n
 
 // Satellite painter. The image stays in the Rust core. Region pixels are RGBA, alpha 0 is outside the image.
 export type SatTool = "color" | "clone" | "smooth" | "texture";
-// `maskScaled`: the open mask had another size, and the core scaled it to the image (nearest neighbor).
 export const satOpen = async (path: string) => {
-	const [width, height, maskScaled] = await invoke<[number, number, boolean]>("sat_open", { path });
-	return { width, height, maskScaled };
+	const [width, height] = await invoke<[number, number]>("sat_open", { path });
+	return { width, height };
 };
+// Scale the open image to size x size pixels: the satellite image bilinear (larger) or with the mean of the pixels (smaller), the mask
+// with the nearest neighbor. The undo steps of the image go.
+export const satResize = (size: number) => invoke<void>("sat_resize", { size });
+export const maskResize = (size: number) => invoke<void>("mask_resize", { size });
 // The preview of the satout border at the south-east map corner: size x size RGBA pixels (see satout_preview in main.rs).
 export const satoutPreview = async (path: string, fadePx: number, size: number) => new Uint8Array(await invoke<ArrayBuffer>("satout_preview", { path, fadePx, size }));
 export const satRegion = async (level: number, x: number, y: number, w: number, h: number) => new Uint8Array(await invoke<ArrayBuffer>("sat_region", { level, x, y, w, h }));
@@ -404,7 +401,8 @@ export const heightPaint = (points: number[][], radius: number, hardness: number
 	invoke<Rect | null>("height_paint", { points, radius, hardness, strength, tool, value, plane, seed });
 export const heightEndStroke = () => invoke<void>("height_end_stroke");
 export const heightUndo = (redo: boolean) => invoke<Rect | null>("height_undo", { redo });
-export const heightRegion = async (r: Rect) => new Float32Array(await invoke<ArrayBuffer>("height_region", { c0: r[0], r0: r[1], w: r[2] - r[0], h: r[3] - r[1] }));
+// `before`: the heights before the last undo step.
+export const heightRegion = async (r: Rect, before = false) => new Float32Array(await invoke<ArrayBuffer>("height_region", { c0: r[0], r0: r[1], w: r[2] - r[0], h: r[3] - r[1], before }));
 export const heightPick = (x: number, y: number) => invoke<number>("height_pick", { x, y });
 export const heightStampLoad = (path: string) => invoke<[number, number]>("height_stamp_load", { path });
 // The stamp covers size x size meters. Each cell gets height meters times the stamp value: added, or (max) raised to it.
@@ -419,6 +417,8 @@ export const heightReferenceLoad = (path: string) => invoke<ReferenceInfo>("heig
 export const heightBlend = (points: number[][], radius: number, hardness: number, strength: number, place: RefPlace) => invoke<Rect | null>("height_blend", { points, radius, hardness, strength, place });
 // The offset that puts the reference on the terrain: at a point, or (null) the median difference. Null: the reference is not on the map there.
 export const heightReferenceOffset = (place: RefPlace, at: number[] | null) => invoke<number | null>("height_reference_offset", { place, at });
+// Write a Terragen file. The result is the height step of the file in meters (its values are 16-bit numbers).
+export const heightExportTer = (path: string) => invoke<number>("height_export_ter", { path });
 export const heightExport = (path: string, decimals: number | null) => invoke<void>("height_export", { path, decimals });
 
 // False when the IPC of this session is in the slow JSON mode: after one failed IPC request, Tauri sends all commands as JSON until
@@ -451,8 +451,15 @@ export async function writeBytes(path: string, bytes: Uint8Array): Promise<void>
 		await invoke<void>("write_bytes", bytes.slice(i, i + PART), { headers: { ...headers, part } });
 	}
 }
-// Write the open images into the project folder (only the images that changed). The result tells what was written.
-export const projectSave = (dir: string) => invoke<{ mask: boolean; satellite: boolean; heights: boolean }>("project_save", { dir });
+// Start a project save: write the open images that changed. The result is the folder for the other new files. projectCommit moves all
+// of them to their places, so a failure during the save does not change the old project. The project file has the name PROJECT_NEW there.
+export const PROJECT_NEW = "project.ttproj";
+export const projectSave = (dir: string) => invoke<string>("project_save", { dir });
+export const projectCommit = (dir: string, from: string, path: string) => invoke<void>("project_commit", { dir, from, path });
+// Before a project is opened: complete a save that stopped between its last steps.
+export const projectFinish = (dir: string) => invoke<void>("project_finish", { dir });
+// The time of the last change of each file in ms (null: no file).
+export const fileTimes = (paths: string[]) => invoke<(number | null)[]>("file_times", { paths });
 export const projectHeights = async (dir: string) => parseAsc(await invoke<ArrayBuffer>("project_heights", { dir }));
 export const projectSaved = (dir: string) => invoke<void>("project_saved", { dir });
 
@@ -498,6 +505,8 @@ export interface Mission {
 }
 export const missionRead = (path: string) => invoke<Mission>("mission_read", { path });
 // The `map` property of each model (lower case), null when the model is not in the model folders or has none.
+// For each model path: the path of the file with the same name that the view shows, when no file is at the path (see objdb.rs).
+export const modelsOtherPath = (names: string[]) => invoke<(string | null)[]>("models_other_path", { names });
 export const modelMapTypes = (names: string[]) => invoke<(string | null)[]>("model_map_types", { names });
 // Building pads: flatten each polygon (local meters) to its mean height, with a feather outside. One undo step.
 export const heightFlattenPolygons = (rings: number[][][], feather: number) => invoke<Rect | null>("height_flatten_polygons", { rings, feather });
@@ -582,7 +591,11 @@ export const roadsRead = (path: string) => invoke<{ types: RoadType[]; warnings:
 export interface GameReport {
 	pngs: string[];
 	lines: string[];
+	// The tile files of an earlier export that the map does not use.
+	old: string[];
 }
+// Move files into a new folder. Gives the number of files.
+export const moveFiles = (files: string[], to: string) => invoke<number>("move_files", { files, to });
 // Large object data goes in parts of PART bytes (game_export_part), as in writeBytes.
 export async function gameExport(settings: Record<string, unknown>, objects: Uint8Array): Promise<GameReport> {
 	const headers = { settings: encodeURIComponent(JSON.stringify(settings)) };

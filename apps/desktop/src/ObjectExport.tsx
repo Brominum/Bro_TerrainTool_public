@@ -8,8 +8,9 @@ import type { Editor } from "./editor";
 import { fileName, layerFiles } from "./objtext";
 import { join } from "./project";
 import { Icon, inTauri } from "./ui";
+import type { Say } from "./messages";
 
-export function ObjectExport({ ed, relative, setRelative, onError, onBusy }: { ed: Editor; relative: boolean; setRelative: (v: boolean) => void; onError: (e: string) => void; onBusy: (label: string) => void }) {
+export function ObjectExport({ ed, relative, onError, onBusy }: { ed: Editor; relative: boolean; onError: Say; onBusy: (label: string) => void }) {
 	const st = ed.store;
 	const [scope, setScope] = useToolState<"all" | "layers">("objectExport.scope", "all");
 	const [picked, setPicked] = useState<Set<number>>(() => new Set([ed.activeLayer]));
@@ -80,11 +81,10 @@ export function ObjectExport({ ed, relative, setRelative, onError, onBusy }: { e
 				</>
 			)}
 			<b className="sub">Settings</b>
-			<label title="Z of the object text: relative (above the terrain)"><input type="radio" checked={relative} onChange={() => setRelative(true)} />Relative z</label>
-			<label title="Z of the object text: absolute (above sea level)"><input type="radio" checked={!relative} onChange={() => setRelative(false)} />Absolute z</label>
+			<div className="muted">Z is {relative ? "relative (above the terrain)" : "absolute (above sea level)"}. To change it, use Z in the ribbon.</div>
 			<label title="Write one file for each layer, with the layer name, in a folder that you select. Off: one file with all the objects."><input type="checkbox" checked={split} onChange={(e) => setSplit(e.target.checked)} />One file for each layer</label>
 			<div className="muted">{total.toLocaleString()} objects in {chosen.length} layers.</div>
-			<button disabled={!inTauri || !total} onClick={() => run().catch((e) => onError(String(e)))} title={split ? "Select a folder, then write one file for each layer" : "Select the file, then write the objects"}>
+			<button disabled={!inTauri || !total} onClick={() => run().catch((e) => onError(String(e), "error"))} title={split ? "Select a folder, then write one file for each layer" : "Select the file, then write the objects"}>
 				<Icon name="file-download-line" /> Export
 			</button>
 		</>

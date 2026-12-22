@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { kindOf, type Compound } from "./compound";
 import type { CompositionSettings, CompositionTool } from "./compositiontool";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
 // Open a composition file and start its placement. Returns a message for the status line.
 export async function openComposition(ct: CompositionTool): Promise<string | null> {
@@ -17,7 +18,7 @@ export async function openComposition(ct: CompositionTool): Promise<string | nul
 	}
 }
 
-export function CompositionPanel({ ct, redraw, onMessage }: { ct: CompositionTool; redraw: () => void; onMessage: (m: string) => void }) {
+export function CompositionPanel({ ct, redraw, onMessage }: { ct: CompositionTool; redraw: () => void; onMessage: Say }) {
 	const s = ct.settings;
 	// A change of an option starts the part again (the mirror and the terrain fit change its objects).
 	const set = (c: Partial<CompositionSettings>) => {

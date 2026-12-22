@@ -1,5 +1,5 @@
 // Satellite blend panel (Paint tab, satellite image): a staging layer of the ground textures of the mask layers over the satellite image,
-// with an opacity and a blend mode for each mask layer and one opacity for all (see maskblend.rs in the core). The 2D and 3D views
+// with an opacity and a blend mode for each mask layer and one opacity for all (see maskblend.rs in the core). The view
 // show it while Preview is on. Apply paints it into the image (one undo step) and ends the preview. The project does not save the
 // preview; the settings stay (see toolstate.ts).
 import { useEffect, useState } from "react";
@@ -8,6 +8,7 @@ import type { MaskView } from "./maskview";
 import { useToolState } from "./toolstate";
 import { Btn, num } from "./ui";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
 interface BlendSettings {
 	// Percent. The opacity of the full layer.
@@ -34,7 +35,7 @@ const LAYER: LayerBlend = { opacity: 100, mode: "normal" };
 let shown = false;
 export const blendShown = () => shown;
 
-export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: { mv: MaskView; mask: MaskInfo; terrain?: Terrain; textures: string[]; busy: string; onError: (e: string) => void }) {
+export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: { mv: MaskView; mask: MaskInfo; terrain?: Terrain; textures: string[]; busy: string; onError: Say }) {
 	const [s, setS] = useToolState("satBlend", DEFAULTS);
 	// The preview is not a setting: it stays only while the tool runs (also when the panel closes).
 	const [preview, setPreview] = useState(shown);
@@ -55,7 +56,7 @@ export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: {
 					if (r) mv.satRefresh(r);
 				})
 				.catch((e) => {
-					onError(String(e));
+					onError(String(e), "error");
 					setPreview(false);
 				});
 		}, 250);
@@ -69,7 +70,7 @@ export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: {
 			setPreview(false);
 			onError(`The satellite blend is on the satellite image (${keyText("edit.undo")} removes it).`);
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		}
 	};
 	const none = !textures.some(Boolean);
@@ -78,7 +79,7 @@ export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: {
 			<b className="sub">Satellite blend</b>
 			<div className="muted">A staging layer: the ground texture of each mask layer over the satellite image, with an opacity and a blend mode for each layer. The views show it while Preview is on. The image does not change until you click Apply.</div>
 			{none && <div className="muted">No ground textures: set layers.cfg on the Map tab (Map files) and scan the asset folders with the layer RVMAT files.</div>}
-			<label title="Show the blend over the satellite image in the 2D and 3D views. A change of a value shows at once."><input type="checkbox" checked={preview} disabled={none || !sat} onChange={(e) => setPreview(e.target.checked)} />Preview</label>
+			<label title="Show the blend over the satellite image in the view. A change of a value shows at once."><input type="checkbox" checked={preview} disabled={none || !sat} onChange={(e) => setPreview(e.target.checked)} />Preview</label>
 			<label className="field-row" title="The opacity of the full blend, in percent">Opacity % {num(s.opacity, (v) => set({ opacity: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
 			<label className="field-row" title="One repeat of each ground texture covers this many meters on the satellite image (a large size gives the mean color with some variation)">Texture size m {num(s.size, (v) => set({ size: Math.max(1, v) }), 16, 1)}</label>
 			<div className="model-scroll">

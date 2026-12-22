@@ -8,6 +8,7 @@ import { simplifyAngle, type Shape } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
 import type { Viewer } from "./viewer";
 import { is, keyText } from "./keys";
+import type { Say } from "./messages";
 
 // The settings of the panel. Layer costs by layer name (the mask palette changes with layers.cfg). Bridges: water costs `water` times
 // its length; else water blocks the path. Simplify: the smallest turn (degrees) that a corner of the result needs to stay; 0 keeps all.
@@ -32,7 +33,7 @@ export class PathTool {
 	// The layer name of each mask palette color (set by the app).
 	maskNames: string[] = [];
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	onBusy?: (label: string) => void;
 	private cache = new Map<string, PathResult | string>();
 	// A new calculation (a change of the points or the settings) stops the old one after its current part.
@@ -54,7 +55,7 @@ export class PathTool {
 			if (!this.enabled) return;
 			if (is(e, "tool.cancel")) this.setEnabled(false);
 			else if (is(e, "tool.backPoint") && this.points.length) (this.points.pop(), this.route());
-			else if (is(e, "tool.finish")) this.commit().catch((x) => this.onError?.(String(x)));
+			else if (is(e, "tool.finish")) this.commit().catch((x) => this.onError?.(String(x), "error"));
 			else return;
 			e.preventDefault();
 			e.stopPropagation();

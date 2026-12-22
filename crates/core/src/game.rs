@@ -8,7 +8,8 @@ use crate::sat::{Sat, Texture};
 use crate::tiles::{self, Layout, MaskJob, Rows};
 use crate::tilestore::write_atomic;
 use crate::wrp::{Body, Object, Wrp};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,16 +42,29 @@ pub struct Settings {
 pub struct Report {
 	pub pngs: Vec<PathBuf>,
 	pub lines: Vec<String>,
+	/// Tile files of an earlier export in the layers folder that this export does not use (other tile numbers or other layers).
+	pub old: Vec<PathBuf>,
 }
 
 /// Write the tiles, the RVMAT files, and the WRP. `objects` are in the WRP form (model game path, transform). Their IDs are set here.
+/// With a satellite image of another size than the mask, the mask is scaled to it (nearest neighbor), so all tiles have one layout.
 /// `progress`: see `Progress`. The satellite tiles are the first half when they are written, then the mask tiles, then the WRP.
 pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, mut objects: Vec<Object>, progress: crate::Progress) -> Result<Report, String> {
 	let mut rep = Report::default();
-	let px = mask.width;
-	if mask.height != px {
-		return Err(format!("the mask must be square. It is {} x {} px.", mask.width, mask.height));
+	for (name, w, h) in [("mask", mask.width, mask.height)].into_iter().chain(sat.map(|s| ("satellite image", s.width, s.height))) {
+		if w != h {
+			return Err(format!("the {name} must be square. It is {w} x {h} px."));
+		}
 	}
+	if heights.ncols != heights.nrows {
+		return Err(format!("the heightmap must be square. It is {} x {} cells.", heights.ncols, heights.nrows));
+	}
+	let scaled = sat.filter(|s| s.width != mask.width).map(|s| mask.resized(s.width, s.height));
+	if let Some(m) = &scaled {
+		rep.lines.push(format!("the mask is scaled from {} px to the {} px of the satellite image (nearest neighbor)", mask.width, m.width));
+	}
+	let mask = scaled.as_ref().unwrap_or(mask);
+	let px = mask.width;
 	let size = heights.ncols as f64 * heights.cellsize;
 	let mpp = size / px as f64;
 	let cell_px = s.layer_size / mpp;
@@ -86,11 +100,19 @@ pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, m
 	if !prefix.is_empty() && !prefix.ends_with('\\') {
 		prefix.push('\\');
 	}
+	// All checks before the first file, so that an error does not leave a part of a new export with a part of the old one.
+	let layer: Vec<u8> = mask.colors.iter().map(|&c| cfg.nearest(c)).collect();
+	let mut bad = Vec::new();
+	for t in mask.tile_layers(&l, &layer).iter().filter(|t| t.layers.len() > 6) {
+		let mut present: Vec<u8> = t.layers.iter().map(|v| v.0).collect();
+		present.sort_unstable();
+		bad.push(tiles::too_many_layers(t.tx, t.ty, &present, &cfg));
+	}
+	if !bad.is_empty() {
+		return Err(format!("{} tiles have more than 6 layers (a tile can have 6 at most):\n{}", bad.len(), bad.join("\n")));
+	}
 	std::fs::create_dir_all(&s.layers_dir).map_err(|e| format!("{}: {e}", s.layers_dir.display()))?;
 	if let (true, Some(sat)) = (s.satellite, sat) {
-		if sat.width != px || sat.height != px {
-			return Err(format!("the satellite image is {} x {} px, the mask is {px} x {px} px", sat.width, sat.height));
-		}
 		let satout = s.satout.as_deref().map(Texture::load).transpose().map_err(|e| format!("satout: {e}"))?;
 		let rows = Rows::from_fn(px, px, |y| (0..px).flat_map(|x| sat.get(x, y)).collect());
 		let border = satout.as_ref().map(|texture| tiles::SatoutBorder {
@@ -116,10 +138,7 @@ pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, m
 	let rows = Rows::from_fn(px, px, |y| (0..px).flat_map(|x| mask.colors[mask.get(x, y) as usize]).collect());
 	let first = if s.satellite && sat.is_some() { 0.5 } else { 0.0 };
 	let mt = tiles::mask_tiles_from(rows, &job, &s.layers_dir, &mut |v| progress(first + v * (0.95 - first)))?;
-	if !mt.errors.is_empty() {
-		return Err(format!("{} tiles have more than 6 layers (a tile can have 6 at most):\n{}", mt.errors.len(), mt.errors.join("\n")));
-	}
-	rep.lines.push(format!("{} mask tiles, {} RVMAT files in {}", mt.tiles, mt.rvmats, s.layers_dir.display()));
+	rep.lines.push(format!("{} mask tiles, {} RVMAT files in {}", mt.tiles, mt.rvmats.len(), s.layers_dir.display()));
 	rep.pngs.extend(names(&l, "M", "lca"));
 	let cells = px / cell_px as u32;
 	let values = heights.values();
@@ -158,7 +177,48 @@ pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, m
 		w.grid.1,
 		w.body.as_ref().map_or(0, |b| b.materials.len())
 	));
+	let used: HashSet<String> = names(&l, "S", "lco").into_iter().chain(names(&l, "M", "lca")).flat_map(|p| [p.with_extension("paa"), p]).map(|p| p.to_string_lossy().to_ascii_lowercase()).chain(mt.rvmats.iter().map(|n| n.to_ascii_lowercase())).collect();
+	rep.old = old_tiles(&s.layers_dir, &used)?;
 	Ok(rep)
+}
+
+/// The tile files (`S_000_000_lco`, `M_000_000_lca` as PNG and PAA, `P_000-000_*.rvmat`) in `dir` that are not in `used` (lower case).
+fn old_tiles(dir: &Path, used: &HashSet<String>) -> Result<Vec<PathBuf>, String> {
+	let tile = |n: &str| {
+		let b = n.as_bytes();
+		// The two tile numbers and the character between them.
+		let at = |sep: u8| b.len() > 10 && b[1] == b'_' && b[5] == sep && b[9] == b'_' && [2, 3, 4, 6, 7, 8].iter().all(|&i| b[i].is_ascii_digit());
+		match b.first() {
+			Some(b's') => at(b'_') && matches!(&n[10..], "lco.png" | "lco.paa"),
+			Some(b'm') => at(b'_') && matches!(&n[10..], "lca.png" | "lca.paa"),
+			Some(b'p') => at(b'-') && n.ends_with(".rvmat"),
+			_ => false,
+		}
+	};
+	let mut out = Vec::new();
+	for f in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten() {
+		let name = f.file_name().to_string_lossy().to_ascii_lowercase();
+		if tile(&name) && !used.contains(&name) && f.path().is_file() {
+			out.push(f.path());
+		}
+	}
+	out.sort();
+	Ok(out)
+}
+
+/// Move files into the new folder `to` (also to another drive). Gives the number of files.
+pub fn move_files(files: &[PathBuf], to: &Path) -> Result<usize, String> {
+	std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+	for f in files {
+		let new = to.join(f.file_name().ok_or_else(|| format!("{}: not a file", f.display()))?);
+		if new.exists() {
+			return Err(format!("{}: the file is there already", new.display()));
+		}
+		std::fs::rename(f, &new)
+			.or_else(|_| std::fs::copy(f, &new).and_then(|_| std::fs::remove_file(f)))
+			.map_err(|e| format!("{}: {e}", f.display()))?;
+	}
+	Ok(files.len())
 }
 
 /// The objects of the game export from the UI (see objectBytes in GameExport.tsx).
@@ -252,7 +312,7 @@ mod tests {
 			model: "a3\\x\\y.p3d".into(),
 		};
 		let mut last = 0.0;
-		let rep = export(&s, &mask, Some(&sat), &h, vec![obj.clone(), obj], &mut |v| {
+		let rep = export(&s, &mask, Some(&sat), &h, vec![obj.clone(), obj.clone()], &mut |v| {
 			assert!(v >= last);
 			last = v;
 			true
@@ -261,7 +321,39 @@ mod tests {
 		assert!(last > 0.5);
 		// A cancel stops the export.
 		assert_eq!(export(&s, &mask, Some(&sat), &h, vec![], &mut |v| v < 0.3).unwrap_err(), crate::CANCELLED);
+		// Files of an earlier export with more tiles and other layers: only these are old.
+		assert!(rep.old.is_empty(), "{:?}", rep.old);
+		let old = ["M_007_000_lca.png", "P_000-000_L04_L05.rvmat", "S_007_000_lco.paa"].map(|n| s.layers_dir.join(n));
+		for f in &old {
+			std::fs::write(f, "x").unwrap();
+		}
+		for n in ["readme.txt", "m_x.png"] {
+			std::fs::write(s.layers_dir.join(n), "x").unwrap();
+		}
+		let again = export(&s, &mask, Some(&sat), &h, vec![obj.clone(), obj], &mut |_| true).unwrap();
+		assert_eq!(again.old, old);
+		assert_eq!(move_files(&again.old, &dir.join("_to_delete")).unwrap(), 3);
+		assert!(!old[0].exists() && dir.join("_to_delete").join("M_007_000_lca.png").is_file());
+		// A heightmap that is not square, and tiles with too many layers, stop the export before the first file.
+		let none = Settings { layers_dir: dir.join("none"), wrp: dir.join("none.wrp"), ..s.clone() };
+		let wide = Heights::from_asc(&Asc::from_south_rows(128, 64, &south[..128 * 64], 0.0, 0.0, 2.0));
+		assert!(export(&none, &mask, Some(&sat), &wide, vec![], &mut |_| true).unwrap_err().contains("square"));
+		let layers: String = (0..7).map(|i| format!("class l{i} {{ material=\"{}\"; }};\n", cfg.layers[0].material)).collect();
+		let legend: String = (0..7).map(|i| format!("l{i}[]={{{{{},0,0}}}};\n", i * 30)).collect();
+		std::fs::write(dir.join("many.cfg"), format!("class Layers {{\n{layers}}};\nclass Legend {{ class Colors {{\n{legend}}}; }};\n")).unwrap();
+		let none = Settings { layers_cfg: dir.join("many.cfg"), ..none };
+		let many = Mask::from_fn(256, 256, (0..7).map(|i| [i * 30, 0, 0]).collect(), |x, _| (x / 37) as u8);
+		assert!(export(&none, &many, Some(&sat), &h, vec![], &mut |_| true).unwrap_err().contains("more than 6 layers"));
+		assert!(!none.layers_dir.exists());
 		assert!(rep.pngs.iter().all(|p| s.layers_dir.join(p).is_file()), "{:?}", rep.pngs);
+		// A mask of half the size gives the same tile files.
+		let half = Settings { layers_dir: dir.join("half"), wrp: dir.join("half.wrp"), ..s.clone() };
+		let small = mask.resized(128, 128);
+		let r = export(&half, &small, Some(&sat), &h, vec![], &mut |_| true).unwrap();
+		assert_eq!(r.pngs, rep.pngs);
+		for p in &r.pngs {
+			assert_eq!(std::fs::read(half.layers_dir.join(p)).unwrap(), std::fs::read(s.layers_dir.join(p)).unwrap(), "{p:?}");
+		}
 		let w = crate::wrp::read(&std::fs::read(&s.wrp).unwrap()).unwrap();
 		assert_eq!((w.layers, w.grid, w.layer_size), ((8, 8), (128, 128), 32.0));
 		assert_eq!((w.heights[0], w.heights[128 * 127]), (0.0, 127.0));

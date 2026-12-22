@@ -9,17 +9,39 @@ import type { Recipe } from "./FillPanel";
 import { Obstacles } from "./obstacles";
 import { random } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
-import type { Change } from "./store";
+import { NEW, type Change, type ObjectStore } from "./store";
 import { fromText } from "./transform";
 import type { Viewer } from "./viewer";
+import type { Say } from "./messages";
+
+// The objects of the recipe models in a grid of cells as large as the spacing (at least 1 m), the model offsets, and the obstacles.
+interface Scene {
+	grid: Map<string, number[][]>;
+	offs: number[][];
+	obs?: Obstacles;
+}
+interface Stroke extends Partial<Scene> {
+	erase: boolean;
+	changes: Change[];
+	models: number[];
+	rnd: () => number;
+	recipe: Recipe;
+	last?: number[];
+	// The mouse button is up.
+	done?: boolean;
+}
 
 export class ScatterBrush {
 	enabled = false;
 	radius = 20;
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private ring: THREE.LineLoop;
-	private stroke?: { erase: boolean; changes: Change[]; grid: Map<string, number[][]>; models: number[]; offs: number[][]; rnd: () => number; recipe: Recipe; obs?: Obstacles; last?: number[] };
+	private stroke?: Stroke;
+	// Strokes without an undo step yet (see Editor.hold).
+	private open = 0;
+	// The grid and the obstacles of the last stroke. They are correct until the objects, the shapes, or the recipe change.
+	private cache?: { key: string; version: number; store: ObjectStore; lib: unknown; ready: Promise<Scene> };
 
 	constructor(private viewer: Viewer, private ed: Editor, canvas: HTMLCanvasElement, private recipe: { current: () => Recipe }, private se?: ShapeEditor) {
 		const g = new THREE.BufferGeometry();
@@ -62,78 +84,117 @@ export class ScatterBrush {
 		p.needsUpdate = true;
 	}
 
+	painting(): boolean {
+		return this.open > 0;
+	}
+
+	// The grid and the obstacles for a stroke. A new one only after a change: on a large map it takes seconds.
+	private scene(recipe: Recipe, models: number[]): Promise<Scene> {
+		const st = this.ed.store;
+		const { spacing, gap, shapeGap } = recipe.settings;
+		const key = JSON.stringify([models, spacing, gap, shapeGap, recipe.avoid, recipe.avoidShapes, recipe.avoidShapes && this.se ? [...this.se.hidden] : []]);
+		const c = this.cache;
+		if (c && c.key === key && c.version === this.ed.version && c.store === st && c.lib === this.ed.lib) return c.ready;
+		const make = async (): Promise<Scene> => {
+			const cell = Math.max(1, spacing);
+			const grid = new Map<string, number[][]>();
+			const set = new Set(models);
+			for (const id of st.ids()) {
+				if (!set.has(st.model[id])) continue;
+				const [x, y] = [st.t[id * 12 + 9], st.t[id * 12 + 11]];
+				const k = `${Math.floor(x / cell)},${Math.floor(y / cell)}`;
+				(grid.get(k) ?? grid.set(k, []).get(k)!).push([x, y, id]);
+			}
+			const shapes = recipe.avoidShapes && this.se ? this.se.avoidShapes() : { lines: [], rings: [] };
+			const obs = recipe.avoid || shapes.lines.length || shapes.rings.length
+				? Obstacles.make(this.ed, { objects: recipe.avoid, plants: true, skip: set, gap: Math.max(0, gap), ...shapes, shapeGap: Math.max(0, shapeGap) })
+				: undefined;
+			return { grid, offs: await Promise.all(models.map((m) => this.ed.offset(m))), obs: await obs };
+		};
+		const ready = make();
+		this.cache = { key, version: this.ed.version, store: st, lib: this.ed.lib, ready };
+		return ready;
+	}
+
 	private async down(e: PointerEvent) {
 		if (!this.enabled || e.button !== 0 || !this.viewer.terrain) return;
 		const recipe = this.recipe.current();
 		const weights = recipe.settings.weights;
 		if (!recipe.models.length || !weights.some((w) => w > 0)) {
-			this.onError?.("Add models to the recipe in the Object fill panel first.");
+			this.onError?.("Add models to the recipe in the Object fill panel first.", "warning");
 			return;
 		}
 		const st = this.ed.store;
 		const models = recipe.models.map((m) => st.modelId(m));
-		// The objects of the recipe models in a grid of cells as large as the spacing (at least 1 m).
-		const cell = Math.max(1, recipe.settings.spacing);
-		const grid = new Map<string, number[][]>();
-		const set = new Set(models);
-		for (const id of st.ids()) {
-			if (!set.has(st.model[id])) continue;
-			const [x, y] = [st.t[id * 12 + 9], st.t[id * 12 + 11]];
-			const k = `${Math.floor(x / cell)},${Math.floor(y / cell)}`;
-			(grid.get(k) ?? grid.set(k, []).get(k)!).push([x, y, id]);
-		}
-		this.stroke = { erase: e.shiftKey, changes: [], grid, models, offs: [], rnd: random((Math.random() * 2 ** 32) >>> 0), recipe };
-		const s = this.stroke;
-		const shapes = recipe.avoidShapes && this.se ? this.se.avoidShapes() : { lines: [], rings: [] };
-		const obs = !s.erase && (recipe.avoid || shapes.lines.length || shapes.rings.length)
-			? Obstacles.make(this.ed, { objects: recipe.avoid, plants: true, skip: set, gap: Math.max(0, recipe.settings.gap), ...shapes, shapeGap: Math.max(0, recipe.settings.shapeGap) })
-			: undefined;
-		[s.offs, s.obs] = await Promise.all([Promise.all(models.map((m) => this.ed.offset(m))), obs]);
 		const p = this.viewer.groundAt(e);
-		if (p && this.stroke === s) this.dab(p);
+		const s: Stroke = { erase: e.shiftKey, changes: [], models, rnd: random((Math.random() * 2 ** 32) >>> 0), recipe };
+		this.stroke = s;
+		this.open++;
+		// The first dab waits for the scene, also when the mouse button is up before.
+		try {
+			Object.assign(s, await this.scene(recipe, models));
+			if (p) this.dab(s, p);
+		} catch (err) {
+			this.cache = undefined;
+			this.onError?.(String(err), "error");
+		}
+		if (s.done) this.end(s);
 	}
 
 	private move(e: PointerEvent) {
 		const s = this.stroke;
-		if (!s || !s.offs.length) return;
+		if (!s) return;
 		if (!(e.buttons & 1)) return this.up();
+		if (!s.grid) return;
 		const p = this.viewer.groundAt(e);
 		// A new dab each quarter of the radius.
-		if (p && (!s.last || Math.hypot(p[0] - s.last[0], p[1] - s.last[1]) > this.radius / 4)) this.dab(p);
+		if (p && (!s.last || Math.hypot(p[0] - s.last[0], p[1] - s.last[1]) > this.radius / 4)) this.dab(s, p);
 	}
 
 	private up() {
 		const s = this.stroke;
 		this.stroke = undefined;
-		if (!s || !s.changes.length) return;
+		if (!s) return;
+		s.done = true;
+		if (s.grid) this.end(s);
+	}
+
+	// One undo step for the stroke.
+	private end(s: Stroke) {
+		this.open--;
+		if (!s.changes.length) return;
 		this.ed.pushStep({ label: "Scatter brush", changes: s.changes });
+		// The grid has the objects of the stroke, and the obstacles do not use them.
+		if (this.cache) this.cache.version = this.ed.version;
 		this.onChange?.();
 	}
 
-	private near(s: NonNullable<typeof this.stroke>, x: number, y: number, r: number): number[][] {
+	private near(s: Stroke, x: number, y: number, r: number): number[][] {
 		const cell = Math.max(1, s.recipe.settings.spacing);
 		const out: number[][] = [];
 		for (let i = Math.floor((x - r) / cell); i <= Math.floor((x + r) / cell); i++) {
 			for (let j = Math.floor((y - r) / cell); j <= Math.floor((y + r) / cell); j++) {
-				for (const p of s.grid.get(`${i},${j}`) ?? []) if (Math.hypot(p[0] - x, p[1] - y) < r) out.push(p);
+				for (const p of s.grid!.get(`${i},${j}`) ?? []) if (Math.hypot(p[0] - x, p[1] - y) < r) out.push(p);
 			}
 		}
 		return out;
 	}
 
-	private dab(c: number[]) {
-		const s = this.stroke!;
+	private dab(s: Stroke, c: number[]) {
+		const grid = s.grid!;
 		s.last = c;
 		const st = this.ed.store;
 		const r = this.radius;
 		const changes: Change[] = [];
+		// The new points of the grid. They get their ids after the change of the store.
+		const added: number[][] = [];
 		const inCircle = this.near(s, c[0], c[1], r);
 		if (s.erase) {
 			for (const p of inCircle) {
 				if (!st.alive(p[2]) || !st.editable(p[2])) continue;
 				changes.push({ id: p[2], before: st.snapshot(p[2]), after: null });
 				const k = `${Math.floor(p[0] / Math.max(1, s.recipe.settings.spacing))},${Math.floor(p[1] / Math.max(1, s.recipe.settings.spacing))}`;
-				s.grid.set(k, (s.grid.get(k) ?? []).filter((q) => q[2] !== p[2]));
+				grid.set(k, (grid.get(k) ?? []).filter((q) => q[2] !== p[2]));
 			}
 		} else {
 			const set = s.recipe.settings;
@@ -142,7 +203,6 @@ export class ScatterBrush {
 			const total = set.weights.reduce((a, w) => a + Math.max(0, w), 0);
 			const maxSlope = Math.tan((Math.min(90, Math.max(0, set.maxSlope)) * Math.PI) / 180);
 			const h = (x: number, y: number) => this.ed.ground(x, y);
-			let id = st.newId();
 			for (let tries = 0; need > 0 && tries < need * 30 + 30; tries++) {
 				const a = s.rnd() * Math.PI * 2;
 				const d = Math.sqrt(s.rnd()) * r;
@@ -167,17 +227,18 @@ export class ScatterBrush {
 					pitch += k * Math.cos(d);
 					roll += k * Math.sin(d);
 				}
-				while (st.alive(id) || changes.some((ch) => ch.id === id)) id++;
-				const t = fromText({ x, y, yaw, pitch, roll, scale, z: 0 }, s.offs[k], 0, 0, true, h);
-				changes.push({ id, before: null, after: { model: s.models[k], t, layer: this.ed.activeLayer } });
+				const t = fromText({ x, y, yaw, pitch, roll, scale, z: 0 }, s.offs![k], 0, 0, true, h);
+				changes.push({ id: NEW, before: null, after: { model: s.models[k], t, layer: this.ed.activeLayer } });
 				const gk = `${Math.floor(x / Math.max(1, set.spacing))},${Math.floor(y / Math.max(1, set.spacing))}`;
-				(s.grid.get(gk) ?? s.grid.set(gk, []).get(gk)!).push([x, y, id]);
-				id++;
+				const q = [x, y, NEW];
+				(grid.get(gk) ?? grid.set(gk, []).get(gk)!).push(q);
+				added.push(q);
 				need--;
 			}
 		}
 		if (!changes.length) return;
 		st.apply(changes, true);
+		added.forEach((q, i) => (q[2] = changes[i].id));
 		for (const c of changes) s.changes.push(c);
 	}
 }

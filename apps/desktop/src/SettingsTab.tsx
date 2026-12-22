@@ -4,10 +4,11 @@
 // a question: replace (the other action loses the key), swap (the other action gets the old key), or cancel.
 import { useEffect, useState, type ReactNode } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { capabilities, defaultBinarize, dirExists, readText, writeText } from "./data";
+import { defaultBinarize, dirExists, readText, writeText } from "./data";
 import { DEFAULTS, LIMITS, SHADOW_SIZES, isDefault, resetSettings, setSetting, setting, useSettings, type Settings } from "./settings";
 import { ACTIONS, MOUSE, SCOPES, SLOTS, actionOf, allConflicts, chordName, chordOf, codeName, conflicts, isChanged, isModifier, keysOf, keyText, resetKeys, setKeys, useKeys, type Action } from "./keys";
 import { Icon, inTauri } from "./ui";
+import type { Say } from "./messages";
 import { gltfFolderOf } from "./mapfiles";
 
 // A question with OK and Cancel: the Tauri dialog in the tool, the browser dialog in a plain browser.
@@ -139,7 +140,7 @@ function KeysSection() {
 // The UI sizes in the list, in percent.
 const UI_SIZES = [75, 80, 90, 100, 110, 125, 150, 175, 200];
 // What the pages need from the window.
-type AppLink = { theme: string; setTheme: (t: string) => void; recent: number; clearRecent: () => void; mayDiscard: () => Promise<boolean>; onMessage: (t: string) => void };
+type AppLink = { theme: string; setTheme: (t: string) => void; recent: number; clearRecent: () => void; mayDiscard: () => Promise<boolean>; onMessage: Say };
 type NumKey = { [K in keyof Settings]: Settings[K] extends number ? K : never }[keyof Settings];
 type BoolKey = { [K in keyof Settings]: Settings[K] extends boolean ? K : never }[keyof Settings];
 const UNITS: Partial<Record<keyof Settings, string>> = { uiScale: "%", autosaveMinutes: "min", fov: "°", contourStep: "m", lookSpeed: "x", fastFactor: "x", fpsLimit: "FPS", shadowSize: "px", clutterDensity: "%", turnSnap: "°", turnFine: "°", dragPx: "px", brushStep: "x", objectUndoGb: "GB", satUndoGb: "GB", maskUndoGb: "GB", heightUndoGb: "GB" };
@@ -162,7 +163,7 @@ function Row({ name, help, k, children }: { name: string; help: string; k?: keyo
 const Check = ({ k }: { k: BoolKey }) => <input type="checkbox" checked={setting(k)} onChange={(e) => setSetting(k, e.target.checked)} />;
 // A number field: the value applies when the field loses the focus or with Enter, so a part of a number (for example 7 of 75) does not go to
 // the limit while the user types.
-function SetNum({ k, step }: { k: NumKey; step: number }) {
+export function SetNum({ k, step }: { k: NumKey; step: number }) {
 	const v = setting(k);
 	const [text, setText] = useState(String(v));
 	useEffect(() => setText(String(v)), [v]);
@@ -266,20 +267,15 @@ function PathRow({ k, name, help, folder }: { k: "binarizeExe" | "gltfFolder"; n
 }
 
 function PathsSection() {
-	// The glTF settings show only when the tool reads binarized models from the glTF export (see capabilities).
-	const [binarized, setBinarized] = useState(true);
-	useEffect(() => void capabilities().then((c) => setBinarized(c.binarized)), []);
 	return (
 		<>
 			<Group name="Folders">
 				<WorkDriveRow />
 			</Group>
-			{!binarized && (
-				<Group name="Binarized models">
-					<PathRow k="binarizeExe" name="binarize" help="binarize_x64.exe of the Arma 3 Tools (Binarize folder). The tool uses it to export binarized models (as the vanilla models) to glTF. An empty field uses the Arma 3 Tools in Steam (the field shows that path)." />
-					<PathRow k="gltfFolder" folder name="glTF folder" help="The folder for the exported models. Empty: bro_terraintool on the work drive. A model goes to the same path as on the work drive, for example a3\structures\house.gltf and house.bin. You can delete the folder at any time: the tool exports the models again when it needs them." />
-				</Group>
-			)}
+			<Group name="Binarized models">
+				<PathRow k="binarizeExe" name="binarize" help="binarize_x64.exe of the Arma 3 Tools (Binarize folder). The tool uses it to export binarized models (as the vanilla models) to glTF. An empty field uses the Arma 3 Tools in Steam (the field shows that path)." />
+				<PathRow k="gltfFolder" folder name="glTF folder" help="The folder for the exported models. Empty: bro_terraintool on the work drive. A model goes to the same path as on the work drive, for example a3\structures\house.gltf and house.bin. You can delete the folder at any time: the tool exports the models again when it needs them." />
+			</Group>
 		</>
 	);
 }
@@ -340,10 +336,7 @@ function EditingSection() {
 	return (
 		<>
 			<Group name="Turn and move">
-				<Row name="Rotate step" k="turnSnap" help={`The step of the rotate gizmo with "steps" on (Objects tab, Snap), and of ${keyText("tool.turn")} and Alt+wheel while you place with steps on.`}>
-					<SetNum k="turnSnap" step={1} />
-				</Row>
-				<Row name="Fine turn step" k="turnFine" help={`The step of ${keyText("tool.turn")} and Alt+wheel while you place with steps off.`}>
+				<Row name="Fine turn step" k="turnFine" help={`The step of ${keyText("tool.turn")} and Alt+wheel while you place, with Rotate off (Objects tab, Snap).`}>
 					<SetNum k="turnFine" step={0.5} />
 				</Row>
 				<Row name="Drag distance" k="dragPx" help="The mouse must move this far before a press becomes a drag (box selection, object move, Shift copies).">
@@ -351,7 +344,7 @@ function EditingSection() {
 				</Row>
 			</Group>
 			<Group name="Paint">
-				<Row name="Brush size step" k="brushStep" help={`${keyText("paint.smaller")} and ${keyText("paint.larger")} divide or multiply the brush radius by this value (2D painter).`}>
+				<Row name="Brush size step" k="brushStep" help={`Ctrl+wheel divides or multiplies the brush radius by this value. ${keyText("paint.smaller")} and ${keyText("paint.larger")} do the same in the Paint tab.`}>
 					<SetNum k="brushStep" step={0.05} />
 				</Row>
 			</Group>
@@ -391,7 +384,7 @@ function clearData() {
 
 function MaintenanceSection({ app }: { app: AppLink }) {
 	const filters = [{ name: "Terrain Tool settings", extensions: ["json"] }];
-	const run = (f: () => Promise<void>) => f().catch((e) => app.onMessage(String(e)));
+	const run = (f: () => Promise<void>) => f().catch((e) => app.onMessage(String(e), "error"));
 	const exportFile = () => run(async () => {
 		const path = await save({ defaultPath: "TerrainTool.settings.json", filters });
 		if (!path) return;

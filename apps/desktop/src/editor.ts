@@ -8,15 +8,16 @@ import { basePoint, groundRect, grow, hits, tops, under, worldBox, type ClearTes
 import { buildingInfo, modelMapTypes, undoDropped, type BuildingInfo, type FillResult, type Mission, type TbLayers } from "./data";
 import { hideBit, inHide, missionTransform } from "./mission";
 import { kit, snapMove, snapWorld } from "./snaps";
-import type { ModelLibrary } from "./models";
+import { castsShadow, type ModelLibrary } from "./models";
 import { stem, type Kind } from "./modeltree";
 import { formatLine, joinLines, parseObjectText, TB_CORNER, textCorner, textZMode } from "./objtext";
 import { inside, segDist } from "./shapes";
-import { ObjectStore, PackedChanges, type Change, type Fill, type Snapshot } from "./store";
+import { NEW, ObjectStore, PackedChanges, type Change, type Fill, type Snapshot } from "./store";
 import { centerShift, fromTb, fromText, fromThree, matrixOf, moveOrigin, tbAngles, toTb, toText, upAngles, type TextValues } from "./transform";
 import type { Viewer } from "./viewer";
 import { actionFor } from "./keys";
 import { onSettings, setting } from "./settings";
+import type { Say } from "./messages";
 
 export type GizmoMode = "translate" | "rotate" | "scale";
 // One object of a composition: the model, the position relative to the composition center (meters, x east, y north), z above the
@@ -38,10 +39,12 @@ export type GizmoSpace = "world" | "local";
 // A mouse drag of more pixels than this is a box selection, not a click.
 // The mouse move in pixels before a press is a drag (Settings tab).
 const dragPx = () => setting("dragPx");
-// The rotate step of the gizmo with "Rotate steps" on, in radians, and the turn steps of the placement ghost in degrees (Settings tab).
+// The rotate step of the gizmo with rotateSnap on, in radians, and the turn steps of the placement ghost in degrees.
 const rotateSnap = () => (setting("turnSnap") * Math.PI) / 180;
 const turnStep = (snap: boolean) => (snap ? setting("turnSnap") : setting("turnFine"));
 const SNAP_DIST = 1;
+// The largest height difference in meters between an object and its imported text line, for which the export writes the line again.
+const RAW_Z = 0.02;
 
 // An image in the core that has its own undo list.
 export type CoreImage = "mask" | "sat" | "heights";
@@ -121,7 +124,7 @@ export class Editor {
 	private measurePts: { x: number; y: number; h: number }[] = [];
 	private measureLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x20e0ff, depthTest: false }));
 	// A message for the status line (measure results).
-	onInfo?: (s: string) => void;
+	onInfo?: Say;
 	private ghostOff = [0, 0, 0];
 	private ghostAt?: { x: number; y: number };
 	// Called when the selection, the layers, the history, or the settings change.
@@ -134,6 +137,9 @@ export class Editor {
 	private dropped: Partial<Record<CoreImage, number>> = {};
 	// Goes up with each change of the objects or the layers. The project file uses it to find changes that are not saved.
 	version = 0;
+	// True while a brush stroke is open: the core then has a change without an undo step here, so an undo would undo a different change
+	// there. Undo and redo do nothing.
+	hold?: () => boolean;
 	// False while another tool (the height brush) uses the left mouse button in the 3D view.
 	enabled = true;
 	private clipboard: Snapshot[] = [];
@@ -205,7 +211,7 @@ export class Editor {
 			e.stopImmediatePropagation();
 			this.turnGhost((e.deltaY < 0 ? -1 : 1) * turnStep(this.rotateSnap));
 		}, { capture: true, passive: false });
-		// A new rotate step (Settings tab) applies at once.
+		// A new rotate step applies at once.
 		onSettings(() => this.gizmo.setRotationSnap(this.rotateSnap ? rotateSnap() : null));
 		canvas.addEventListener("pointerleave", () => ((this.ghostAt = undefined), this.moveGhost()));
 	}
@@ -305,7 +311,7 @@ export class Editor {
 				if (this.placing !== model || this.ghost || m.error || m.empty) return;
 				this.ghost = new THREE.Mesh(m.geometry, m.materials);
 				this.ghost.matrixAutoUpdate = false;
-				this.ghost.castShadow = true;
+				this.ghost.castShadow = castsShadow(m.materials);
 				this.ghostOff = m.offset;
 				this.viewer.scene.add(this.ghost);
 				this.moveGhost();
@@ -453,6 +459,23 @@ export class Editor {
 		this.pushStep({ changes, flip });
 	}
 
+	// A new layer for a step that is not done yet. It is deleted (hidden) now. Give `flip` to `commit`: it shows the layer and makes it
+	// the active one (`active`), and an undo puts both back.
+	newLayer(name: string, active = true): { layer: number; flip: () => void } {
+		const st = this.store;
+		const back = this.activeLayer;
+		const layer = st.addLayer(name);
+		const l = st.layers[layer];
+		l.deleted = true;
+		return {
+			layer,
+			flip: () => {
+				l.deleted = !l.deleted;
+				if (active) this.activeLayer = !l.deleted ? layer : st.layers[back]?.deleted ? st.shown()[0] : back;
+			},
+		};
+	}
+
 	// The number of undo steps, for `merge`.
 	get depth(): number {
 		return this.undoStack.length;
@@ -488,7 +511,7 @@ export class Editor {
 		this.version++;
 		if (Array.isArray(s.changes) && s.changes.length) {
 			s.changes = new PackedChanges(s.changes);
-			s.bytes = s.changes.bytes;
+			s.bytes = (s.bytes ?? 0) + s.changes.bytes;
 		}
 		this.undoStack.push(s);
 		this.redoStack = [];
@@ -526,6 +549,19 @@ export class Editor {
 		this.changed();
 	}
 
+	// Another mask or satellite image is open (open, resize): its undo steps go. A step that also changed objects or the other image stays
+	// (its part of the old image does nothing, see MaskView.image).
+	dropImage(target: CoreImage) {
+		const keep = (l: Step[]) =>
+			l.filter((s) => {
+				const paint = !!s.images?.length && !s.bytes && s.images.every((t) => t === target);
+				if (s.images) s.images = s.images.filter((t) => t !== target);
+				return !paint;
+			});
+		[this.undoStack, this.redoStack] = [keep(this.undoStack), keep(this.redoStack)];
+		this.changed();
+	}
+
 	// The last undo step (the settlement tool checks if its settlement is the last change).
 	topStep(): Step | undefined {
 		return this.undoStack[this.undoStack.length - 1];
@@ -538,11 +574,13 @@ export class Editor {
 
 	// Undo or redo until `n` steps are done.
 	goTo(n: number) {
+		if (this.hold?.()) return;
 		while (this.undoStack.length > n && this.undoStack.length) this.undo();
 		while (this.undoStack.length < n && this.redoStack.length) this.redo();
 	}
 
 	undo() {
+		if (this.hold?.()) return;
 		const c = this.undoStack.pop();
 		if (!c) return;
 		this.store.apply(c.changes, false);
@@ -554,6 +592,7 @@ export class Editor {
 	}
 
 	redo() {
+		if (this.hold?.()) return;
 		const c = this.redoStack.pop();
 		if (!c) return;
 		this.store.apply(c.changes, true);
@@ -593,16 +632,12 @@ export class Editor {
 			dy = at.y - this.clipboard.reduce((s, c) => s + c.t[11], 0) / this.clipboard.length;
 		}
 		const changes: Change[] = [];
-		const used = new Set<number>();
 		for (const c of this.clipboard) {
 			const t = c.t.slice();
 			t[9] += dx;
 			t[11] += dy;
 			t[10] += this.ground(t[9], t[11]) - this.ground(c.t[9], c.t[11]);
-			let id = this.store.newId();
-			while (used.has(id) || this.store.alive(id)) id++;
-			used.add(id);
-			changes.push({ id, before: null, after: { model: c.model, t, layer: this.activeLayer } });
+			changes.push({ id: NEW, before: null, after: { model: c.model, t, layer: this.activeLayer } });
 		}
 		this.commit(changes);
 		this.select(changes.map((c) => c.id));
@@ -621,12 +656,10 @@ export class Editor {
 		if (comp) {
 			const st = this.store;
 			const changes: Change[] = [];
-			let id = st.newId();
 			for (const it of comp) {
 				const model = st.modelId(it.model);
 				const t = this.compT(it, at, await this.offset(model));
-				while (st.alive(id)) id++;
-				changes.push({ id: id++, before: null, after: { model, t, layer: this.activeLayer } });
+				changes.push({ id: NEW, before: null, after: { model, t, layer: this.activeLayer } });
 			}
 			const done = this.compDone;
 			this.commit(changes);
@@ -638,9 +671,9 @@ export class Editor {
 		const model = this.store.modelId(this.placing);
 		const off = await this.offset(model);
 		const t = this.placeT(at, off);
-		const id = this.store.newId();
-		this.commit([{ id, before: null, after: { model, t, layer: this.activeLayer } }]);
-		this.select([id]);
+		const changes: Change[] = [{ id: NEW, before: null, after: { model, t, layer: this.activeLayer } }];
+		this.commit(changes);
+		this.select([changes[0].id]);
 		if (!more) return this.startPlace(null);
 		this.collectFixed([this.placing]);
 		this.roll();
@@ -674,20 +707,17 @@ export class Editor {
 		const [xll, yll] = corner;
 		const found = textZMode(objects.map((o) => o.z), objects.map((o) => this.viewer.heightAt(o.x - xll, o.y - yll) ?? null));
 		if (found) relative = found === "relative";
-		const layer = this.store.addLayer(layerName);
+		const { layer, flip } = this.newLayer(layerName);
 		this.store.layers[layer].textMode = relative ? "relative" : "absolute";
 		this.store.layers[layer].textCorner = corner;
 		const names = [...new Set(objects.map((o) => o.name))];
 		const offsets = new Map(await Promise.all(names.map(async (n) => [n, await this.offset(this.store.modelId(n))] as const)));
 		const changes: Change[] = [];
-		let id = this.store.newId();
 		for (const o of objects) {
-			while (this.store.alive(id)) id++;
 			const t = fromText(fromTb(o), offsets.get(o.name)!, xll, yll, relative, (x, y) => this.ground(x, y));
-			changes.push({ id: id++, before: null, after: { model: this.store.modelId(o.name), t, layer, raw: o.raw } });
+			changes.push({ id: NEW, before: null, after: { model: this.store.modelId(o.name), t, layer, raw: o.raw } });
 		}
-		this.activeLayer = layer;
-		this.commit(changes);
+		this.commit(changes, flip);
 		return { errors, corner, relative };
 	}
 
@@ -747,22 +777,20 @@ export class Editor {
 			else if (b & bits) changes.push({ id, before: st.snapshot(id), after: null });
 		}
 		const hidden = changes.length;
-		const layers = new Map<string, number>();
+		const layers = new Map<string, ReturnType<Editor["newLayer"]>>();
 		const unknown = new Set<string>();
-		let id = st.newId();
 		for (const ob of o.objects ? m.objects : []) {
 			const ln = o.single ? name : ob.layer || name;
 			let layer = layers.get(ln);
-			if (layer === undefined) layers.set(ln, (layer = st.addLayer(ln)));
+			// The first layer is the active one after the import.
+			if (!layer) layers.set(ln, (layer = this.newLayer(ln, !layers.size)));
 			const model = classModel.get(ob.cls.toLowerCase());
 			if (!model) unknown.add(ob.cls);
-			while (st.alive(id)) id++;
-			changes.push({ id: id++, before: null, after: { model: st.modelId(model ?? ob.cls), t: missionTransform(ob), layer } });
+			changes.push({ id: NEW, before: null, after: { model: st.modelId(model ?? ob.cls), t: missionTransform(ob), layer: layer.layer } });
 		}
-		if (layers.size) this.activeLayer = layers.values().next().value!;
 		const gone = new Set(changes.slice(0, hidden).map((c) => c.id));
 		this.select([...this.selection].filter((s) => !gone.has(s)));
-		this.commit(changes);
+		this.commit(changes, layers.size ? () => layers.forEach((l) => l.flip()) : undefined);
 		return { hidden, untyped, added: changes.length - hidden, layers: layers.size, unknown: [...unknown] };
 	}
 
@@ -791,22 +819,21 @@ export class Editor {
 
 	// Put the objects of a new fill into its layer as one undo step.
 	// The objects stand on the ground (relative z 0) with the model offsets, as in an object text import.
-	async applyFill(r: FillResult, fill: Fill): Promise<number> {
+	// `layer`: the switch of a new layer for the fill (see newLayer).
+	async applyFill(r: FillResult, fill: Fill, layer?: () => void): Promise<number> {
 		const k = this.store.fills.push(fill) - 1;
 		const { layer: l, models } = fill;
 		const ids = models.map((m) => this.store.modelId(m));
 		const offs = await Promise.all(ids.map((m) => this.offset(m)));
 		const changes: Change[] = [];
 		// The fill row shows again with a redo of the commit.
-		const flip = () => (fill.deleted = !fill.deleted);
+		const flip = () => ((fill.deleted = !fill.deleted), layer?.());
 		fill.deleted = true;
 		const [v, e] = [r.values, r.entries];
-		let id = this.store.newId();
 		for (let i = 0; i < r.count; i++) {
-			while (this.store.alive(id)) id++;
 			const o = i * 7;
 			const t = fromText({ x: v[o], y: v[o + 1], yaw: v[o + 2], pitch: v[o + 3], roll: v[o + 4], scale: v[o + 5], z: 0 }, offs[e[o + 6]], 0, 0, true, (x, y) => this.ground(x, y));
-			changes.push({ id: id++, before: null, after: { model: ids[e[o + 6]], t, layer: l, fill: k } });
+			changes.push({ id: NEW, before: null, after: { model: ids[e[o + 6]], t, layer: l, fill: k } });
 		}
 		this.commit(changes, flip);
 		return k;
@@ -1209,17 +1236,20 @@ export class Editor {
 		const mode = relative ? "relative" : "absolute";
 		const lines: string[] = [];
 		const want = new Set(layers);
+		const offs = new Map<number, ArrayLike<number>>();
 		for (const id of this.store.ids()) {
 			const layer = this.store.layer[id];
 			if (!want.has(layer)) continue;
+			const m = this.store.model[id];
+			if (!offs.has(m)) offs.set(m, await this.offset(m));
+			const [cx, cy] = this.store.layers[layer].textCorner ?? [xll, yll];
+			const v = toText(this.store.t, id * 12, offs.get(m)!, cx, cy, relative, (x, y) => this.ground(x, y));
+			// The original line, but not when a change of the terrain without the object changed the height above the terrain.
 			const raw = this.store.raw[id];
-			if (raw !== undefined && this.store.layers[layer].textMode === mode) {
+			if (raw !== undefined && this.store.layers[layer].textMode === mode && Math.abs(Number(raw.split(";")[7]) - toTb(v).z) < RAW_Z) {
 				lines.push(raw);
 				continue;
 			}
-			const m = this.store.model[id];
-			const [cx, cy] = this.store.layers[layer].textCorner ?? [xll, yll];
-			const v = toText(this.store.t, id * 12, await this.offset(m), cx, cy, relative, (x, y) => this.ground(x, y));
 			lines.push(formatLine(this.store.models[m], toTb(v)));
 		}
 		return joinLines(lines);
@@ -1354,10 +1384,8 @@ export class Editor {
 	private makeCopies(d: NonNullable<typeof this.dragStart>) {
 		d.copy = false;
 		const copies: Change[] = [];
-		let id = this.store.newId();
 		for (const it of d.items) {
-			while (this.store.alive(id)) id++;
-			copies.push({ id: id++, before: null, after: { ...it.before!, raw: undefined, fill: undefined } });
+			copies.push({ id: NEW, before: null, after: { ...it.before!, raw: undefined, fill: undefined } });
 		}
 		this.store.apply(copies, true);
 		this.selection.clear();

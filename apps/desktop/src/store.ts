@@ -47,7 +47,14 @@ export interface Snapshot {
 	raw?: string;
 	// Index in ObjectStore.fills, when a fill made the object.
 	fill?: number;
+	// The object is locked or hidden (see ObjectStore.locked). An undo of a deletion locks or hides it again.
+	locked?: boolean;
+	hidden?: boolean;
 }
+
+// The id of a new object in a change list. `ObjectStore.apply` gives it a free id, so that two tools that make objects at the same
+// time do not take the same id.
+export const NEW = -1;
 
 // One change for undo: the object before and after. Null is "no object" (added or deleted).
 export interface Change {
@@ -65,15 +72,17 @@ interface PackedSide {
 	// -1 for no fill.
 	fill: Int32Array;
 	t: Float32Array;
-	// The original text lines, by slot (most objects have none).
+	// The original text lines, by slot (most objects have none), and the slots of the locked and the hidden objects.
 	raw: Map<number, string>;
+	locked: Set<number>;
+	hidden: Set<number>;
 }
 
 function packSide(changes: Change[], get: (c: Change) => Snapshot | null): PackedSide {
 	const slot = new Int32Array(changes.length);
 	let n = 0;
 	for (let i = 0; i < changes.length; i++) slot[i] = get(changes[i]) ? n++ : -1;
-	const side: PackedSide = { slot, model: new Int32Array(n), layer: new Uint16Array(n), fill: new Int32Array(n), t: new Float32Array(n * 12), raw: new Map() };
+	const side: PackedSide = { slot, model: new Int32Array(n), layer: new Uint16Array(n), fill: new Int32Array(n), t: new Float32Array(n * 12), raw: new Map(), locked: new Set(), hidden: new Set() };
 	for (let i = 0; i < changes.length; i++) {
 		const s = get(changes[i]);
 		const k = slot[i];
@@ -83,6 +92,8 @@ function packSide(changes: Change[], get: (c: Change) => Snapshot | null): Packe
 		side.fill[k] = s.fill ?? -1;
 		side.t.set(s.t, k * 12);
 		if (s.raw !== undefined) side.raw.set(k, s.raw);
+		if (s.locked) side.locked.add(k);
+		if (s.hidden) side.hidden.add(k);
 	}
 	return side;
 }
@@ -233,13 +244,15 @@ export class ObjectStore {
 
 	snapshot(id: number): Snapshot | null {
 		if (!this.alive(id)) return null;
-		return { model: this.model[id], t: this.t.slice(id * 12, id * 12 + 12), layer: this.layer[id], raw: this.raw[id], fill: this.fill[id] < 0 ? undefined : this.fill[id] };
+		return { model: this.model[id], t: this.t.slice(id * 12, id * 12 + 12), layer: this.layer[id], raw: this.raw[id], fill: this.fill[id] < 0 ? undefined : this.fill[id], locked: this.locked.has(id) || undefined, hidden: this.hidden.has(id) || undefined };
 	}
 
 	// Set an object to a snapshot, or delete it (null). Does not call onChange.
 	restore(id: number, s: Snapshot | null) {
 		this.reserve(id + 1);
 		if (this.model[id] >= 0) this.count--;
+		// A lock is not an undo step: an object that is there keeps its lock. An object that comes back gets the lock of the snapshot.
+		else if (s) this.flags(id, s.locked, s.hidden);
 		if (!s) {
 			this.hidden.delete(id);
 			this.locked.delete(id);
@@ -257,8 +270,13 @@ export class ObjectStore {
 		this.size = Math.max(this.size, id + 1);
 	}
 
-	// A free ID for a new object.
-	newId(): number {
+	private flags(id: number, locked?: boolean, hidden?: boolean) {
+		if (locked) this.locked.add(id);
+		if (hidden) this.hidden.add(id);
+	}
+
+	// A free ID for a new object. Only for `add` and `apply`, which use it at once.
+	private newId(): number {
 		while (this.free.length) {
 			const id = this.free.pop()!;
 			if (this.model[id] < 0) return id;
@@ -272,7 +290,7 @@ export class ObjectStore {
 		return id;
 	}
 
-	// Apply changes forward (after) or back (before), then report the changed IDs.
+	// Apply changes forward (after) or back (before), then report the changed IDs. A change with the id NEW gets its id here.
 	apply(changes: Change[] | PackedChanges, forward: boolean) {
 		if (changes instanceof PackedChanges) {
 			const n = changes.length;
@@ -280,7 +298,10 @@ export class ObjectStore {
 			this.onChange?.(Array.from(changes.ids));
 			return;
 		}
-		for (const c of forward ? changes : [...changes].reverse()) this.restore(c.id, forward ? c.after : c.before);
+		for (const c of forward ? changes : [...changes].reverse()) {
+			if (c.id === NEW) c.id = this.newId();
+			this.restore(c.id, forward ? c.after : c.before);
+		}
 		this.onChange?.(changes.map((c) => c.id));
 	}
 
@@ -292,6 +313,7 @@ export class ObjectStore {
 		if (slot < 0) return this.restore(id, null);
 		this.reserve(id + 1);
 		if (this.model[id] >= 0) this.count--;
+		else this.flags(id, side.locked.has(slot), side.hidden.has(slot));
 		this.model[id] = side.model[slot];
 		this.t.set(side.t.subarray(slot * 12, slot * 12 + 12), id * 12);
 		this.layer[id] = side.layer[slot];

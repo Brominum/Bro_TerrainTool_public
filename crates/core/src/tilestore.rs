@@ -93,12 +93,14 @@ pub fn set_undo_limit(bpp: usize, bytes: usize) {
 	}
 }
 
-/// Write a file: first a temporary file, then a rename. So a failure does not destroy the old file.
+/// Write a file: first a temporary file on the disk, then a rename. So a failure does not destroy the old file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 	let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
 	let mut tmp = path.as_os_str().to_owned();
 	tmp.push(".tmp");
-	std::fs::write(&tmp, bytes).map_err(|e| err(&e))?;
+	let mut f = std::fs::File::create(&tmp).map_err(|e| err(&e))?;
+	std::io::Write::write_all(&mut f, bytes).and_then(|_| f.sync_all()).map_err(|e| err(&e))?;
+	drop(f);
 	std::fs::rename(&tmp, path).map_err(|e| err(&e))
 }
 
@@ -182,6 +184,20 @@ impl Store {
 					if now[o..o + n] != before[o..o + n] {
 						f(x, y, &now[o..o + n], &before[o..o + n], &orig[o..o + n]);
 					}
+				}
+			}
+		}
+	}
+	/// Call `f(x, y, before)` for each pixel of the rectangle in the tiles that the last undo step changed.
+	pub(crate) fn last_before(&self, r: Rect, mut f: impl FnMut(u32, u32, &[u8])) {
+		let Some(step) = self.undo.last() else { return };
+		let n = self.bpp;
+		for (t, before) in &step.tiles {
+			let (tx, ty) = ((*t as u32 % self.cols) * TILE, (*t as u32 / self.cols) * TILE);
+			for y in ty.max(r[1])..(ty + TILE).min(r[3]) {
+				for x in tx.max(r[0])..(tx + TILE).min(r[2]) {
+					let o = ((y - ty) * TILE + x - tx) as usize * n;
+					f(x, y, &before[o..o + n]);
 				}
 			}
 		}
@@ -532,6 +548,30 @@ impl Store {
 			dropped: image,
 			plain_png: false,
 		}
+	}
+	/// An image of another size, on all CPU cores. `row(tiles, y, out)` makes the new row y from the tiles of this image. The new image
+	/// has no undo steps. Its imported tiles come from the imported tiles of this image.
+	pub(crate) fn scaled(&self, w: u32, h: u32, row: impl Fn(&[Tile], u32, &mut [u8]) + Sync) -> Store {
+		let make = |tiles: &[Tile]| {
+			let mut b = Builder::new(w, h, self.bpp);
+			// A group of rows at a time, so that the rows do not use much memory.
+			for y0 in (0..h).step_by(TILE as usize) {
+				let rows = crate::par_map(TILE.min(h - y0) as usize, |i| {
+					let mut out = vec![0u8; w as usize * self.bpp];
+					row(tiles, y0 + i as u32, &mut out);
+					out
+				});
+				for (i, r) in rows.iter().enumerate() {
+					b.row(y0 + i as u32, r);
+				}
+			}
+			b.finish()
+		};
+		let mut s = make(&self.tiles);
+		if self.tiles.iter().zip(&self.orig).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+			s.orig = make(&self.orig).tiles;
+		}
+		s
 	}
 	/// Read a PNG of `export_png` on all cores: each worker reads the bands of one row of tiles. None: the file is not such a PNG
 	/// (the caller reads it row by row). `rows()` gives each worker its own function `f(rgb, out)`, which makes `bpp` bytes for each

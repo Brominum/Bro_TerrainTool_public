@@ -2,7 +2,7 @@
 // Arma x = Three x, Arma z (height) = Three y, Arma y (north) = Three -z.
 import * as THREE from "three";
 import type { Dds, Picture, Terrain } from "./data";
-import type { Model, ModelLibrary } from "./models";
+import { castsShadow, type Model, type ModelLibrary } from "./models";
 import type { ObjectStore } from "./store";
 import { DEFAULT_ENV, DEFAULT_LATITUDE, farShadowUniforms, fogUniforms, groundUniforms, SURFACE_ORDER, windUniforms, withFog, type Environment } from "./env";
 import { dayOfYear, DEFAULT_LIGHT, exposure, HAZE, lightAt, shadowStrength, SKY_FROM, SKY_LIGHT, SKY_TO, skyColors, sunVector, type WorldLight } from "./lighting";
@@ -15,7 +15,9 @@ import { Reflector } from "three/examples/jsm/objects/Reflector.js";
 import { SEA_COLOR, waterMaterial, waterUniforms } from "./water";
 import type { CutGrid } from "./cutter";
 import { ObjectGrid, type Bucket } from "./cells";
-import { analysisCells, DEFAULT_SHAPE, OutsideField, rayRanges, ringMesh, tintMatrix3, toLinear, type OutsideShape, type Tint, type ViewSample } from "./outside";
+import { SatWindow } from "./satwindow";
+import { OffMapGround } from "./offmap";
+import { detailArrays, detailUniforms, emptyLayers, greyLayer, overlayUniforms, paletteTexture, terrainDepth, terrainMaterial, type TerrainMaterial, type TerrainUniforms } from "./terrainmat";
 
 // Cells on each side of one terrain chunk at full detail.
 const CHUNK = 256;
@@ -56,8 +58,8 @@ function instanced(geometry: THREE.BufferGeometry, materials: THREE.Material[], 
 	const mesh = new THREE.InstancedMesh(geometry, materials, capacity);
 	// The viewer selects the visible instances itself.
 	mesh.frustumCulled = false;
-	// Helpers (the roadway of a clutter cutter, see models.ts) are not in the game view: no shadow.
-	mesh.castShadow = mesh.receiveShadow = !materials.some((m) => m.userData.helper);
+	mesh.castShadow = castsShadow(materials);
+	mesh.receiveShadow = !materials.some((m) => m.userData.helper);
 	mesh.count = 0;
 	mesh.name = name;
 	// Decals: a smaller decal draws later (see decalRank in models.ts). Flat decals do not write depth, so the draw order decides.
@@ -65,6 +67,15 @@ function instanced(geometry: THREE.BufferGeometry, materials: THREE.Material[], 
 	const rank = Math.max(0, ...materials.map((m) => m.userData.decal ?? 0));
 	mesh.renderOrder = materials.some((m) => m.userData.surface) ? SURFACE_ORDER.decal + rank : rank;
 	return mesh;
+}
+
+// One byte for each texel (the mask indices).
+function redTexture(w: number, h: number, data: Uint8Array): THREE.DataTexture {
+	const t = new THREE.DataTexture(data, w, h, THREE.RedFormat);
+	// The rows are not padded to 4 bytes.
+	t.unpackAlignment = 1;
+	t.needsUpdate = true;
+	return t;
 }
 
 function hue(name: string): number {
@@ -78,317 +89,6 @@ export interface Cursor {
 	x: number;
 	y: number;
 	h: number;
-}
-
-type TerrainUniforms = Record<string, THREE.IUniform>;
-export type TerrainMaterial = THREE.MeshLambertMaterial & { uniforms: TerrainUniforms };
-
-// The terrain chunks are Lambert materials (sun, shadows, fog), with the height texture in the vertex shader.
-const TERRAIN_COMMON = /* glsl */ `
-uniform sampler2D uHeight;
-uniform ivec2 uSize;
-uniform vec2 uOffset;
-uniform float uStep;
-uniform float uCell;
-uniform float uSkirt;
-varying vec2 vTUv;
-varying vec2 vWorld;
-varying float vH;
-varying float vUpN;
-float hAt(ivec2 c) {
-	c = clamp(c, ivec2(0), uSize - 1);
-	// The texture row 0 is the north row. c.y counts from the south.
-	return texelFetch(uHeight, ivec2(c.x, uSize.y - 1 - c.y), 0).r;
-}`;
-
-const TERRAIN_NORMAL = /* glsl */ `
-ivec2 tcN = min(ivec2(uOffset + position.xz * uStep), uSize - 1);
-vec3 objectNormal = normalize(vec3(hAt(tcN - ivec2(1, 0)) - hAt(tcN + ivec2(1, 0)), 2.0 * uCell, hAt(tcN + ivec2(0, 1)) - hAt(tcN - ivec2(0, 1))));
-vUpN = objectNormal.y;`;
-
-// Skirt vertices (position.y = 1) go down to hide the gaps between chunks of different detail.
-const TERRAIN_POSITION = /* glsl */ `
-ivec2 tc = min(ivec2(uOffset + position.xz * uStep), uSize - 1);
-float th = hAt(tc);
-vec2 tm = vec2(tc) * uCell;
-vec3 transformed = vec3(tm.x, th - position.y * uSkirt, -tm.y);
-vH = th;
-vWorld = tm;
-vTUv = vec2(tm.x / (float(uSize.x) * uCell), 1.0 - tm.y / (float(uSize.y) * uCell));`;
-
-// Ground detail textures near the camera (Arma shows the layer textures of layers.cfg near the camera, colored by the satellite image).
-// uIds holds the layer of each mask texel (255: none). The 4 nearest texels blend, so the layer borders are soft.
-// The fade distances are viewport settings (default 10 m to 65 m, as in Arma). shortcut: the scale (texture layer size / repeat of the layer RVMAT) is assumed, not checked in the game.
-// WebView2 (ANGLE, D3D11) has 16 textures in a fragment shader. The terrain uses 7 more: the satellite drape, the full resolution window,
-// the mask, the layer ids, the mid detail, the shadow map, and the far shadows. So the layer textures are in 2 texture arrays (see
-// detailArrays), not one texture each: the count of layers has no limit (the layer ids go to 254).
-// Mid detail texture (midDetailTexture of the world): one tile is MID_TILE meters, it fades out between the MID_FADE distances.
-// shortcut: the tile size and the fade are guesses, not measured in the game. Make them settings if they look wrong.
-const MID_TILE = 40;
-const MID_FADE = [1500, 2000];
-// Opacity of the mid detail (1 was too strong, 0.7 too weak for the user).
-const MID_OPACITY = 0.8;
-const DETAIL_COMMON = /* glsl */ `
-uniform float uDetailOn;
-uniform sampler2D uIds;
-uniform float uDetailScale;
-uniform vec2 uBlend;
-uniform float uSatTint;
-uniform float uDiffuse;
-uniform vec2 uDetailFade;
-uniform sampler2D uMid;
-uniform float uMidOn;
-uniform mediump sampler2DArray uL1;
-uniform mediump sampler2DArray uL5;
-// Bit (id % 32) of uL5Bits[id / 32]: the layer is in the DXT5 array uL5, else in the DXT1 array uL1. uLayers: the count of layers.
-uniform uint uL5Bits[8];
-uniform int uLayers;
-varying vec2 vWorld;
-bool inL5(int id) {
-	return ((uL5Bits[id >> 5] >> uint(id & 31)) & 1u) == 1u;
-}
-vec3 layerColor(int id, vec2 uv, vec2 gx, vec2 gy) {
-	if (id >= uLayers) return vec3(-1.0);
-	vec3 p = vec3(uv, float(id));
-	return inL5(id) ? textureGrad(uL5, p, gx, gy).rgb : textureGrad(uL1, p, gx, gy).rgb;
-}
-// Mean color of a layer texture (its 1 x 1 mipmap).
-vec3 layerMean(int id) {
-	vec3 p = vec3(0.5, 0.5, float(id));
-	return max(inL5(id) ? textureLod(uL5, p, 16.0).rgb : textureLod(uL1, p, 16.0).rgb, vec3(0.02));
-}`;
-// Mid detail (the off-map ground uses it too).
-const MID_COLOR = /* glsl */ `
-if (uDetailOn > 0.5 && uMidOn > 0.5) {
-	// Mid detail: an overlay on the satellite image. The texture divided by its mean color (the 1 x 1 mipmap) changes the variation only,
-	// not the mean brightness or color: a texture that is darker than 0.5 grey does not make the near ground darker.
-	// It fades in linearly while the ground detail fades out, and fades out far away.
-	float vd = length(vViewPosition);
-	float mf = clamp((vd - uDetailFade.x) / (uDetailFade.y - uDetailFade.x), 0.0, 1.0) * (1.0 - smoothstep(${MID_FADE[0].toFixed(1)}, ${MID_FADE[1].toFixed(1)}, vd)) * ${MID_OPACITY.toFixed(2)};
-	vec3 midMean = max(textureLod(uMid, vec2(0.5), 16.0).rgb, vec3(0.02));
-	base *= mix(vec3(1.0), texture(uMid, vWorld / ${MID_TILE.toFixed(1)}).rgb / midMean, mf);
-}`;
-const DETAIL_COLOR = /* glsl */ `
-${MID_COLOR}
-if (uDetailOn > 0.5) {
-	float fade = 1.0 - smoothstep(uDetailFade.x, uDetailFade.y, length(vViewPosition));
-	if (fade > 0.0) {
-		vec2 uv = vWorld * uDetailScale;
-		vec2 gx = dFdx(uv);
-		vec2 gy = dFdy(uv);
-		vec2 ts = vec2(textureSize(uIds, 0));
-		vec2 p = vTUv * ts - 0.5;
-		vec2 f = fract(p);
-		ivec2 i0 = ivec2(floor(p));
-		// uSatTint on, as Arma 3: the satellite image gives the color, the layer texture divided by its mean color gives the variation only.
-		// The variation is limited by terrainBlendMaxDarkenCoef and terrainBlendMaxBrightenCoef of the world (uBlend).
-		// uSatTint off: the layer texture colors (times the diffuse value of the layer RVMAT) replace the satellite color.
-		vec3 dc = vec3(0.0);
-		float ws = 0.0;
-		for (int k = 0; k < 4; k++) {
-			ivec2 o = clamp(i0 + ivec2(k & 1, k >> 1), ivec2(0), ivec2(ts) - 1);
-			float w = ((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y);
-			int id = int(texelFetch(uIds, o, 0).r * 255.0 + 0.5);
-			vec3 c = layerColor(id, uv, gx, gy);
-			if (c.r >= 0.0) {
-				dc += w * (uSatTint > 0.5 ? c / layerMean(id) : c);
-				ws += w;
-			}
-		}
-		if (ws > 0.0 && uSatTint > 0.5) base *= mix(vec3(1.0), clamp(dc / ws, vec3(1.0 - uBlend.x), vec3(1.0 + uBlend.y)), fade * ws);
-		else if (ws > 0.0) base = mix(base, dc / ws * uDiffuse, fade * ws);
-	}
-}`;
-// The off-map ground (Viewer.setOffMap). With a satout: the satout color (times the tint matrix) with the ground texture as detail
-// near the camera (the variation only, limited by uBlend, as the map with the satellite tint). Layer0 uses the scale of the map
-// ground detail. Without a satout: the ground texture times the diffuse value of its RVMAT.
-const OFFMAP_COMMON = /* glsl */ `
-uniform sampler2D uOffTex;
-uniform float uOffHasTex;
-uniform float uOffScale;
-uniform float uOffDiffuse;
-uniform sampler2D uSatout;
-uniform float uHasSatout;
-uniform float uSatoutTile;
-uniform mat3 uTint;
-uniform float uDetailOn;
-uniform float uDetailScale;
-uniform vec2 uBlend;
-uniform vec2 uDetailFade;
-uniform sampler2D uMid;
-uniform float uMidOn;
-varying vec2 vWorld;`;
-const OFFMAP_COLOR = /* glsl */ `
-vec3 base;
-if (uHasSatout > 0.5) {
-	base = max(uTint * texture(uSatout, vWorld / uSatoutTile).rgb, vec3(0.0));
-	float fade = uDetailOn > 0.5 && uOffHasTex > 0.5 ? 1.0 - smoothstep(uDetailFade.x, uDetailFade.y, length(vViewPosition)) : 0.0;
-	if (fade > 0.0) {
-		vec3 lm = max(textureLod(uOffTex, vec2(0.5), 16.0).rgb, vec3(0.02));
-		base *= mix(vec3(1.0), clamp(texture(uOffTex, vWorld * uDetailScale).rgb / lm, vec3(1.0 - uBlend.x), vec3(1.0 + uBlend.y)), fade);
-	}
-} else {
-	base = texture(uOffTex, vWorld * uOffScale).rgb * uOffDiffuse;
-}
-${MID_COLOR}
-diffuseColor.rgb = base;`;
-
-// The look of the off-map ground (Viewer.setOffMap).
-export interface OffMapLook {
-	// The ground texture (_co): Layer0 of OutsideTerrain, or a mask layer. Its scale (repeats for each meter, without a satout) and
-	// the diffuse value of its RVMAT (without a satout).
-	texture: THREE.Texture | null;
-	scale: number;
-	diffuse: number;
-	// The satout texture (sRGB), and the size of one satout tile in meters (0: the map size).
-	satout?: THREE.Texture | null;
-	tile?: number;
-}
-
-// The ground detail textures of the layers as 2 texture arrays: an array has one format and one size, so the DXT1 layers go into one
-// array and the DXT5 layers into the other. Each array has a slot for each layer; the slots of the other format and of missing layers
-// are grey (the shader does not read them). `used`: the layers that have a texture in an array.
-// shortcut: an array has the size of its smallest layer (a larger layer uses its mipmap of that size), and a layer without a square
-// mipmap of that size is not drawn. Ground textures are square powers of two, so this is fine; scale the mipmaps if a map needs it.
-export function detailArrays(layers: (Dds | null)[]): { dxt1: THREE.CompressedArrayTexture; dxt5: THREE.CompressedArrayTexture; used: boolean[] } {
-	const n = Math.max(1, layers.length);
-	const used = layers.map(() => false);
-	const make = (dxt5: boolean) => {
-		const block = dxt5 ? 16 : 8;
-		// Grey DXT block: RGB565 grey for both colors, all indices 0 (DXT5: opaque alpha first).
-		const grey = Uint8Array.from([...(dxt5 ? [255, 255, 0, 0, 0, 0, 0, 0] : []), 0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0]);
-		const own = layers.map((d) => (d && d.dxt5 === dxt5 ? d : null));
-		const sizes = own.flatMap((d) => (d ? [d.mips[0].width] : []));
-		const size = Math.max(4, sizes.length ? Math.min(...sizes) : 4);
-		const bytes = (s: number) => Math.max(1, s >> 2) ** 2 * block;
-		// The mipmaps of each layer from the array size down to 4 x 4, or null.
-		const src = own.map((d) => {
-			const k = d ? d.mips.findIndex((m) => m.width === size && m.height === size) : -1;
-			if (k < 0) return null;
-			const mips = d!.mips.slice(k);
-			for (let s = size, i = 0; s >= 4; s >>= 1, i++) if (mips[i]?.width !== s || mips[i].data.length < bytes(s)) return null;
-			return mips;
-		});
-		src.forEach((m, i) => m && (used[i] = true));
-		// WebGL needs mipmaps down to 1 x 1. PAA stops at 4 x 4: the smaller mipmaps repeat the first block of the last one (as ddsTexture).
-		const mipmaps = [];
-		for (let i = 0, s = size; ; i++, s >>= 1) {
-			const b = bytes(s);
-			const data = new Uint8Array(b * n);
-			for (let l = 0; l < n; l++) {
-				const m = src[l];
-				if (m) data.set(m[Math.min(i, m.length - 1)].data.subarray(0, b), l * b);
-				else for (let o = l * b; o < (l + 1) * b; o += block) data.set(grey, o);
-			}
-			mipmaps.push({ data, width: s, height: s });
-			if (s === 1) break;
-		}
-		const t = new THREE.CompressedArrayTexture(mipmaps, size, size, n, dxt5 ? THREE.RGBA_S3TC_DXT5_Format : THREE.RGBA_S3TC_DXT1_Format);
-		t.minFilter = THREE.LinearMipmapLinearFilter;
-		t.magFilter = THREE.LinearFilter;
-		t.wrapS = t.wrapT = THREE.RepeatWrapping;
-		t.colorSpace = THREE.SRGBColorSpace;
-		t.anisotropy = 8;
-		t.needsUpdate = true;
-		return t;
-	};
-	return { dxt1: make(false), dxt5: make(true), used };
-}
-const emptyLayers = detailArrays([]);
-
-const flatTexture = (data: number[], format: THREE.PixelFormat) => {
-	const t = new THREE.DataTexture(new Uint8Array(data), 1, 1, format);
-	t.needsUpdate = true;
-	return t;
-};
-const greyLayer = flatTexture([128, 128, 128, 255], THREE.RGBAFormat);
-// Shared by all terrain chunks. Viewer.setDetail and setDetailIds fill them.
-const detailUniforms: Record<string, THREE.IUniform> = {
-	uDetailOn: { value: 0 },
-	uIds: { value: flatTexture([255], THREE.RedFormat) },
-	uDetailScale: { value: 5 / 64 },
-	uBlend: { value: new THREE.Vector2(0.35, 0.35) },
-	uSatTint: { value: 1 },
-	uDiffuse: { value: 1 },
-	uDetailFade: { value: new THREE.Vector2(10, 65) },
-	uMid: { value: greyLayer },
-	uMidOn: { value: 0 },
-	uL1: { value: emptyLayers.dxt1 as THREE.Texture },
-	uL5: { value: emptyLayers.dxt5 as THREE.Texture },
-	uL5Bits: { value: new Uint32Array(8) },
-	uLayers: { value: 0 },
-};
-
-// Full resolution satellite pixels around the camera (Viewer.setSatNear): the drape of the whole map has less pixels than the image.
-// uNearRect: the window in drape coordinates (u0, v0, u1, v1). The window fades out at its border.
-// The window texture is a ring buffer: it keeps the image pixel (x, y) at (x mod width, y mod height), so that a move of the window
-// loads only the new strips. uNearScale: the image size divided by the texture size.
-const nearUniforms: Record<string, THREE.IUniform> = {
-	uSatNear: { value: greyLayer },
-	uNearOn: { value: 0 },
-	uNearRect: { value: new THREE.Vector4(0, 0, 1, 1) },
-	uNearScale: { value: new THREE.Vector2(1, 1) },
-};
-// Overlays of the view (Viewer.setEnvironment sets them). uContour: the height between the contour lines in meters, 0 for no lines.
-// uSlope: on (1 or 0), then the cosine of the largest and of the smallest slope angle. The ground in that slope range shows red.
-const overlayUniforms: Record<string, THREE.IUniform> = {
-	uContour: { value: 0 },
-	uSlope: { value: new THREE.Vector3(0, 0, 1) },
-};
-const OVERLAY_COMMON = "\nuniform float uContour;\nuniform vec3 uSlope;\nvarying float vUpN;";
-// Each fifth contour line is a major line (darker and wider). The lines fade out where they are nearer than about 3 pixels.
-const OVERLAY_COLOR = /* glsl */ `
-if (uSlope.x > 0.5 && vUpN <= uSlope.z && vUpN >= uSlope.y) base = mix(base, vec3(0.9, 0.05, 0.02), 0.6);
-if (uContour > 0.0) {
-	float cl = vH / uContour;
-	float cw = max(fwidth(cl), 1e-5);
-	float cd = abs(fract(cl + 0.5) - 0.5) / cw;
-	bool major = abs(mod(floor(cl + 0.5), 5.0)) < 0.5;
-	float line = (1.0 - smoothstep(major ? 1.0 : 0.5, major ? 2.0 : 1.5, cd)) * (1.0 - smoothstep(0.15, 0.35, cw));
-	base = mix(base, major ? vec3(0.22, 0.1, 0.02) : vec3(0.35, 0.2, 0.06), line * (major ? 0.9 : 0.65));
-}`;
-const TERRAIN_COLOR = /* glsl */ `
-float tt = clamp((vH - uRange.x) / max(uRange.y - uRange.x, 1.0), 0.0, 1.0);
-vec3 base = uHasSat ? texture(uSat, vTUv).rgb : mix(vec3(0.09, 0.15, 0.05), vec3(0.52, 0.45, 0.33), tt);
-if (uHasSat && uNearOn > 0.5) {
-	vec2 nu = (vTUv - uNearRect.xy) / (uNearRect.zw - uNearRect.xy);
-	vec2 ne = min(nu, 1.0 - nu);
-	// The gradients of the coordinates before fract: the wrap of the ring buffer does not select a small mipmap (a seam line).
-	vec2 nr = vTUv * uNearScale;
-	vec3 nc = textureGrad(uSatNear, fract(nr), dFdx(nr), dFdy(nr)).rgb;
-	base = mix(base, nc, clamp(min(ne.x, ne.y) / 0.05, 0.0, 1.0));
-}
-${DETAIL_COLOR}
-if (uMaskAlpha > 0.0) {
-	vec4 mk = texture(uMask, vTUv);
-	base = mix(base, mk.rgb, mk.a * uMaskAlpha);
-}
-${OVERLAY_COLOR}
-diffuseColor.rgb = base;`;
-
-function terrainMaterial(u: TerrainUniforms): TerrainMaterial {
-	const m = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide }) as TerrainMaterial;
-	m.uniforms = u;
-	m.onBeforeCompile = (sh) => {
-		Object.assign(sh.uniforms, u, detailUniforms, nearUniforms, overlayUniforms);
-		sh.vertexShader = sh.vertexShader.replace("#include <common>", `#include <common>${TERRAIN_COMMON}`).replace("#include <beginnormal_vertex>", TERRAIN_NORMAL).replace("#include <begin_vertex>", TERRAIN_POSITION);
-		sh.fragmentShader = sh.fragmentShader
-			.replace("#include <common>", `#include <common>\nuniform sampler2D uSat;\nuniform bool uHasSat;\nuniform sampler2D uSatNear;\nuniform float uNearOn;\nuniform vec4 uNearRect;\nuniform vec2 uNearScale;\nuniform sampler2D uMask;\nuniform float uMaskAlpha;\nuniform vec2 uRange;\nvarying vec2 vTUv;\nvarying float vH;${OVERLAY_COMMON}${DETAIL_COMMON}`)
-			.replace("#include <map_fragment>", TERRAIN_COLOR);
-	};
-	m.customProgramCacheKey = () => "terrain";
-	return withFog(m);
-}
-
-// The depth material of a chunk for the shadow map: the same vertex positions.
-function terrainDepth(u: TerrainUniforms): THREE.MeshDepthMaterial {
-	const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, side: THREE.DoubleSide });
-	m.onBeforeCompile = (sh) => {
-		Object.assign(sh.uniforms, u);
-		sh.vertexShader = sh.vertexShader.replace("#include <common>", `#include <common>${TERRAIN_COMMON}`).replace("#include <begin_vertex>", TERRAIN_POSITION);
-	};
-	m.customProgramCacheKey = () => "terrain-depth";
-	return m;
 }
 
 // One grid geometry for each detail level. Step s uses every s-th cell. The border ring has skirt copies.
@@ -531,6 +231,9 @@ export class Viewer {
 		return this.ortho ? this.orthoCam : this.camera;
 	}
 	terrain?: Terrain;
+	// The full resolution satellite window around the camera, and the ground outside the map.
+	readonly satWindow: SatWindow;
+	readonly offMap = new OffMapGround(this);
 	onCursor?: (c: Cursor | null) => void;
 	// Ground point below the mouse in the last frame.
 	lastCursor: Cursor | null = null;
@@ -539,8 +242,8 @@ export class Viewer {
 	private lods: THREE.BufferGeometry[] = [];
 	private heightTex?: THREE.DataTexture;
 	private satTex?: THREE.DataTexture;
-	private maskTex?: THREE.DataTexture;
-	private maskAlpha = 0;
+	// The ground detail layer of each palette index of the mask (255: none).
+	private maskLayers = new Uint8Array(256).fill(255);
 	private preview?: THREE.Points;
 	private objects = new THREE.Group();
 	private clutter = new Clutter({
@@ -548,7 +251,7 @@ export class Viewer {
 		ids: () => {
 			const t = this.terrain;
 			const img = (detailUniforms.uIds.value as THREE.DataTexture).image;
-			return t && img.data ? { w: img.width, h: img.height, data: img.data as Uint8Array, size: t.ncols * t.cell } : null;
+			return t && img.data ? { w: img.width, h: img.height, data: img.data as Uint8Array, size: t.ncols * t.cell, layers: this.maskLayers } : null;
 		},
 		cut: (x, y) => this.clutterCut?.has(x, y, this.meshHeightAt(x, y)) ?? false,
 	});
@@ -613,8 +316,6 @@ export class Viewer {
 	private boxesDirty = true;
 	// Number of objects in the last update, for the status bar.
 	objectsDrawn = 0;
-	// True while the 2D mask view covers the 3D view. The view does not render.
-	paused = false;
 	// Called after each frame (the height brush moves its ring).
 	onFrame?: () => void;
 	// Called after updateHeights (the roads go on the new heights).
@@ -635,6 +336,7 @@ export class Viewer {
 	constructor(private canvas: HTMLCanvasElement) {
 		// Antialiasing is a setting of the start (Settings tab): the renderer cannot change it later.
 		this.renderer = new THREE.WebGLRenderer({ canvas, antialias: setting("antialias") });
+		this.satWindow = new SatWindow(this.renderer, () => this.redraw());
 		this.renderer.setPixelRatio(window.devicePixelRatio);
 		this.renderer.shadowMap.enabled = true;
 		this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -842,8 +544,6 @@ export class Viewer {
 						uSkirt: { value: 0 },
 						uSat: { value: this.satTex ?? null },
 						uHasSat: { value: !!this.satTex },
-						uMask: { value: this.maskTex ?? null },
-						uMaskAlpha: { value: this.maskTex ? this.maskAlpha : 0 },
 						uRange: { value: new THREE.Vector2(lo, hi) },
 				};
 				const mesh = new THREE.Mesh(this.lods[0], terrainMaterial(u));
@@ -868,7 +568,7 @@ export class Viewer {
 		this.camera.far = size * 3;
 		this.camera.updateProjectionMatrix();
 		this.speed = Math.max(20, size / 40);
-		this.buildOffMap();
+		this.offMap.build();
 		this.resetCamera();
 	}
 
@@ -921,15 +621,12 @@ export class Viewer {
 			c.box.max.y = hi + 1;
 		}
 		this.farDirty = true;
-		// The outside ground uses the heights of the rays (analysisCells from the border) and the edge heights.
-		const a = analysisCells(this.outsideLength) + 1;
-		if (this.offMap && (r[0] < a || r[1] < a || r[2] > t.ncols - a || r[3] > t.nrows - a)) this.outsideDirty = true;
+		this.offMap.heightsChanged(r);
 		if (!this.heightsHeld) {
-			if (this.outsideDirty) this.outsideLater();
+			this.offMap.heightsDone();
 			this.onHeights?.();
 		}
 	}
-	private outsideDirty = false;
 
 	// Start (true) or end (false) a height brush stroke. At the end, the far shadows, the clutter, and the roads update.
 	holdHeights(on: boolean) {
@@ -937,7 +634,7 @@ export class Viewer {
 		this.heightsHeld = on;
 		if (on || !was) return;
 		this.clutter.dirty();
-		if (this.outsideDirty) this.outsideLater();
+		this.offMap.heightsDone();
 		this.onHeights?.();
 	}
 
@@ -965,127 +662,15 @@ export class Viewer {
 		}
 	}
 
-	// Full resolution satellite pixels around the camera: rect is x, y, w, h in pixels of the image (rgba has w x h pixels), size is the
-	// image size. Null removes them.
-	setSatNear(p: { rect: [number, number, number, number]; size: [number, number]; rgba: Uint8Array } | null) {
-		let tex = nearUniforms.uSatNear.value as THREE.DataTexture;
-		if (!p) {
-			nearUniforms.uNearOn.value = 0;
-			this.nearRect = undefined;
-			this.redraw();
-			return;
-		}
-		const [x, y, w, h] = p.rect;
-		if (tex === greyLayer || tex.image.width !== w || tex.image.height !== h) {
-			if (tex !== greyLayer) tex.dispose();
-			tex = new THREE.DataTexture(new Uint8Array(w * h * 4), w, h, THREE.RGBAFormat);
-			tex.colorSpace = THREE.SRGBColorSpace;
-			tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-			tex.magFilter = THREE.LinearFilter;
-			tex.minFilter = THREE.LinearMipmapLinearFilter;
-			tex.generateMipmaps = true;
-			tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
-			nearUniforms.uSatNear.value = tex;
-		}
-		// All pixels change: one full upload.
-		this.nearCopy(tex, x, y, w, h, p.rgba);
-		tex.needsUpdate = true;
-		this.nearPlace(p.rect, p.size);
-	}
-
-	// Move the full resolution window to rect (image pixels) and load only the new parts (image pixels x, y, w, h and their RGBA rows).
-	// The parts must cover all pixels of rect that are not in the old window.
-	moveSatNear(rect: [number, number, number, number], size: [number, number], parts: { x: number; y: number; w: number; h: number; rgba: Uint8Array }[]) {
-		const tex = nearUniforms.uSatNear.value as THREE.DataTexture;
-		if (tex === greyLayer || tex.image.width !== rect[2] || tex.image.height !== rect[3]) return;
-		for (const q of parts) this.nearUpload(tex, q.x, q.y, q.w, q.h, q.rgba);
-		this.nearPlace(rect, size);
-	}
-
-	// The window of setSatNear in image pixels (x, y, w, h), or undefined.
-	nearRect?: [number, number, number, number];
-
-	private nearPlace(rect: [number, number, number, number], size: [number, number]) {
-		const [x, y, w, h] = rect;
-		this.nearRect = [...rect];
-		(nearUniforms.uNearRect.value as THREE.Vector4).set(x / size[0], y / size[1], (x + w) / size[0], (y + h) / size[1]);
-		(nearUniforms.uNearScale.value as THREE.Vector2).set(size[0] / w, size[1] / h);
-		nearUniforms.uNearOn.value = 1;
-		this.redraw();
-	}
-
-	// The parts of the image rectangle (x, y, w, h) in the ring buffer: the texture position (tx, ty) and the rectangle in the source rows
-	// (sx, sy, pw, ph). A rectangle that crosses the wrap gives up to four parts.
-	private nearParts(W: number, H: number, x: number, y: number, w: number, h: number): { tx: number; ty: number; sx: number; sy: number; pw: number; ph: number }[] {
-		const out: { tx: number; ty: number; sx: number; sy: number; pw: number; ph: number }[] = [];
-		for (let y0 = y; y0 < y + h; ) {
-			const ty = ((y0 % H) + H) % H;
-			const ph = Math.min(y + h - y0, H - ty);
-			for (let x0 = x; x0 < x + w; ) {
-				const tx = ((x0 % W) + W) % W;
-				const pw = Math.min(x + w - x0, W - tx);
-				out.push({ tx, ty, sx: x0 - x, sy: y0 - y, pw, ph });
-				x0 += pw;
-			}
-			y0 += ph;
-		}
-		return out;
-	}
-
-	// Copy image pixels into the CPU data of the ring buffer (for a full upload, for example after a new texture).
-	private nearCopy(tex: THREE.DataTexture, x: number, y: number, w: number, h: number, rgba: Uint8Array) {
-		const W = tex.image.width;
-		const data = tex.image.data as Uint8Array;
-		for (const q of this.nearParts(W, tex.image.height, x, y, w, h)) {
-			for (let r = 0; r < q.ph; r++) {
-				const o = ((q.sy + r) * w + q.sx) * 4;
-				data.set(rgba.subarray(o, o + q.pw * 4), ((q.ty + r) * W + q.tx) * 4);
-			}
-		}
-	}
-
-	// Copy image pixels into the ring buffer and send them to the GPU: one upload for each part, not one for each row.
-	private nearUpload(tex: THREE.DataTexture, x: number, y: number, w: number, h: number, rgba: Uint8Array) {
-		this.nearCopy(tex, x, y, w, h, rgba);
-		// A texture with a full upload that waits gets the CPU data then.
-		if (!this.uploaded(tex)) return;
-		const src = new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat);
-		for (const q of this.nearParts(tex.image.width, tex.image.height, x, y, w, h)) {
-			this.renderer.copyTextureToTexture(src, tex, new THREE.Box2(new THREE.Vector2(q.sx, q.sy), new THREE.Vector2(q.sx + q.pw, q.sy + q.ph)), new THREE.Vector2(q.tx, q.ty));
-		}
-	}
-
-	// True when the texture is on the GPU and no full upload waits. Then a part of it can go to the GPU alone (copyTextureToTexture).
-	private uploaded(tex: THREE.Texture): boolean {
-		const p = this.renderer.properties;
-		return p.has(tex) && (p.get(tex) as { __version?: number }).__version === tex.version;
-	}
-
-	// Change a part of the full resolution window (x, y, w, h in pixels of the image, the part outside nearRect is not used).
-	patchSatNear(x: number, y: number, w: number, h: number, rgba: Uint8Array) {
-		const tex = nearUniforms.uSatNear.value as THREE.DataTexture;
-		const n = this.nearRect;
-		if (!n || tex === greyLayer) return;
-		// The window can have moved since the request: use only the pixels that are in it now.
-		const [x0, y0] = [Math.max(x, n[0]), Math.max(y, n[1])];
-		const [x1, y1] = [Math.min(x + w, n[0] + n[2]), Math.min(y + h, n[1] + n[3])];
-		if (x1 <= x0 || y1 <= y0) return;
-		const [cw, ch] = [x1 - x0, y1 - y0];
-		const part = cw === w && ch === h ? rgba : new Uint8Array(cw * ch * 4);
-		if (part !== rgba) for (let r = 0; r < ch; r++) part.set(rgba.subarray(((y0 - y + r) * w + (x0 - x)) * 4, ((y0 - y + r) * w + (x0 - x) + cw) * 4), r * cw * 4);
-		this.nearUpload(tex, x0, y0, cw, ch, part);
-		this.redraw();
-	}
-
-	// Change a part of the satellite or mask drape (pixels of the drape texture, RGBA rows). Only this rectangle goes to the GPU again,
+	// Change a part of the satellite drape (pixels of the drape texture, RGBA rows). Only this rectangle goes to the GPU again,
 	// in one upload (an upload for each row is slow on a large texture).
-	patchDrape(which: "sat" | "mask", x: number, y: number, w: number, h: number, rgba: Uint8Array) {
-		const tex = which === "sat" ? this.satTex : this.maskTex;
+	patchSatellite(x: number, y: number, w: number, h: number, rgba: Uint8Array) {
+		const tex = this.satTex;
 		if (!tex) return;
 		const W = tex.image.width;
 		const data = tex.image.data as Uint8Array;
 		for (let r = 0; r < h; r++) data.set(rgba.subarray(r * w * 4, (r + 1) * w * 4), ((y + r) * W + x) * 4);
-		if (this.uploaded(tex)) this.renderer.copyTextureToTexture(new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat), tex, null, new THREE.Vector2(x, y));
+		if (this.satWindow.uploaded(tex)) this.renderer.copyTextureToTexture(new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat), tex, null, new THREE.Vector2(x, y));
 		else tex.needsUpdate = true;
 		this.redraw();
 	}
@@ -1109,98 +694,6 @@ export class Viewer {
 		this.preview = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffe040, size: 3, sizeAttenuation: false }));
 		this.preview.frustumCulled = false;
 		this.scene.add(this.preview);
-	}
-
-	// Off-map ground (see outside.ts): a ring around the map, out to 2 map sizes. With synthesis on, hills between the low and high
-	// heights of the rays of the map border; else the edge heights continue straight out. With a satout texture, the satout gives the
-	// color and the ground texture (Layer0 of OutsideTerrain) gives the detail near the camera, as on the map. Without a satout, the
-	// ground texture shows (the selected mask layer). Null: no ring.
-	// The heights are on the CPU: a change of the heights near the border makes the ring again (at the end of a brush stroke).
-	setOffMap(o: OffMapLook | null) {
-		this.offMapSet = o;
-		this.buildOffMap();
-	}
-	private offMapSet: OffMapLook | null = null;
-	private offMap?: THREE.Mesh;
-	private outsideShape: OutsideShape = DEFAULT_SHAPE;
-	private outsideLength = 300;
-	private outsideTimer = 0;
-	// The heights outside the map (null: no ring). The satout match and the ground pick use it.
-	outsideField: OutsideField | null = null;
-	// The tint of the satout (a uniform: no new ring).
-	private outsideTint = { value: new THREE.Matrix3() };
-
-	// The shape of the outside ground, and analysisLength of OutsideTerrain (the ray length, see analysisCells).
-	setOutsideShape(shape: OutsideShape, analysisLength: number) {
-		if (JSON.stringify(shape) === JSON.stringify(this.outsideShape) && analysisLength === this.outsideLength) return;
-		this.outsideShape = { ...shape };
-		this.outsideLength = analysisLength;
-		this.buildOffMap();
-	}
-
-	setOutsideTint(t: Tint) {
-		this.outsideTint.value.copy(tintMatrix3(t));
-	}
-
-	// Make the ring again a short time after the last call (height edits near the border).
-	private outsideLater() {
-		window.clearTimeout(this.outsideTimer);
-		this.outsideTimer = window.setTimeout(() => this.buildOffMap(), 300);
-	}
-
-	private buildOffMap() {
-		window.clearTimeout(this.outsideTimer);
-		this.outsideDirty = false;
-		if (this.offMap) {
-			this.scene.remove(this.offMap);
-			this.offMap.geometry.dispose();
-			(this.offMap.material as THREE.Material).dispose();
-			this.offMap = undefined;
-		}
-		const t = this.terrain;
-		const o = this.offMapSet;
-		this.outsideField = null;
-		if (!t || !o) return;
-		const f = new OutsideField(t, rayRanges(t, analysisCells(this.outsideLength)), this.outsideShape);
-		this.outsideField = f;
-		const size = Math.max(f.w, f.h);
-		// About 16 m between the points of the border ring (at most 1024 on each side).
-		const m = ringMesh(f, 2 * size, Math.min(1024, Math.max(64, Math.round(size / 16))), Math.max(2 * t.cell, 8));
-		const pos = m.position;
-		for (let i = 2; i < pos.length; i += 3) pos[i] = -pos[i];
-		const g = new THREE.BufferGeometry();
-		g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-		g.setIndex(new THREE.BufferAttribute(m.index, 1));
-		g.computeVertexNormals();
-		const tex = o.texture;
-		if (tex) tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-		if (o.satout) o.satout.wrapS = o.satout.wrapT = THREE.RepeatWrapping;
-		const u: TerrainUniforms = {
-			uOffTex: { value: tex ?? greyLayer },
-			uOffHasTex: { value: tex ? 1 : 0 },
-			uOffScale: { value: o.scale },
-			uOffDiffuse: { value: o.diffuse },
-			uSatout: { value: o.satout ?? greyLayer },
-			uHasSatout: { value: o.satout ? 1 : 0 },
-			uSatoutTile: { value: o.tile || size },
-			uTint: this.outsideTint,
-		};
-		const mat = new THREE.MeshLambertMaterial({ side: THREE.DoubleSide });
-		mat.onBeforeCompile = (sh) => {
-			Object.assign(sh.uniforms, u, detailUniforms);
-			sh.vertexShader = sh.vertexShader
-				.replace("#include <common>", "#include <common>\nvarying vec2 vWorld;")
-				.replace("#include <begin_vertex>", "#include <begin_vertex>\nvWorld = vec2(position.x, -position.z);");
-			sh.fragmentShader = sh.fragmentShader
-				.replace("#include <common>", `#include <common>\n${OFFMAP_COMMON}`)
-				.replace("#include <map_fragment>", OFFMAP_COLOR);
-		};
-		mat.customProgramCacheKey = () => "offmap";
-		this.offMap = new THREE.Mesh(g, withFog(mat));
-		this.offMap.frustumCulled = false;
-		this.offMap.receiveShadow = true;
-		this.scene.add(this.offMap);
-		this.redraw();
 	}
 
 	// Ground detail: the _co texture of each layer (null: none), the scale (texture repeats for each meter), and the diffuse value.
@@ -1229,25 +722,45 @@ export class Viewer {
 	}
 	private detailReady = false;
 
-	// Layer of each mask texel for the ground detail (255: none), w x h, row 0 is the north row. With x and y: a part of the texture.
-	setDetailIds(w: number, h: number, ids: Uint8Array, x?: number, y?: number) {
-		let tex = detailUniforms.uIds.value as THREE.DataTexture;
-		if (x === undefined || y === undefined) {
-			tex.dispose();
-			tex = new THREE.DataTexture(ids, w, h, THREE.RedFormat);
-			// One byte for each texel: rows are not padded to 4 bytes.
-			tex.unpackAlignment = 1;
-			detailUniforms.uIds.value = tex;
-		} else {
-			const W = tex.image.width;
-			const data = tex.image.data as Uint8Array;
-			for (let r = 0; r < h; r++) {
-				data.set(ids.subarray(r * w, (r + 1) * w), (y + r) * W + x);
-				// Three.js counts the update ranges in RGBA components; the texture has 1.
-				tex.addUpdateRange(((y + r) * W + x) * 4, w * 4);
-			}
-		}
-		tex.needsUpdate = true;
+	// The palette index of each mask texel (255: none), w x h, row 0 is the north row. The mask colors, the ground detail, and the clutter
+	// use it. Null removes the mask.
+	setMaskIds(p: { w: number; h: number; ids: Uint8Array } | null) {
+		detailUniforms.uIds.value.dispose();
+		const { w, h, ids } = p ?? { w: 1, h: 1, ids: Uint8Array.of(255) };
+		detailUniforms.uIds.value = redTexture(w, h, ids);
+		this.clutter.dirty();
+		this.redraw();
+	}
+
+	// Change a part of the mask (texels). Only this rectangle goes to the GPU, in one upload.
+	patchMaskIds(x: number, y: number, w: number, h: number, ids: Uint8Array) {
+		const tex = detailUniforms.uIds.value as THREE.DataTexture;
+		const W = tex.image.width;
+		// The mask was closed or changed after the request.
+		if (x + w > W || y + h > tex.image.height) return;
+		const data = tex.image.data as Uint8Array;
+		for (let r = 0; r < h; r++) data.set(ids.subarray(r * w, (r + 1) * w), (y + r) * W + x);
+		if (this.satWindow.uploaded(tex)) this.renderer.copyTextureToTexture(redTexture(w, h, ids), tex, null, new THREE.Vector2(x, y));
+		else tex.needsUpdate = true;
+		this.clutter.dirty();
+		this.redraw();
+	}
+
+	// The palette index of the mask at a point (local meters), 255 for none.
+	maskAt(x: number, y: number): number {
+		const t = this.terrain;
+		const { width: w, height: h, data } = (detailUniforms.uIds.value as THREE.DataTexture).image;
+		if (!t || !data) return 255;
+		const [px, py] = [Math.floor((x / (t.ncols * t.cell)) * w), Math.floor((1 - y / (t.nrows * t.cell)) * h)];
+		return px < 0 || py < 0 || px >= w || py >= h ? 255 : data[py * w + px];
+	}
+
+	// The mask colors (RGB) and the ground detail layer of each palette index (255: none; null: no detail).
+	setPalette(colors: number[][], layers: Uint8Array | null) {
+		detailUniforms.uPalette.value.dispose();
+		detailUniforms.uPalette.value = paletteTexture(colors, layers);
+		this.maskLayers.fill(255);
+		if (layers) this.maskLayers.set(layers);
 		this.clutter.dirty();
 		this.redraw();
 	}
@@ -1257,25 +770,9 @@ export class Viewer {
 		this.clutter.set(c, lib, onMissing);
 	}
 
-	// Show the layer mask over the terrain with an opacity from 0 to 1. Null removes it. The mask covers the terrain like the satellite image.
-	setMaskOverlay(p: Picture | null, alpha: number) {
-		this.maskTex?.dispose();
-		this.maskTex = undefined;
-		if (p) {
-			this.maskTex = new THREE.DataTexture(p.rgba, p.width, p.height, THREE.RGBAFormat);
-			this.maskTex.colorSpace = THREE.SRGBColorSpace;
-			this.maskTex.magFilter = THREE.NearestFilter;
-			this.maskTex.minFilter = THREE.NearestFilter;
-			this.maskTex.needsUpdate = true;
-		}
-		for (const c of this.chunks) c.mesh.material.uniforms.uMask.value = this.maskTex ?? null;
-		this.setMaskAlpha(alpha);
-	}
-
-	// The opacity of the mask over the satellite image.
+	// The opacity of the mask over the satellite image (0: the mask does not show).
 	setMaskAlpha(alpha: number) {
-		this.maskAlpha = alpha;
-		for (const c of this.chunks) c.mesh.material.uniforms.uMaskAlpha.value = this.maskTex ? alpha : 0;
+		detailUniforms.uMaskAlpha.value = alpha;
 		this.redraw();
 	}
 
@@ -1649,89 +1146,8 @@ export class Viewer {
 		return null;
 	}
 
-	// Samples of the view for the satout match (matchGain in outside.ts), read after the next frame: a grid of screen points, each with
-	// its ground point (on the map or outside), its distance, and the mean color of the pixels around it. Only ground points nearer than
-	// `band` meters to the map border count. Points on the sea count not.
-	sampleBorder(band: number): Promise<ViewSample[]> {
-		return new Promise((resolve) => {
-			this.sampleWait?.([]);
-			this.sampleWait = (s) => resolve(s);
-			this.sampleBand = band;
-		});
-	}
-	private sampleWait?: (s: ViewSample[]) => void;
-	private sampleBand = 3000;
-
-	private readSamples(band: number): ViewSample[] {
-		const f = this.outsideField;
-		if (!f) return [];
-		const gl = this.renderer.getContext();
-		const [W, H] = [gl.drawingBufferWidth, gl.drawingBufferHeight];
-		const px = new Uint8Array(W * H * 4);
-		this.renderer.setRenderTarget(null);
-		gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
-		const lin = Float32Array.from({ length: 256 }, (_, i) => toLinear(i / 255));
-		const ray = new THREE.Raycaster();
-		const ndc = new THREE.Vector2();
-		const out: ViewSample[] = [];
-		const [nx, ny] = [64, 36];
-		const sea = this.env.sea;
-		for (let gy = 0; gy < ny; gy++) {
-			for (let gx = 0; gx < nx; gx++) {
-				ndc.set(((gx + 0.5) / nx) * 2 - 1, ((gy + 0.5) / ny) * 2 - 1);
-				ray.setFromCamera(ndc, this.view);
-				const hit = this.groundHit(ray.ray, f);
-				if (!hit || (sea && hit.h < 0.2)) continue;
-				const inside = f.offset(hit.x, hit.y) <= 0;
-				const d = inside ? Math.min(hit.x, f.w - hit.x, hit.y, f.h - hit.y) : f.offset(hit.x, hit.y);
-				if (d > band) continue;
-				// 5 x 5 pixels around the point. The rows of readPixels start at the bottom, as the NDC y.
-				const [cx, cy] = [Math.floor(((gx + 0.5) / nx) * W), Math.floor(((gy + 0.5) / ny) * H)];
-				const rgb: [number, number, number] = [0, 0, 0];
-				let n = 0;
-				for (let y = Math.max(0, cy - 2); y <= Math.min(H - 1, cy + 2); y++) {
-					for (let x = Math.max(0, cx - 2); x <= Math.min(W - 1, cx + 2); x++) {
-						const i = (y * W + x) * 4;
-						for (let k = 0; k < 3; k++) rgb[k] += lin[px[i + k]];
-						n++;
-					}
-				}
-				if (n) out.push({ rgb: [rgb[0] / n, rgb[1] / n, rgb[2] / n], dist: hit.s, inside });
-			}
-		}
-		return out;
-	}
-
-	// The first ground point on a ray: the map heights, and the outside heights off the map. Steps grow with the distance (2 %).
-	private groundHit(r: THREE.Ray, f: OutsideField): { x: number; y: number; h: number; s: number } | null {
-		const [o, d] = [r.origin, r.direction];
-		const at = (s: number) => {
-			const x = o.x + d.x * s;
-			const y = -(o.z + d.z * s);
-			const h = this.heightAt(x, y) ?? f.heightAt(x, y);
-			return { x, y, h, above: o.y + d.y * s - h };
-		};
-		const max = this.view.far;
-		let prev = 0;
-		for (let s = 1; s < max; s += Math.max(4, s * 0.02)) {
-			if (at(s).above > 0) {
-				prev = s;
-				continue;
-			}
-			let [lo, hi] = [prev, s];
-			for (let i = 0; i < 12; i++) {
-				const mid = (lo + hi) / 2;
-				if (at(mid).above > 0) lo = mid;
-				else hi = mid;
-			}
-			const p = at(hi);
-			return { x: p.x, y: p.y, h: p.h, s: hi };
-		}
-		return null;
-	}
-
 	private resize() {
-		let [w, h, ratio] = [this.canvas.clientWidth, this.canvas.clientHeight, window.devicePixelRatio];
+		const [w, h, ratio] = [this.canvas.clientWidth, this.canvas.clientHeight, window.devicePixelRatio];
 		if (!w || !h) return;
 		// The UI size (Settings tab) changes the pixel ratio of the window, and the view size in CSS pixels with it.
 		if (this.renderer.getPixelRatio() !== ratio) this.renderer.setPixelRatio(ratio);
@@ -1826,8 +1242,15 @@ export class Viewer {
 			e.preventDefault();
 			// Windows sends the wheel to an inactive window below the mouse ("Scroll inactive windows"). Only the active window changes the speed.
 			if (!document.hasFocus()) return;
+			if (e.ctrlKey && this.onBrushSize?.(e.deltaY < 0)) return;
 			if (this.ortho) {
-				this.orthoHalf = Math.max(10, Math.min(20000, this.orthoHalf * (e.deltaY < 0 ? 0.8 : 1.25)));
+				const half = Math.max(10, Math.min(20000, this.orthoHalf * (e.deltaY < 0 ? 0.8 : 1.25)));
+				// The ground point under the mouse stays under the mouse.
+				const b = c.getBoundingClientRect();
+				const [f, r] = this.flatAxes();
+				const m = (2 * (this.orthoHalf - half)) / Math.max(1, b.height);
+				this.camera.position.addScaledVector(r, (e.clientX - b.left - b.width / 2) * m).addScaledVector(f, -(e.clientY - b.top - b.height / 2) * m);
+				this.orthoHalf = half;
 				this.orthoProjection();
 				return;
 			}
@@ -1843,7 +1266,6 @@ export class Viewer {
 		if (limit && now - this.last < 1000 / limit - 2) return;
 		const dt = Math.min(0.1, (now - this.last) / 1000);
 		this.last = now;
-		if (this.paused) return;
 		this.move(dt);
 		waterUniforms.uTime.value = now / 1000;
 		windUniforms.uWindTime.value = now / 1000;
@@ -1862,11 +1284,7 @@ export class Viewer {
 		this.renderReflection();
 		// The ambient occlusion works with the perspective camera only.
 		this.post.render(this.ortho ? { ...this.env, ao: false } : this.env, this.view);
-		if (this.sampleWait) {
-			const done = this.sampleWait;
-			this.sampleWait = undefined;
-			done(this.readSamples(this.sampleBand));
-		}
+		this.offMap.frame();
 		if (this.mouse) this.onCursor?.((this.lastCursor = this.pick(this.mouse)));
 		this.onFrame?.();
 		this.frames++;
@@ -1953,6 +1371,17 @@ export class Viewer {
 		this.redraw();
 	}
 
+	// Show an area (local meters x0, y0, x1, y1) in the map from above.
+	showArea(a: number[]) {
+		if (!this.mapFrom) this.toggleMap();
+		this.camera.position.x = (a[0] + a[2]) / 2;
+		this.camera.position.z = -(a[1] + a[3]) / 2;
+		this.orthoHalf = Math.max(a[3] - a[1], (a[2] - a[0]) / this.camera.aspect) / 2 / 0.9;
+		this.orthoProjection();
+	}
+
+	// Ctrl+wheel: make the active brush larger or smaller. False: no brush is active, and the wheel changes the camera.
+	onBrushSize?: (larger: boolean) => boolean;
 	// Called when the map opens or closes.
 	onMap?: () => void;
 
@@ -1976,7 +1405,7 @@ export class Viewer {
 		this.orthoProjection();
 	}
 
-	// Camera position (local meters) and heading (radians, 0 is north, counterclockwise), for the marker of the 2D view.
+	// Camera position (local meters) and heading (radians, 0 is north, counterclockwise), for the parts of the view that follow the camera.
 	pose(): { x: number; y: number; yaw: number } {
 		return { x: this.camera.position.x, y: -this.camera.position.z, yaw: this.yaw };
 	}
@@ -2005,7 +1434,6 @@ export class Viewer {
 		this.look.set(0, 0);
 		this.redraw();
 	}
-
 
 	// Camera smoothing: the velocity follows the keys, and the mouse look not applied yet. A higher rate is less smooth.
 	private vel = new THREE.Vector3();

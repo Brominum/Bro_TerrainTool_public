@@ -13,6 +13,7 @@ import type { MaskView } from "./maskview";
 import type { ShapeEditor } from "./shapeview";
 import { newPower, polePlaces, POWER_SETS, spans } from "./powerline";
 import { curve, newSpline, PRESETS, prop, roadId, shpPoints, type Shape, type ShapeKind } from "./shapes";
+import type { Say } from "./messages";
 
 const KIND_SHP: Record<ShapeKind, ShpKind> = { line: "line", polygon: "polygon", point: "point" };
 
@@ -28,7 +29,7 @@ interface Props {
 	// The model in the preview of the model panel.
 	shown?: string;
 	recipe: { current: () => Recipe };
-	onError: (e: string) => void;
+	onError: Say;
 	onBusy: (label: string) => void;
 	// The mask changed (for the 3D overlay).
 }
@@ -98,7 +99,7 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 		try {
 			await f();
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		} finally {
 			onBusy("");
 			redraw();
@@ -154,12 +155,11 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 		});
 	const terrainAction = () =>
 		job("Changing the terrain", async () => {
-			const base = hb.base();
 			const t = act.flatten.trim() === "" ? null : Number(act.flatten);
 			// Lines: all selected lines (list selection and the selected shape), as one undo step.
 			const lines = se.selectedShapes().filter((x) => x.kind === "line" && x.points.length > 1).map(pts);
 			const r = s!.kind === "polygon" ? await heightFlattenPolygon(pts(s!), t, act.feather) : await heightRoad(lines, act.range * 2, act.feather, act.smooth, act.slope / 100, act.tilt / 100);
-			if (r) await hb.finish(r, base);
+			if (r) await hb.finish(r);
 		});
 	const scatter = () =>
 		job("Filling", async () => {
@@ -401,7 +401,7 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 							{/* The mask layer and the paint command in one row. The layer is the paint color of the Paint tab: a change here changes it there too. */}
 							<div className="split-btn">
 								{mask && <span className="swatch" style={{ background: `rgb(${mask.colors[mv.color].join(",")})` }} />}
-								<select disabled={!mask} value={mask ? mv.color : ""} onChange={(e) => ((mv.color = Number(e.target.value)), mv.redraw(), redraw())} title="The mask layer to paint. It is the same as the selected layer of the Paint tab.">
+								<select disabled={!mask} value={mask ? mv.color : ""} onChange={(e) => ((mv.color = Number(e.target.value)), redraw())} title="The mask layer to paint. It is the same as the selected layer of the Paint tab.">
 									{!mask && <option value="">No mask</option>}
 									{mask?.names.map((n, i) => <option key={i} value={i}>{n}</option>)}
 								</select>
@@ -432,14 +432,14 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 }
 
 // The SHP files and RoadsLib.cfg of the Shapes tab (the buttons are in the ribbon). `done` makes the panels draw again.
-export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onError: (e: string) => void, onBusy: (label: string) => void, done: () => void) {
+export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onError: Say, onBusy: (label: string) => void, done: () => void) {
 	const job = async (label: string, f: () => Promise<void>) => {
 		onBusy(label);
 		onError("");
 		try {
 			await f();
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		} finally {
 			onBusy("");
 			se.onChange?.();
@@ -464,7 +464,7 @@ export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onErro
 				await shpWrite(`${dir}\\${name}.shp`, KIND_SHP[kind], shapes);
 				written.push(`${name}.shp (${list.length})`);
 			}
-			onError(written.length ? `Written: ${written.join(", ")}` : "No shapes to write.");
+			onError(written.length ? `Written: ${written.join(", ")}` : "No shapes to write.", written.length ? "result" : "warning");
 		});
 	const importShp = () =>
 		job("Reading SHP", async () => {

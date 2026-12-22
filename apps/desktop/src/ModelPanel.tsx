@@ -208,8 +208,12 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 		// A plain click starts the placement (as in 3DEN). Ctrl and Shift select more models.
 		if (!e.ctrlKey && !e.shiftKey && !e.metaKey) onPlace(key);
 	};
+	const lastShow = useRef("");
 	const show = async (key: string) => {
+		lastShow.current = key;
 		const m = await previewLib.current.model(key);
+		// A slow model of an earlier click.
+		if (lastShow.current !== key) return;
 		setModel(m);
 		setClosed(false);
 		onShow?.(key);

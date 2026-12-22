@@ -10,6 +10,7 @@ import { bandSides, defaultDims, landing, runwayLine, runwayRing, type AirportDi
 import { addLocs, editAirport, editLoc, removeLocs, uniqueClass, type Airport, type Loc, type MapConfig } from "./mapconfig";
 import type { Viewer } from "./viewer";
 import { is } from "./keys";
+import type { Say } from "./messages";
 
 export type ConfigTool = "select" | "name" | "runway" | "taxiIn" | "taxiOff";
 export type ConfigSel = { kind: "name"; cls: string } | { kind: "airport"; key: string; part: "pos" | "dir" | "in" | "off"; i: number } | null;
@@ -82,7 +83,7 @@ export class ConfigView {
 	// A change of the sizes. `join`: one undo step with the config edit before it.
 	onDims?: (key: string, d: AirportDims, label: string, join: boolean) => void;
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private group = new THREE.Group();
 	private labels: HTMLDivElement;
 	private labelEls: { el: HTMLDivElement; p: number[]; lift: number }[] = [];
@@ -135,7 +136,7 @@ export class ConfigView {
 		this.tool = this.tool === t ? "select" : t;
 		this.runwayStart = undefined;
 		if ((this.tool === "taxiIn" || this.tool === "taxiOff") && this.selAirport() === undefined) {
-			this.onError?.("Select an airport first (in the list, or click its touchdown point).");
+			this.onError?.("Select an airport first (in the list, or click its touchdown point).", "warning");
 			this.tool = "select";
 		}
 		this.draw();
@@ -258,7 +259,7 @@ export class ConfigView {
 			const [dx, dy] = [p[0] - s[0], p[1] - s[1]];
 			const len = Math.hypot(dx, dy);
 			this.runwayStart = undefined;
-			if (len < 5) return this.onError?.("Click a point down the runway, more than 5 m from the touchdown point.");
+			if (len < 5) return this.onError?.("Click a point down the runway, more than 5 m from the touchdown point.", "warning");
 			const a = this.selAirport();
 			const slope = a?.dir?.[1] ?? this.slope;
 			const dir = [-dx / len, slope, -dy / len];

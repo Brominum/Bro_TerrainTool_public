@@ -54,10 +54,19 @@ export interface ClutterItem {
 	scaleMax: number;
 }
 
+export interface MaskIds {
+	w: number;
+	h: number;
+	data: Uint8Array;
+	size: number;
+	layers: Uint8Array;
+}
+
 export interface ClutterHost {
 	heightAt(x: number, y: number): number | null;
-	// Layer of each mask texel (255: none), w x h, row 0 is the north row, over the full terrain (size meters).
-	ids(): { w: number; h: number; data: Uint8Array; size: number } | null;
+	// Palette index of each mask texel (255: none), w x h, row 0 is the north row, over the full terrain (size meters), and the ground
+	// detail layer of each index.
+	ids(): MaskIds | null;
 	// True where the game has no clutter (road bands and roadway LODs, see cutter.ts).
 	cut(x: number, y: number): boolean;
 }
@@ -206,7 +215,7 @@ export class Clutter {
 	}
 
 	// Make the instances of the cells of block (i, j).
-	private block(bi: number, bj: number, ids: { w: number; h: number; data: Uint8Array; size: number }): Block {
+	private block(bi: number, bj: number, ids: MaskIds): Block {
 		const temp = new Map<string, number[]>();
 		const box = new THREE.Box3();
 		const m = new THREE.Matrix4();
@@ -221,7 +230,7 @@ export class Clutter {
 				const py = (j + rand(i, j, 2)) * this.grid;
 				if (px < 0 || py < 0 || px >= ids.size || py >= ids.size) continue;
 				if (this.density < 1 && rand(i, j, 5) >= this.density) continue;
-				const layer = ids.data[Math.floor((1 - py / ids.size) * ids.h) * ids.w + Math.floor((px / ids.size) * ids.w)];
+				const layer = ids.layers[ids.data[Math.floor((1 - py / ids.size) * ids.h) * ids.w + Math.floor((px / ids.size) * ids.w)]];
 				const items = this.layers[layer];
 				if (!items?.length || this.host.cut(px, py)) continue;
 				let r = rand(i, j, 0);

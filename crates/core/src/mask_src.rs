@@ -431,7 +431,7 @@ mod tests {
 	#[test]
 	fn rows_give_the_same_mask_as_the_file_import() {
 		let s = src();
-		let (m, inexact, _) = crate::mask::Mask::import_rows(s.rows(), &cfg(), None).unwrap();
+		let (m, inexact) = crate::mask::Mask::import_rows(s.rows(), &cfg()).unwrap();
 		assert_eq!(inexact, 3);
 		assert_eq!(m.get(0, 0), 0);
 		assert_eq!(m.get(9, 0), 1);

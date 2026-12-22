@@ -9,6 +9,7 @@ import { importShpFiles, shapeFiles } from "./ShapesPanel";
 import type { ShapeEditor } from "./shapeview";
 import { Group, NumInput, RBtn, SBtn, Stack } from "./ui";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
 export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist, setClearDist, setError, setBusy, redraw, focus }: {
 	se: ShapeEditor;
@@ -21,7 +22,7 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 	terrain?: Terrain;
 	clearDist: number;
 	setClearDist: (v: number) => void;
-	setError: (e: string) => void;
+	setError: Say;
 	setBusy: (label: string) => void;
 	redraw: () => void;
 	focus: () => void;
@@ -32,7 +33,7 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 	// Simplify: the smallest turn (degrees) that a point needs to stay.
 	const [simp, setSimp] = useToolState("shapes.simplify", { angle: 5 });
 	const nsel = se.selectedShapes().filter((x) => x.kind !== "point").length;
-	const doSimplify = () => se.simplify(simp.angle).then((r) => setError(r.points ? `${r.points} point(s) removed from ${r.shapes} shape(s) (${keyText("edit.undo")} gives them back).` : `No point turns less than ${simp.angle}°.`), (e) => setError(String(e)));
+	const doSimplify = () => se.simplify(simp.angle).then((r) => setError(r.points ? `${r.points} point(s) removed from ${r.shapes} shape(s) (${keyText("edit.undo")} gives them back).` : `No point turns less than ${simp.angle}°.`, r.points ? "result" : "warning"), (e) => setError(String(e), "error"));
 	// Least-cost path: the selected line to route through its points.
 	const routeTarget = se.shape(se.selected);
 	const canRoute = routeTarget?.kind === "line" && routeTarget.points.length >= 2 && !se.locked.has(routeTarget.group) && !se.hidden.has(routeTarget.group);
@@ -46,7 +47,7 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 		redraw();
 		focus();
 	};
-	const routeLine = () => routeTarget && pt?.routeLine(routeTarget).then(redraw, (e) => setError(String(e)));
+	const routeLine = () => routeTarget && pt?.routeLine(routeTarget).then(redraw, (e) => setError(String(e), "error"));
 	// Join ends: the properties that are not the same, and the value to keep for each (open dialog), or null.
 	const [join, setJoin] = useState<{ list: { key: string; a?: string; b?: string }[]; pick: Record<string, string | undefined> } | null>(null);
 	const pair = se.joinPair();
@@ -55,7 +56,7 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 	const npts = se.pointCount();
 	const doJoin = (pick: Record<string, string | undefined>) => {
 		setJoin(null);
-		se.joinEnds(pick).then(() => (setError(`The two lines are now one line (${keyText("edit.undo")} gives them back).`), redraw()), (e) => setError(String(e)));
+		se.joinEnds(pick).then(() => (setError(`The two lines are now one line (${keyText("edit.undo")} gives them back).`), redraw()), (e) => setError(String(e), "error"));
 	};
 	const startJoin = () => {
 		const list = se.joinConflicts();
@@ -71,11 +72,11 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 			const { notes } = await importShpFiles(se, terrain, [f], true);
 			const group = f.split(/[\\/]/).pop()!.replace(/\.shp$/i, "");
 			const n = se.shapes.filter((x) => !x.deleted && x.group === group && x.kind === "polygon").length;
-			if (!n) return setError(`${group}.shp has no polygons.`);
+			if (!n) return setError(`${group}.shp has no polygons.`, "warning");
 			onFoot(group);
 			setError(`${n} footprints imported into the group "${group}" (${notes.join("; ")}). The preview shows the buildings: set the models and the fit in the property panel, then Commit.`);
 		} catch (e) {
-			setError(String(e));
+			setError(String(e), "error");
 		}
 		redraw();
 	};
@@ -111,9 +112,9 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 			</Group>
 			<Group label="Roads">
 				<RBtn icon="git-merge-line" label="Join ends" disabled={typeof pair === "string"} onClick={startJoin} title={typeof pair === "string" ? pair : "Make one line of the two lines: the two end points go to their middle point. If the properties (for example ID or ORDER) are not the same, the tool asks which values to keep."} />
-				<RBtn icon="scissors-cut-line" label="Split" disabled={typeof split === "string"} onClick={() => se.splitAt().then((id) => setError(id === null ? `The closed line is now open at the point (${keyText("edit.undo")} gives it back).` : `The line is now two lines (${keyText("edit.undo")} gives back one line).`), (e) => setError(String(e)))} title={typeof split === "string" ? split : "Split the line at the selected point. The two lines both have the point, and the second line gets the same properties. A closed line opens at the point."} />
-				<RBtn icon="scissors-2-line" label="Split off" disabled={!npts} onClick={() => se.splitOff().then((n) => setError(n ? `${n} new line(s). The selected parts are selected (${keyText("edit.undo")} gives back the shapes).` : "No change: select points between the ends of a line, or not all points of a shape."), (e) => setError(String(e)))} title={npts ? `Cut the shapes at the ${npts} selected point(s). Each run of selected points becomes its own line, and each part between the runs too. The parts touch at the cut points. A polygon becomes lines. One undo step. Delete removes the selected points.` : "Ctrl+drag a box in the view to select points (Ctrl+Shift+drag adds). Then cut the shapes at the selected points."} />
-				<RBtn icon="links-line" label="Snap ends" disabled={!se.roadLines().length} onClick={() => se.snapRoadEnds().then((n) => setError(n ? `${n} road end(s) moved to an exact point of the other road (${keyText("edit.undo")} gives them back).` : "No gaps."), (e) => setError(String(e)))} title="Move each road end that is 0.01 to 3 m from another road to an exact point of that road. If that road has no point near, it gets a new point. One undo step." />
+				<RBtn icon="scissors-cut-line" label="Split" disabled={typeof split === "string"} onClick={() => se.splitAt().then((id) => setError(id === null ? `The closed line is now open at the point (${keyText("edit.undo")} gives it back).` : `The line is now two lines (${keyText("edit.undo")} gives back one line).`), (e) => setError(String(e), "error"))} title={typeof split === "string" ? split : "Split the line at the selected point. The two lines both have the point, and the second line gets the same properties. A closed line opens at the point."} />
+				<RBtn icon="scissors-2-line" label="Split off" disabled={!npts} onClick={() => se.splitOff().then((n) => setError(n ? `${n} new line(s). The selected parts are selected (${keyText("edit.undo")} gives back the shapes).` : "No change: select points between the ends of a line, or not all points of a shape."), (e) => setError(String(e), "error"))} title={npts ? `Cut the shapes at the ${npts} selected point(s). Each run of selected points becomes its own line, and each part between the runs too. The parts touch at the cut points. A polygon becomes lines. One undo step. Delete removes the selected points.` : "Ctrl+drag a box in the view to select points (Ctrl+Shift+drag adds). Then cut the shapes at the selected points."} />
+				<RBtn icon="links-line" label="Snap ends" disabled={!se.roadLines().length} onClick={() => se.snapRoadEnds().then((n) => setError(n ? `${n} road end(s) moved to an exact point of the other road (${keyText("edit.undo")} gives them back).` : "No gaps."), (e) => setError(String(e), "error"))} title="Move each road end that is 0.01 to 3 m from another road to an exact point of that road. If that road has no point near, it gets a new point. One undo step." />
 			</Group>
 			<Group label="Simplify">
 				<RBtn icon="pencil-ruler-2-line" label="Simplify" disabled={!nsel && !npts} onClick={doSimplify} title={npts ? `Remove the selected points (${npts}) where the line turns less than the angle. One undo step.` : "Remove the points of the selected lines and polygons where the line turns less than the angle (the smallest turn first). The ends of a line stay. With selected points (Ctrl+drag), only those points can go. One undo step."} />

@@ -29,7 +29,7 @@ To build the tool:
 
 ## License & Disclaimers
 
-This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for the full license text and [NOTICE](NOTICE) for additional Section 7 terms.
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for the full license text.
 
 ### Arma 3 EULA & Non-Affiliation Disclaimer
 * **No Affiliation:** `Bro_TerrainTool` is an independent community tool and is not affiliated with, endorsed by, or supported by Bohemia Interactive a.s. "Arma 3" is a trademark of Bohemia Interactive a.s.

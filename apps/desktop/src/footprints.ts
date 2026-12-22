@@ -3,6 +3,7 @@
 // A footprint becomes its smallest turned rectangle. A long footprint (a row of houses in one polygon) can become 2 or more parts
 // along its long side. The model turns with its long side along the long side of the part, and its front to the nearest road.
 // The large footprints come first. A building must not overlap (visual LOD outline) a building that is there or a new building.
+// With `gap`, a new building moves away from the buildings near it (see nudge).
 import type { BuildingInfo } from "./data";
 import { toWorld, overlap, type Placement } from "./buildings";
 import { weighted, type Weighted } from "./settlement";
@@ -20,7 +21,16 @@ export interface FootSettings {
 	fallback?: boolean;
 	// Pick by weight only: each footprint gets a weighted random model of the list, the size is not compared (no division).
 	byWeight?: boolean;
+	// Turn each building freely, so that its Y- side (Blender; model -z) points at the nearest road. The footprint angle is not used.
+	faceRoad?: boolean;
+	// A random turn of each building (degrees, plus or minus).
+	turn?: number;
+	// The smallest distance between two buildings (meters).
+	gap?: number;
 }
+
+// With faceRoad, a road can be farther than `reach`, up to this distance (meters).
+const FACE_REACH = 500;
 
 // A turned rectangle: the center, the unit vector of the long side, the length (long side) and the width.
 export interface Rect {
@@ -36,7 +46,7 @@ export interface FootPlan {
 	missed: number[][][];
 	// The footprints with a random model (no model in the tolerance, with the fallback).
 	poor: number[][][];
-	// The parts where each model of the list overlaps a building (one that is there, or a new one).
+	// The parts where each model of the list overlaps a building (one that is there, or a new one), or without space for the gap.
 	skipped: number;
 }
 
@@ -231,7 +241,8 @@ export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], 
 		const any = poor || s.byWeight;
 		for (const p of any ? [r] : best.rects) {
 			let pool = any ? list : fits(list, p, s.tolerance).list;
-			const road = nearRoad(roads, p.c, s.reach);
+			const road = nearRoad(roads, p.c, s.reach) ?? (s.faceRoad ? nearRoad(roads, p.c, FACE_REACH) : null);
+			const [dx, dy] = road ? [road[0] - p.c[0], road[1] - p.c[1]] : [0, 0];
 			let found: { pl: Placement; ring: number[][] } | undefined;
 			// A model that overlaps a building: try an other model of the list, so that a dense area gets a smaller model, not none.
 			while (!found && pool.length) {
@@ -248,7 +259,18 @@ export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], 
 					};
 					pl = options.reduce((a, b) => (score(b) > score(a) + 1e-9 ? b : a));
 				}
-				const ring = outlineOf(pick.info).map((q) => toWorld(q, [pl.x, pl.y], pl.yaw));
+				const face = !!s.faceRoad && Math.hypot(dx, dy) > 1e-6;
+				const turn = s.turn ? (rnd() * 2 - 1) * s.turn : 0;
+				if (face || turn) pl = placeAt(pick.model, face ? { ...pick.info, front: 180 } : pick.info, p.c, ((face ? Math.atan2(-dx, -dy) * deg : pl.yaw) + turn + 360) % 360);
+				let ring = outlineOf(pick.info).map((q) => toWorld(q, [pl.x, pl.y], pl.yaw));
+				if (s.gap) {
+					const d = nudge(ring, there, s.gap);
+					if (!d) continue;
+					const move = (q: number[]) => [q[0] + d[0], q[1] + d[1]];
+					ring = ring.map(move);
+					found = { pl: { ...pl, x: pl.x + d[0], y: pl.y + d[1], ring: pl.ring.map(move), tip: pl.tip.map(move) }, ring };
+					continue;
+				}
 				// Shrunk by 0.5 m, so that a touch at an edge is not a hit.
 				const small = shrink(ring, 0.5);
 				if (![...there.near(boxOf(small))].some((e) => overlap(e, small))) found = { pl, ring };
@@ -262,6 +284,58 @@ export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], 
 		}
 	}
 	return out;
+}
+
+// The distance between two convex rings along the best side normal (negative: they overlap), and that normal (from a to b). Stops at
+// the first normal with `gap` or more. Plain loops: a dense town calls this many thousand times for each preview.
+function apart(a: number[][], b: number[][], gap: number): { d: number; n: number[] } {
+	let best = { d: -Infinity, n: [1, 0] };
+	for (const r of [a, b])
+		for (let i = 0; i < r.length; i++) {
+			const [p, q] = [r[i], r[(i + 1) % r.length]];
+			const l = Math.hypot(q[0] - p[0], q[1] - p[1]);
+			if (l < 1e-9) continue;
+			const nx = (q[1] - p[1]) / l;
+			const ny = (p[0] - q[0]) / l;
+			let [a0, a1, b0, b1] = [Infinity, -Infinity, Infinity, -Infinity];
+			for (const v of a) {
+				const t = v[0] * nx + v[1] * ny;
+				if (t < a0) a0 = t;
+				if (t > a1) a1 = t;
+			}
+			for (const v of b) {
+				const t = v[0] * nx + v[1] * ny;
+				if (t < b0) b0 = t;
+				if (t > b1) b1 = t;
+			}
+			const d = Math.max(b0 - a1, a0 - b1);
+			if (d > best.d) best = b0 - a1 >= a0 - b1 ? { d, n: [nx, ny] } : { d, n: [-nx, -ny] };
+			if (d >= gap) return best;
+		}
+	return best;
+}
+
+// The shift that gives the ring `gap` meters to each ring in `there`, or null when it needs more than 2 times the gap. The limit
+// keeps a building near its footprint: in a row of houses that touch, some houses then go away, and the row keeps its length.
+export function nudge(ring: number[][], there: Grid<number[][]>, gap: number): number[] | null {
+	const at = [0, 0];
+	for (let k = 0; k < 20; k++) {
+		const now = ring.map((q) => [q[0] + at[0], q[1] + at[1]]);
+		const [x0, y0, x1, y1] = boxOf(now);
+		const box = [x0 - gap, y0 - gap, x1 + gap, y1 + gap];
+		let near = { d: gap, n: [0, 0] };
+		for (const e of there.near(box)) {
+			const o = boxOf(e);
+			if (o[0] >= box[2] || o[2] <= box[0] || o[1] >= box[3] || o[3] <= box[1]) continue;
+			const s = apart(now, e, gap);
+			if (s.d < near.d - 1e-6) near = s;
+		}
+		if (near.d >= gap) return at;
+		at[0] -= near.n[0] * (gap - near.d);
+		at[1] -= near.n[1] * (gap - near.d);
+		if (Math.hypot(at[0], at[1]) > 2 * gap + 1e-6) return null;
+	}
+	return null;
 }
 
 // A convex ring made smaller by `m` meters toward its center (at most to the center).

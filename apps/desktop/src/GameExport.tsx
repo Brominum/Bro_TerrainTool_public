@@ -1,11 +1,13 @@
 // Export for the game (M9): the satellite and mask tiles, the tile RVMAT files, the editable WRP (heights, layer materials, the objects
 // of the shown layers), and roads.shp. The settings come from the TB project when one is open, and the project file keeps them.
-import { open } from "@tauri-apps/plugin-dialog";
-import { useEffect, useRef, useState } from "react";
-import { gameExport, layersPaa, satoutPreview, maskTileCheck, maskTileFix, readBytes, shpWrite, writeBytes, type GameReport, type Project, type Rect, type Terrain, type TileCheck, type TileLayers } from "./data";
+import { ask, open } from "@tauri-apps/plugin-dialog";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { gameExport, layersPaa, moveFiles, satoutPreview, maskTileCheck, maskTileFix, readBytes, shpWrite, writeBytes, type GameReport, type Project, type Rect, type Terrain, type TileCheck, type TileLayers } from "./data";
+import type { TileGridData } from "./tilegrid";
 import type { ObjectStore } from "./store";
 import { roadId, shpPoints, type Shape } from "./shapes";
 import { keyText } from "./keys";
+import { nameOf } from "./mapfiles";
 
 // The WRP, the layers folder, and the roads folder come from the map files (Map tab, see mapfiles.ts), not from these settings.
 export interface GameSettings {
@@ -107,9 +109,9 @@ export function objectBytes(st: ObjectStore, ids: number[]): Uint8Array {
 export const roadShapes = (shapes: Shape[], xll: number, yll: number) =>
 	shapes.filter((s) => !s.deleted && s.kind === "line" && s.points.length > 1 && roadId(s) !== undefined).map((s) => ({ parts: [shpPoints(s, xll, yll)], props: s.props }));
 
-// The tile check uses the 2D painter: it shows the tiles (see MaskView.tileGrid), goes to one tile, and takes the mask changes (undo, 3D view).
+// The tile check uses the view of the Paint tab: it shows the tiles (see TileGrid), goes to one tile, and takes the mask changes (undo).
 export interface TileView {
-	setGrid: (g: { tiles: TileLayers[]; focus?: [number, number] } | null) => void;
+	setGrid: (g: TileGridData) => void;
 	show: (t: TileLayers, all: TileLayers[]) => void;
 	changed: (r: Rect) => void;
 }
@@ -127,6 +129,11 @@ export interface ExportPaths {
 	satout: string;
 }
 
+export interface ExportResult {
+	ok: boolean;
+	lines: string[];
+}
+
 interface Props {
 	settings: GameSettings;
 	paths: ExportPaths;
@@ -137,15 +144,23 @@ interface Props {
 	layersCfg: string | null;
 	searchRoots: string[];
 	mask?: { width: number; height: number };
-	hasSat: boolean;
+	// The satellite image (its size), undefined without one.
+	sat?: { width: number; height: number };
 	// Map frame of the TB project (x min, y min, x max, y max, TB coordinates).
 	frame?: number[];
 	tileView: TileView;
+	// The change count of the objects (Editor.version).
+	version: number;
+	// The job that runs, and the result of the last export. The app keeps them, because the page goes when the tab changes.
+	busy: string;
+	onBusy: (label: string) => void;
+	result: ExportResult | null;
+	setResult: (r: ExportResult | null) => void;
+	// The folder for the tile files that the map does not use any more (null: the project has no file yet).
+	trash: string | null;
 }
 
-export function GameExport({ settings: s, paths, onChange, store, shapes, terrain, layersCfg, searchRoots, mask, hasSat, frame, tileView }: Props) {
-	const [busy, setBusy] = useState(false);
-	const [result, setResult] = useState<{ ok: boolean; lines: string[] } | null>(null);
+export function GameExport({ settings: s, paths, onChange, store, shapes, terrain, layersCfg, searchRoots, mask, sat, frame, tileView, version, busy, onBusy, result, setResult, trash }: Props) {
 	// Tile check: the layers of each tile, and for each tile with too many layers, the layers to replace (the fewest pixels first checked).
 	const [check, setCheck] = useState<TileCheck | null>(null);
 	const [drop, setDrop] = useState<Record<string, number[]>>({});
@@ -153,7 +168,10 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 	const [note, setNote] = useState("");
 	const set = (c: Partial<GameSettings>) => onChange({ ...s, ...c });
 	const size = terrain ? terrain.ncols * terrain.cell : 0;
-	const mpp = mask && size ? size / mask.width : 0;
+	const hasSat = !!sat;
+	// The tiles have the pixel size of the satellite image: the export scales a mask of another size to it.
+	const px = mask ? (sat ?? mask).width : 0;
+	const mpp = px && size ? size / px : 0;
 	const border = s.satoutBorder && s.satellite && hasSat && !!paths.satout;
 	// The preview of the satout border: made again 0.3 s after the last change of the fade.
 	const preview = useRef<HTMLCanvasElement>(null);
@@ -173,11 +191,14 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 	}, [border, mpp, paths.satout, s.satoutFade]);
 	const cellPx = mpp ? Math.round((s.layerSize / mpp) * 1e6) / 1e6 : 0;
 	// The lowest overlap of each tile size. Null: no overlap fits.
-	const low = (t: number) => (mask && Number.isInteger(cellPx) ? lowestOverlap(mask.width, t, cellPx) : null);
+	const low = (t: number) => (mask && Number.isInteger(cellPx) ? lowestOverlap(px, t, cellPx) : null);
 	const tile = s.tilePx;
 	const overlap = s.autoOverlap ? low(tile) : s.overlapPx;
 	const tileSizes = [...new Set([...TILE_SIZES, tile])].sort((x, y) => y - x);
-	const { ids, outside } = exportIds(store, size, terrain ? terrain.nrows * terrain.cell : 0);
+	const height = terrain ? terrain.nrows * terrain.cell : 0;
+	// On a large map this takes some time, so only after a change of the objects or the layers.
+	const layers = store.layers.map((l) => (l.visible && !l.deleted ? 1 : 0)).join("");
+	const { ids, outside } = useMemo(() => exportIds(store, size, height), [store, version, layers, size, height]);
 	const skip = new Set(outside);
 	const tb = (id: number) => `${store.models[store.model[id]]} (${store.layers[store.layer[id]].name}) at ${(store.t[id * 12 + 9] + (terrain?.xll ?? 0)).toFixed(1)}, ${(store.t[id * 12 + 11] + (terrain?.yll ?? 0)).toFixed(1)}`;
 	// TB places the WRP at the corner of its map frame. A heightmap with another corner moves the map against the TB coordinates.
@@ -185,7 +206,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 	// The game reads roads.shp in TB coordinates: x + 200000, y + 0 (the TB map frame). Verified with the user's working roads.shp of
 	// bro_laguna (x 200680 to 220473). The export without the offset (map coordinates) gave roads that did not work.
 	const roads = roadShapes(shapes, 200000, 0);
-	const missing = [!terrain && "a heightmap", !mask && "a mask", !layersCfg && "the layers.cfg of the mask", !paths.wrp && "the WRP file (Map tab)", !paths.layersDir && "the layers folder (Map tab)", s.roads && roads.length && !paths.roadsDir && "the roads folder (Map tab)", mask && s.autoOverlap && overlap === null && `a tile size with an overlap that fits (the texture layer cell of ${+cellPx.toFixed(3)} px must divide the mask of ${mask.width} px)`].filter(Boolean);
+	const missing = [!terrain && "a heightmap", terrain && terrain.ncols !== terrain.nrows && `a square heightmap (it is ${terrain.ncols} x ${terrain.nrows} cells)`, !mask && "a mask", !layersCfg && "the layers.cfg of the mask", !paths.wrp && "the WRP file (Map tab)", !paths.layersDir && "the layers folder (Map tab)", s.roads && roads.length && !paths.roadsDir && "the roads folder (Map tab)", mask && s.autoOverlap && overlap === null && `a tile size with an overlap that fits (the texture layer cell of ${+cellPx.toFixed(3)} px must divide the mask of ${mask.width} px)`].filter(Boolean);
 	const tooMany = (t: TileLayers) => t.layers.length > 6;
 	const bad = check?.tiles.filter(tooMany) ?? [];
 	const canCheck = !!mask && !!layersCfg && overlap !== null && tile > overlap;
@@ -197,19 +218,19 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 		return c;
 	};
 	const checkTiles = async () => {
-		setBusy(true);
+		onBusy("Counting the layers of the tiles");
 		setNote("");
 		try {
 			await runCheck();
 		} catch (e) {
 			setNote(String(e));
 		} finally {
-			setBusy(false);
+			onBusy("");
 		}
 	};
 	// One tile with the checked layers, or all tiles (null) with the layers that have the fewest pixels.
 	const fix = async (t: TileLayers | null) => {
-		setBusy(true);
+		onBusy("Changing the mask");
 		setNote("");
 		try {
 			const r = await maskTileFix(tile, overlap!, layersCfg!, t && [t.tx, t.ty], t && drop[tileName(t)]);
@@ -220,7 +241,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 		} catch (e) {
 			setNote(String(e));
 		} finally {
-			setBusy(false);
+			onBusy("");
 		}
 	};
 	const showGrid = (on: boolean) => {
@@ -232,7 +253,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 		if (typeof p === "string") set({ imageToPaa: p });
 	};
 	const run = async () => {
-		setBusy(true);
+		onBusy("Exporting");
 		setResult(null);
 		try {
 			const r: GameReport = await gameExport(
@@ -252,18 +273,24 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 				await shpWrite(path, "line", roads);
 				lines.push(`${path}: ${roads.length} roads`);
 			}
+			if (r.old.length) {
+				const to = trash && `${trash}\\layers ${new Date().toISOString().slice(0, 19).replace("T", " ").replace(/:/g, ".")}`;
+				const text = `${r.old.length.toLocaleString()} tile files in the layers folder are from an earlier export, and the map does not use them (first: ${nameOf(r.old[0])}).`;
+				if (to && (await ask(`${text}\n\nMove them to ${to}? When they stay, they go into the PBO.`, { title: "Old tile files", kind: "info", okLabel: "Move", cancelLabel: "Keep" }))) lines.push(`${await moveFiles(r.old, to)} old tile files moved to ${to}`);
+				else lines.push(text);
+			}
 			setResult({ ok: true, lines });
 		} catch (e) {
 			setResult({ ok: false, lines: String(e).split("\n") });
 			// Too many layers in some tiles: show them in the tile check.
 			if (String(e).includes("more than 6 layers") && canCheck) await runCheck().catch(() => undefined);
 		} finally {
-			setBusy(false);
+			onBusy("");
 		}
 	};
 	// Convert the tile PNG files of the layers folder to PAA, without an export.
 	const runPaa = async () => {
-		setBusy(true);
+		onBusy("Converting to PAA");
 		setResult(null);
 		try {
 			const r = await layersPaa(s.imageToPaa, paths.layersDir, s.paaForce);
@@ -274,7 +301,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 		} catch (e) {
 			setResult({ ok: false, lines: String(e).split("\n") });
 		} finally {
-			setBusy(false);
+			onBusy("");
 		}
 	};
 	// A path of the map files. Change it on the Map tab.
@@ -311,7 +338,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 				<label title="The lowest overlap (2 px or more) at which each texture layer cell lies inside its tile, for the tile size above. Less overlap gives less edge dilation in the game."><input type="checkbox" checked={s.autoOverlap} onChange={(e) => set({ autoOverlap: e.target.checked })} />Lowest overlap</label>
 				<div className="muted">
 					{size ? `Map ${size} m` : "No heightmap"}
-					{mpp ? `, mask ${mask!.width} px, ${+mpp.toFixed(4)} m/px` : ""}. Objects in shown layers: {ids.length}. Roads: {roads.length}.
+					{mpp ? `, tiles for ${px} px, ${+mpp.toFixed(4)} m/px${mask!.width !== px ? ` (the export scales the mask from ${mask!.width} px, nearest neighbor)` : ""}` : ""}. Objects in shown layers: {ids.length}. Roads: {roads.length}.
 				</div>
 				{corner && <div className="error">The heightmap corner ({terrain!.xll}, {terrain!.yll}) is not the corner of the TB map frame ({frame![0]}, {frame![1]}). TB requires the map frame at 200000, 0. Import the heightmap with that corner.</div>}
 				{outside.length > 0 && (
@@ -341,16 +368,16 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 				<label title="Convert all tile PNG files again, also the files with an up-to-date PAA"><input type="checkbox" checked={s.paaForce} onChange={(e) => set({ paaForce: e.target.checked })} />Convert all again</label>
 				{missing.length > 0 && <div className="muted">Needs: {missing.join(", ")}.</div>}
 				<div className="row">
-					<button disabled={busy || missing.length > 0} onClick={run}>{busy ? "Working…" : "Export"}</button>
-					<button disabled={busy || !paths.layersDir || !s.imageToPaa} onClick={runPaa} title="Convert the tile PNG files of the layers folder to PAA now, without an export">Convert to PAA</button>
+					<button disabled={!!busy || missing.length > 0} onClick={run}>{busy ? "Working…" : "Export"}</button>
+					<button disabled={!!busy || !paths.layersDir || !s.imageToPaa} onClick={runPaa} title="Convert the tile PNG files of the layers folder to PAA now, without an export">Convert to PAA</button>
 				</div>
 				{result && <pre className={result.ok ? "report" : "report error"}>{result.lines.join("\n")}</pre>}
 				<b className="sub">Tile layers</b>
 				<div className="muted">Each mask tile can have 6 layers at most. {tileName({ tx: 1, ty: 4 })} is column 1 from the west and row 4 from the north (the first is 0). The tiles overlap, so a layer in the overlap counts in two tiles. The check uses the tile size and the overlap above.</div>
 				<div className="row wrap">
-					<button disabled={busy || !canCheck} onClick={checkTiles} title="Count the layers of each mask tile">{check ? "Check again" : "Check tiles"}</button>
-					<button disabled={busy || !bad.length} onClick={() => fix(null)} title="In each tile with more than 6 layers, the layers with the fewest pixels get the layer of the nearest other pixel. The check then runs again, because a change in the overlap can add a layer to the next tile. One undo step.">Fix all tiles</button>
-					<label title="Show the outline of each tile in the 2D painter (Paint tab), and the tiles with more than 6 layers in red"><input type="checkbox" checked={grid} onChange={(e) => showGrid(e.target.checked)} />Tiles in the 2D painter</label>
+					<button disabled={!!busy || !canCheck} onClick={checkTiles} title="Count the layers of each mask tile">{check ? "Check again" : "Check tiles"}</button>
+					<button disabled={!!busy || !bad.length} onClick={() => fix(null)} title="In each tile with more than 6 layers, the layers with the fewest pixels get the layer of the nearest other pixel. The check then runs again, because a change in the overlap can add a layer to the next tile. One undo step.">Fix all tiles</button>
+					<label title="Show the outline of each tile in the Paint tab, and the tiles with more than 6 layers in red"><input type="checkbox" checked={grid} onChange={(e) => showGrid(e.target.checked)} />Tiles in the Paint tab</label>
 				</div>
 				{check && <div className="muted">{bad.length ? `${bad.length} of ${check.tiles.length} tiles have more than 6 layers.` : `All ${check.tiles.length} tiles have 6 layers or less.`}</div>}
 				{note && <div className="muted">{note}</div>}
@@ -361,8 +388,8 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 						<div key={k} className="tile-check">
 							<div className="row wrap">
 								<b>{k}: {t.layers.length} layers</b>
-								<button disabled={busy} onClick={() => tileView.show(t, check.tiles)} title="Go to the tile in the 2D painter (Paint tab)">Show</button>
-								<button disabled={busy || !drop[k]?.length} onClick={() => fix(t)} title="The pixels of the checked layers in this tile get the layer of the nearest other pixel. One undo step.">Replace checked</button>
+								<button disabled={!!busy} onClick={() => tileView.show(t, check.tiles)} title="Show the tile from above in the Paint tab">Show</button>
+								<button disabled={!!busy || !drop[k]?.length} onClick={() => fix(t)} title="The pixels of the checked layers in this tile get the layer of the nearest other pixel. One undo step.">Replace checked</button>
 							</div>
 							{t.layers.map(([layer, px]) => (
 								<label key={layer} title="Check the layers to replace in this tile. The layers with the fewest pixels are checked first.">

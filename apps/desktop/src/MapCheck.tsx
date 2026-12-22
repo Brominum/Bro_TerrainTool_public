@@ -5,18 +5,19 @@
 // LandContact group straight up in one undo step. "Move inside" moves the road points outside the map inside the edge in one undo step.
 import { useState } from "react";
 import { useToolState } from "./toolstate";
-import type { Terrain } from "./data";
+import { modelsOtherPath, type Terrain } from "./data";
 import type { Editor } from "./editor";
 import { checkMap, facePoints, ROAD_PAD, type CheckGroup, type Issue } from "./mapchecks";
 import { moveInside, pointsOutside, roadId } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
 import { Icon, NumInput } from "./ui";
 import type { Viewer } from "./viewer";
+import type { Say } from "./messages";
 
 // Rows that show in each group.
 const ROWS = 200;
 
-export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed: Editor; viewer: Viewer; shapes: ShapeEditor | null; terrain?: Terrain; onError: (e: string) => void; onBusy: (label: string) => void }) {
+export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed: Editor; viewer: Viewer; shapes: ShapeEditor | null; terrain?: Terrain; onError: Say; onBusy: (label: string) => void }) {
 	const [tolerance, setTolerance] = useToolState("mapCheck.tolerance", 0.5);
 	// Buried: the part (%) of the face area above the ground that an object can have and still be in the group.
 	const [buriedPct, setBuriedPct] = useState(0);
@@ -25,7 +26,7 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 	// The picked rows of the open group (row numbers), and the last clicked row (for Shift+click).
 	const [picked, setPicked] = useState<{ group: string; rows: Set<number>; last: number } | null>(null);
 	const run = async () => {
-		if (!terrain) return onError("Open a heightmap first.");
+		if (!terrain) return onError("Open a heightmap first.", "warning");
 		onBusy("Checking the map");
 		try {
 			const st = ed.store;
@@ -37,12 +38,15 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 				const g = await ed.facesOf(st.models[m]);
 				return [m, g ? facePoints(g) : undefined] as const;
 			})));
+			const names = used.map((m) => st.models[m]);
+			const other = await modelsOtherPath(names);
 			const g = checkMap(st, {
 				width: terrain.ncols * terrain.cell,
 				height: terrain.nrows * terrain.cell,
 				ground: (x, y) => ed.ground(x, y),
 				offset: (m) => offsets.get(m) ?? [0, 0, 0],
 				failed: new Set(viewer.failed.map((m) => m.name)),
+				otherPath: new Map(names.flatMap((n, i) => (other[i] ? [[n, other[i]!] as const] : []))),
 				tolerance,
 				contact: (m) => contact.has(m),
 				points: (m) => points.get(m),
@@ -52,7 +56,7 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 			setOpen(g.find((x) => x.items.length)?.key ?? null);
 			setPicked(null);
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		} finally {
 			onBusy("");
 		}

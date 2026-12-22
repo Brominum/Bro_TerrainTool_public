@@ -17,10 +17,11 @@ import { footPlan, outlineOf } from "./footprints";
 import { DEFAULT_SETTLE, plan, type FenceModel, type SettlePlan, type SettleRoad, type SettleSettings, type Tier } from "./settlement";
 import { curve, inside, roadId } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
-import type { Change, Fill } from "./store";
+import { NEW, type Change, type Fill } from "./store";
 import { fromText } from "./transform";
 import type { Viewer } from "./viewer";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
 export interface SettleModel {
 	model: string;
@@ -52,7 +53,7 @@ export class SettleTool {
 	editing?: number;
 	private steps = new Map<number, Step>();
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private outline = new THREE.Group();
 	private busy = false;
 
@@ -62,7 +63,7 @@ export class SettleTool {
 			// Footprints: the plan is for all the footprints of the group, a click does not make a plan.
 			if (!this.enabled || e.button !== 0 || this.foot) return;
 			const p = this.viewer.groundAt(e);
-			if (p) this.generate(p).catch((x) => this.onError?.(String(x)));
+			if (p) this.generate(p).catch((x) => this.onError?.(String(x), "error"));
 		});
 	}
 
@@ -89,7 +90,7 @@ export class SettleTool {
 		this.onChange?.();
 		const pts = this.groupPolygons().flat();
 		const c = pts.length ? [pts.reduce((a, q) => a + q[0], 0) / pts.length, pts.reduce((a, q) => a + q[1], 0) / pts.length] : [0, 0];
-		this.generate(c).catch((e) => this.onError?.(String(e)));
+		this.generate(c).catch((e) => this.onError?.(String(e), "error"));
 	}
 
 	// The polygons of the footprint group.
@@ -163,12 +164,12 @@ export class SettleTool {
 			return [{ line: curve(l, 2), width: this.se.roads.get(id)?.width ?? 6, tier: this.tierOf(id) }];
 		});
 		if (foot) {
-			const f = footPlan(this.groupPolygons(), houses, roads.map((r) => r.line), { seed: s.seed, tolerance: s.footTol, split: s.footSplit, reach: 60, fallback: s.footFallback, byWeight: s.footByWeight }, this.existing(p, reach));
+			const f = footPlan(this.groupPolygons(), houses, roads.map((r) => r.line), { seed: s.seed, tolerance: s.footTol, split: s.footSplit, reach: 60, fallback: s.footFallback, byWeight: s.footByWeight, faceRoad: s.footRoad, turn: s.footTurn, gap: s.footGap }, this.existing(p, reach));
 			this.result = { houses: f.houses, yards: [], fences: [], props: [], missed: f.missed, poor: f.poor, skipped: f.skipped };
 		} else this.result = plan(p, s, roads, houses, props, fences, (x, y) => this.viewer.heightAt(x, y), this.existing(p, reach), (id) => this.se.roads.get(id)?.width ?? 6);
 		this.draw();
 		this.onChange?.();
-		if (!this.result.houses.length) this.onError?.(foot ? `No building: the group "${s.footGroup}" has no polygons, or no polygon gets a model in the size tolerance (turn on the random model, or add more building models).` : "No building fits: no road of the selected tiers in the radius (or turn on the connector road), or the ground is too steep or under water.");
+		if (!this.result.houses.length) this.onError?.(foot ? `No building: the group "${s.footGroup}" has no polygons, or no polygon gets a model in the size tolerance (turn on the random model, or add more building models).` : "No building fits: no road of the selected tiers in the radius (or turn on the connector road), or the ground is too steep or under water.", "warning");
 	}
 
 	// The footprints of the buildings that are there (objects whose model has building data) near p, except the edited settlement.
@@ -229,7 +230,7 @@ export class SettleTool {
 		this.settings = { ...DEFAULT_SETTLE, ...saved.settings };
 		this.houses = saved.houses.map((x) => ({ ...x }));
 		this.props = saved.props.map((x) => ({ ...x }));
-		this.generate(saved.point).catch((e) => this.onError?.(String(e)));
+		this.generate(saved.point).catch((e) => this.onError?.(String(e), "error"));
 	}
 
 	// Change the map for the plan (one undo step). Returns a note when an edited settlement left its old terrain and mask changes.
@@ -258,9 +259,8 @@ export class SettleTool {
 			const points = [...r.fences, ...r.props];
 			if (s.clear >= 0) this.clearNear(rings.map((q) => grow(q, s.clear)), points, s.clear + 0.5);
 			if (s.flatten) {
-				const base = this.hb.base();
 				const done = await heightFlattenPolygons(rings.map((q) => grow(q, s.margin)), s.feather);
-				if (done) await this.hb.finish(done, base);
+				if (done) await this.hb.finish(done);
 			}
 			if (r.connector) {
 				const id = st.shapes.reduce((m, x) => Math.max(m, x.id), 0) + 1;
@@ -268,30 +268,28 @@ export class SettleTool {
 					all.push({ id, kind: "line", name: `settlement road ${id}`, group: "roads", points: r.connector!, props: [["ID", String(s.connectId)]], smooth: true, closed: false });
 					return [];
 				});
-				const base = this.hb.base();
 				const width = this.se.roads.get(s.connectId)?.width ?? 6;
 				const done = await heightRoad([curve({ points: r.connector, smooth: true, closed: false, kind: "line" }, 2)], width, s.feather, 15, 0.3, 0.05);
-				if (done) await this.hb.finish(done, base);
+				if (done) await this.hb.finish(done);
 			}
 			// The objects: one fill entry in a new layer.
-			const layer = old && st.layers[old.layer] && !st.layers[old.layer].deleted ? old.layer : st.addLayer(this.foot ? `Buildings ${s.footGroup}` : `Settlement ${st.fills.filter((f) => f.settle).length + 1}`);
-			ed.activeLayer = layer;
+			const added = old && st.layers[old.layer] && !st.layers[old.layer].deleted ? undefined : ed.newLayer(this.foot ? `Buildings ${s.footGroup}` : `Settlement ${st.fills.filter((f) => f.settle).length + 1}`);
+			const layer = added?.layer ?? old!.layer;
+			if (!added) ed.activeLayer = layer;
 			const saved: SettleSaved = { point: p, settings: { ...s }, houses: this.houses.map((x) => ({ ...x })), props: this.props.map((x) => ({ ...x })) };
 			const fill: Fill = { name: st.layers[layer].name, layer, models: [...new Set([...this.houses, ...this.props].map((m) => m.model))], avoid: false, settle: saved, deleted: true };
 			const k = st.fills.push(fill) - 1;
 			const g = (x: number, y: number) => ed.ground(x, y);
 			const changes: Change[] = [];
-			let id = st.newId();
 			const put = async (model: string, v: { x: number; y: number; yaw: number; pitch?: number; roll?: number }) => {
 				const m = st.modelId(model);
 				const off = await ed.offset(m);
-				while (st.alive(id)) id++;
-				changes.push({ id: id++, before: null, after: { model: m, t: fromText({ x: v.x, y: v.y, yaw: v.yaw, pitch: v.pitch ?? 0, roll: v.roll ?? 0, scale: 1, z: 0 }, off, 0, 0, true, g), layer, fill: k } });
+				changes.push({ id: NEW, before: null, after: { model: m, t: fromText({ x: v.x, y: v.y, yaw: v.yaw, pitch: v.pitch ?? 0, roll: v.roll ?? 0, scale: 1, z: 0 }, off, 0, 0, true, g), layer, fill: k } });
 			};
 			for (const h of r.houses) await put(h.model, h);
 			for (const f of r.fences) await put(f.model, f);
 			for (const q of r.props) await put(q.model, q);
-			ed.commit(changes, () => (fill.deleted = !fill.deleted));
+			ed.commit(changes, () => ((fill.deleted = !fill.deleted), added?.flip()));
 			await this.paint(r, s);
 			ed.merge(depth);
 			const top = ed.topStep();

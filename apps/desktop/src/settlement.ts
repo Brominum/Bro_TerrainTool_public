@@ -22,6 +22,11 @@ export interface SettleSettings {
 	footFallback: boolean;
 	// Footprints: a weighted random model of the list for each footprint (the size is not compared).
 	footByWeight: boolean;
+	// Footprints: turn the Y- side of each building to the nearest road, a random turn (degrees, plus or minus), and the smallest
+	// distance between two buildings (meters, 0: no overlap only).
+	footRoad: boolean;
+	footTurn: number;
+	footGap: number;
 	radius: number;
 	seed: number;
 	// The tiers that get buildings.
@@ -71,6 +76,9 @@ export const DEFAULT_SETTLE: SettleSettings = {
 	footSplit: true,
 	footFallback: true,
 	footByWeight: false,
+	footRoad: false,
+	footTurn: 0,
+	footGap: 0,
 	radius: 150,
 	seed: 1,
 	tiers: ["main", "side", "track"],
@@ -140,7 +148,7 @@ export interface SettlePlan {
 	props: Prop[];
 	// The connector road (local meters), when one was made.
 	connector?: number[][];
-	// Footprints: the footprints without a building, the footprints with a random model, and the number of parts without space (each model overlaps a building).
+	// Footprints: the footprints without a building, the footprints with a random model, and the number of parts without space (each model overlaps a building, or no space for the gap).
 	missed?: number[][][];
 	poor?: number[][][];
 	skipped?: number;

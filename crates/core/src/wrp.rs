@@ -40,7 +40,7 @@ pub const HEADER_LEN: usize = 24;
 /// Read an editable WRP (`8WVR`), or a binarized WRP (`OPRW`, see binarized.rs): the type comes from the first 4 bytes.
 pub fn read(b: &[u8]) -> Result<Wrp, String> {
 	if b.starts_with(b"OPRW") {
-		return crate::binarized::reader()?.read_oprw(b);
+		return crate::binarized::read_oprw(b);
 	}
 	if b.len() < HEADER_LEN || &b[0..4] != b"8WVR" {
 		return Err("WRP: the file does not start with 8WVR or OPRW".into());
@@ -189,6 +189,9 @@ impl Wrp {
 		names.dedup();
 		// Material 0 is empty, as in the TB files.
 		names.insert(0, String::new());
+		if names.len() > u16::MAX as usize + 1 {
+			return Err(format!("the map needs {} tile RVMAT files, and a WRP can have {}. Use a larger texture layer size.", names.len() - 1, u16::MAX));
+		}
 		body.material_index = (0..h)
 			.flat_map(|r| (0..w).map(move |c| (r, c)))
 			.map(|(r, c)| names.binary_search(&cells[(h - 1 - r) * w + c]).unwrap() as u16)
@@ -252,6 +255,13 @@ mod tests {
 		assert_eq!(w.write(), bytes);
 		assert_eq!(w.height_range(), (1.0, 4.0));
 		assert_eq!(find_strings(&bytes, &[".p3d"]).len(), 1);
+	}
+	#[test]
+	fn set_materials_stops_above_the_limit_of_the_index() {
+		let mut w = sample();
+		w.layers = (300, 300);
+		let cells: Vec<String> = (0..90000).map(|i| format!("p{i}")).collect();
+		assert!(w.set_materials(&cells).unwrap_err().contains("65535"));
 	}
 	#[test]
 	fn set_materials_flips_rows_to_south_first() {

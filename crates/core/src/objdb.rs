@@ -209,6 +209,13 @@ fn kind(name: &str) -> Option<Kind> {
 	}
 }
 
+/// True when the file is at the game path (with or without `.p3d`) in one of the model folders.
+fn at_game_path(file: &Path, name: &str) -> bool {
+	let want = name.trim_start_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
+	let want = if want.ends_with(".p3d") { want } else { format!("{want}.p3d") };
+	file.to_string_lossy().replace('/', "\\").to_ascii_lowercase().ends_with(&format!("\\{want}"))
+}
+
 /// Game path of a model file: its file path without the drive, in lower case.
 fn file_game_path(file: &Path) -> String {
 	let p = file.to_string_lossy().replace('/', "\\");
@@ -224,14 +231,17 @@ impl Db {
 		let key = stem.strip_suffix(".p3d").or_else(|| stem.strip_suffix(".P3D")).unwrap_or(stem).to_ascii_lowercase();
 		let v = self.models.get(&key)?;
 		if v.len() > 1 && stem.len() < name.len() {
-			let want = name.trim_start_matches(['\\', '/']).replace('/', "\\").to_ascii_lowercase();
-			let want = if want.ends_with(".p3d") { want } else { format!("{want}.p3d") };
-			let tail = format!("\\{want}");
-			if let Some(p) = v.iter().find(|p| p.to_string_lossy().replace('/', "\\").to_ascii_lowercase().ends_with(&tail)) {
+			if let Some(p) = v.iter().find(|p| at_game_path(p, name)) {
 				return Some(p.as_path());
 			}
 		}
 		v.first().map(|p| p.as_path())
+	}
+	/// The game path of the file that `find` gives for the game path `name`, when it is a file with the same name in another folder.
+	/// The 3D view shows that file, but the game does not find it.
+	pub fn other_path(&self, name: &str) -> Option<String> {
+		let p = self.find(name).filter(|_| name.contains(['\\', '/']))?;
+		(!at_game_path(p, name)).then(|| file_game_path(p))
 	}
 	/// Game path of a model (for example `a3\plants_f\tree\t_ficusb2s_f.p3d`): its file path without the drive.
 	/// A name that is already a path (it has a `\`) stays as it is.
@@ -323,6 +333,9 @@ mod tests {
 		// The game path selects one of the duplicates.
 		assert!(db.find("mod\\t_ficus.p3d").unwrap().to_string_lossy().ends_with("t_ficus.P3D"));
 		assert!(db.find("a3\\plants_f\\tree\\T_FICUS").unwrap().to_string_lossy().ends_with("T_Ficus.p3d"));
+		assert_eq!(db.other_path("mod\\house"), None);
+		assert_eq!(db.other_path("HOUSE"), None);
+		assert!(db.other_path("your\\data\\house.p3d").unwrap().ends_with("mod\\house.p3d"));
 		assert!(db.file("MOD/House_CO.paa").is_some());
 		assert!(db.file("other\\house_co.paa").is_none());
 		// A file that no model folder has comes from the work drive.

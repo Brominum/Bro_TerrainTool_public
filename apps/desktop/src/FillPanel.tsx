@@ -1,5 +1,5 @@
 // Object fill panel: the recipe (models and weights), the mask layers, and the rules. Preview shows points, Place makes a fill layer.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useToolState } from "./toolstate";
 import { Icon } from "./ui";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
@@ -9,6 +9,7 @@ import { pickClick } from "./ModelPanel";
 import { Obstacles } from "./obstacles";
 import type { ShapeEditor } from "./shapeview";
 import type { Viewer } from "./viewer";
+import type { Say } from "./messages";
 
 // Largest object count without a question to the user.
 const LIMIT = 2_000_000;
@@ -66,7 +67,7 @@ export interface Recipe {
 	avoidShapes: boolean;
 }
 
-export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, onDone, recipe }: { ed: Editor; se?: ShapeEditor | null; viewer: Viewer; mask?: MaskInfo; shown?: string; picked?: string[]; onError: (e: string) => void; onDone: () => void; recipe?: { current: () => Recipe } }) {
+export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, onDone, recipe }: { ed: Editor; se?: ShapeEditor | null; viewer: Viewer; mask?: MaskInfo; shown?: string; picked?: string[]; onError: Say; onDone: () => void; recipe?: { current: () => Recipe } }) {
 	// The recipe and the rules stay (also in the project file, see toolstate.ts).
 	const [models, setModels] = useToolState<{ name: string; weight: number }[]>("fill.models", []);
 	const [colors, setColors] = useToolState<number[]>("fill.colors", []);
@@ -93,13 +94,17 @@ export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, o
 		setPreview(null);
 		viewer.setPreview(null);
 	};
+	// The preview is for the map at its time: a change of the objects, the terrain, or the mask makes it wrong.
+	useEffect(() => {
+		if (preview) clear();
+	}, [ed.version, ed.store, mask]);
 	const job = async (label: string, f: () => Promise<void>) => {
 		setBusy(label);
 		onError("");
 		try {
 			await f();
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		} finally {
 			setBusy("");
 		}
@@ -123,9 +128,9 @@ export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, o
 			}
 			const st = ed.store;
 			if (target === "current" && !st.layers[ed.activeLayer]) throw "select a layer first";
-			const layer = target === "new" ? st.addLayer(st.newLayerName()) : ed.activeLayer;
-			ed.activeLayer = layer;
-			await ed.applyFill(p.r, { name: `fill ${st.fills.length + 1}`, layer, settings: p.s, models: names(), avoid, avoidShapes });
+			const added = target === "new" ? ed.newLayer(st.newLayerName()) : undefined;
+			const layer = added?.layer ?? ed.activeLayer;
+			await ed.applyFill(p.r, { name: `fill ${st.fills.length + 1}`, layer, settings: p.s, models: names(), avoid, avoidShapes }, added?.flip);
 			clear();
 			onDone();
 		});
@@ -134,7 +139,7 @@ export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, o
 		const path = await save({ defaultPath: "recipe.json", filters: [{ name: "Recipe", extensions: ["json"] }] });
 		if (!path) return;
 		const layers = colors.map((c) => mask?.names[c] ?? "");
-		await writeText(path, JSON.stringify({ models, layers, avoidObjects: avoid, avoidShapes, ...rules }, null, "\t")).catch((e) => onError(String(e)));
+		await writeText(path, JSON.stringify({ models, layers, avoidObjects: avoid, avoidShapes, ...rules }, null, "\t")).catch((e) => onError(String(e), "error"));
 	};
 	const loadRecipe = async () => {
 		const path = await open({ multiple: false, directory: false, filters: [{ name: "Recipe", extensions: ["json"] }] });
@@ -148,10 +153,10 @@ export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, o
 			setRules({ ...DEFAULTS, ...r });
 			const found = (layers ?? []).map((n: string) => mask?.names.indexOf(n) ?? -1);
 			setColors(found.filter((i: number) => i >= 0));
-			if (found.includes(-1)) onError(`Recipe layers not in the open mask: ${(layers as string[]).filter((_, i) => found[i] < 0).join(", ")}`);
+			if (found.includes(-1)) onError(`Recipe layers not in the open mask: ${(layers as string[]).filter((_, i) => found[i] < 0).join(", ")}`, "warning");
 			clear();
 		} catch (e) {
-			onError(`${path}: ${e}`);
+			onError(`${path}: ${e}`, "error");
 		}
 	};
 	const num = (label: string, key: keyof Rules, title: string, step = 1) => (
@@ -215,7 +220,7 @@ export function FillPanel({ ed, se, viewer, mask, shown, picked = [], onError, o
 				<input type="number" step={0.05} value={rules.scale[1]} onChange={(e) => set({ scale: [rules.scale[0], Number(e.target.value) || 0] })} />
 			</label>
 			{check("Random yaw", "randomYaw", "Yaw from 0 to 360. Off: yaw 0.")}
-			{check("Tilt to terrain", "tilt", "Pitch and roll follow the terrain slope. Not verified against TB yet.")}
+			{check("Tilt to terrain", "tilt", "Pitch and roll follow the terrain slope.")}
 			{num("Lean °", "lean", "Each object leans in a random direction, from 0 to this angle (added to the terrain tilt). 0: upright. For example 3 to 5 for a forest.", 0.5)}
 			{num("Inset m", "inset", "No objects nearer than this to the edge of the selected layers", 0.5)}
 			{num("Feather m", "feather", "The density falls to 0 across this width at the edge", 0.5)}

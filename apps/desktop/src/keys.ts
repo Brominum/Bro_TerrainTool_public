@@ -9,10 +9,10 @@ import { useSyncExternalStore } from "react";
 export type Scope = "global" | "common" | "camera" | "objects" | "paint";
 export const SCOPES: { id: Scope; name: string; help: string }[] = [
 	{ id: "global", name: "All tabs", help: "These keys work in all of the window." },
-	{ id: "common", name: "Tools and views", help: "These keys work when the 3D view or the 2D painter has the focus." },
+	{ id: "common", name: "Tools and views", help: "These keys work when the 3D view has the focus." },
 	{ id: "camera", name: "Camera", help: "These keys work when the 3D view has the focus." },
 	{ id: "objects", name: "Objects", help: "The object editor: these keys work in the 3D view of the Objects and Populate tabs." },
-	{ id: "paint", name: "2D painter", help: "These keys work when the 2D painter of the Paint tab has the focus." },
+	{ id: "paint", name: "Paint", help: "These keys work in the 3D view of the Paint tab." },
 ];
 // A hold action works while the key stays down (the camera move). It has one key and no modifiers.
 export type Action = { id: string; label: string; scope: Scope; keys: string[]; hold?: boolean };
@@ -70,8 +70,7 @@ export const MOUSE: { where: string; input: string; what: string }[] = [
 	{ where: "Terrain", input: "Left drag (Blend, Place on)", what: "Move the reference (inside), scale it (corner), or turn it (outside). Shift: turn in steps of 15 degrees." },
 	{ where: "Paint", input: "Ctrl+click", what: "Pick a color." },
 	{ where: "Paint", input: "Alt+click", what: "Set the clone source." },
-	{ where: "Paint", input: "Right drag, wheel (2D painter)", what: "Pan, zoom." },
-	{ where: "Paint", input: "Middle click or drag (2D painter)", what: "Move the 3D camera there." },
+	{ where: "Brushes", input: "Ctrl+wheel", what: "Make the active brush larger or smaller (terrain, paint, scatter)." },
 	{ where: "Shapes", input: "Shift+click", what: "Select more shapes." },
 	{ where: "Shapes", input: "Ctrl+click on the selected shape", what: "Add a point there." },
 	{ where: "Shapes", input: "Ctrl+drag a box", what: "Select the points in the box (Ctrl+Shift+drag adds)." },
@@ -84,8 +83,8 @@ export const MOUSE: { where: string; input: string; what: string }[] = [
 	{ where: "Lists", input: "Shift+click, Ctrl+click", what: "Select a range, add or remove one row." },
 ];
 
-// Two scopes are active at the same time: the same scope, a global or common scope, or the camera with the object editor.
-export const together = (a: Scope, b: Scope) => a === b || a === "global" || b === "global" || a === "common" || b === "common" || (a === "camera" && b === "objects") || (a === "objects" && b === "camera");
+// Two scopes are active at the same time: the same scope, a global or common scope, or the camera with the object editor or the paint tools.
+export const together = (a: Scope, b: Scope) => a === b || a === "global" || b === "global" || a === "common" || b === "common" || a === "camera" || b === "camera";
 
 // The name of a key code in a chord: the left and the right modifier keys have one name.
 export const codeName = (code: string) => (/^Shift/.test(code) ? "Shift" : /^(Control|Meta)/.test(code) ? "Ctrl" : /^Alt/.test(code) ? "Alt" : code);

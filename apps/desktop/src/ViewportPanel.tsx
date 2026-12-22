@@ -22,7 +22,7 @@ export function ViewportGroups({ env, setEnv, terrain, viewer, redraw, drawDist,
 	ground: Ground;
 	setGround: (g: Ground) => void;
 	hasMask: boolean;
-	// False when the 3D view does not show the ground (2D mask view, Export tab).
+	// False in the Export tab.
 	groundOn: boolean;
 	showObjects: boolean;
 	toggleObjects: () => void;

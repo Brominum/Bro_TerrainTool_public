@@ -40,6 +40,8 @@ export interface ProjectFile {
 
 // The data folder of a project file.
 export const dataDir = (path: string) => path.replace(/\.ttproj$/i, "") + "_data";
+// The autosave of a project file.
+export const autosaveOf = (path: string) => path.replace(/\.ttproj$/i, "") + ".autosave.ttproj";
 export const join = (dir: string, name: string) => `${dir}${/[\\/]$/.test(dir) ? "" : "\\"}${name}`;
 
 // The 60 bytes of an object are 15 values of 4 bytes, so typed arrays on the file bytes read and write them directly (much

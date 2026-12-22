@@ -5,7 +5,7 @@
 //! shortcut: pitch and roll only skew the sprite in the plane; the height of the model parts does not move them. Good for trees
 //! and buildings that stand upright.
 //! The shade goes into a staging layer (`Shade`): a darkness value for each satellite pixel, with a blur, an opacity, and mask
-//! layers where it does not go. The 2D view and the 3D view show it over the satellite image (see `composite`). Apply paints it
+//! layers where it does not go. The view shows it over the satellite image (see `composite`). Apply paints it
 //! into the satellite image as one undo step.
 //! Speed: each object gets an affine map from the image pixels to its sprite cells. The work goes by image tile (512 px) on all CPU
 //! cores; each tile stamps its objects in their order, so the result does not depend on the number of cores. Only the tiles with

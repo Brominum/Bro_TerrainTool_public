@@ -4,8 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import type { MaskInfo } from "./data";
 import { DEFAULT_PATH, PathTool, type PathToolSettings } from "./pathtool";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
-export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: MaskInfo; redraw: () => void; onError: (e: string) => void }) {
+export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: MaskInfo; redraw: () => void; onError: Say }) {
 	const [, setTick] = useState(0);
 	const s = pt.settings;
 	const timer = useRef(0);
@@ -25,7 +26,7 @@ export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: 
 		</label>
 	);
 	const j = PathTool.join(pt.parts);
-	const commit = () => pt.commit().then(redraw, (e) => onError(String(e)));
+	const commit = () => pt.commit().then(redraw, (e) => onError(String(e), "error"));
 	return (
 		<>
 			<b>Least-cost path</b>

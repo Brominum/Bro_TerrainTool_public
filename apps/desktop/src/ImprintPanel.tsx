@@ -3,7 +3,7 @@
 // Satellite image: the texture colors or one mean color for each model, with a strength and a darken value.
 // Shade layer: a staging layer of darkness under and around the objects (a halo, not a sun shadow). Objects lower than the minimum
 // height get no shade, and the reach grows with the model height. The layer has a blur, an opacity, and mask layers where it does not
-// go. The 2D and 3D views show it over the satellite image. Apply paints it into the image (one undo step) and clears it.
+// go. The view shows it over the satellite image. Apply paints it into the image (one undo step) and clears it.
 // Mask: the outline of the top view or of the geometry LOD, in the selected mask layer.
 import { useEffect, useState } from "react";
 import { useToolState } from "./toolstate";
@@ -13,6 +13,7 @@ import { objectBytes } from "./GameExport";
 import type { MaskView } from "./maskview";
 import { Icon, num } from "./ui";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
 interface ImprintSettings {
 	textured: boolean;
@@ -35,7 +36,7 @@ interface ImprintSettings {
 // The settings stay when the panel closes, and the project file keeps them (see toolstate.ts).
 const DEFAULTS: ImprintSettings = { textured: false, strength: 70, darken: 20, grow: 0, geometry: false, minHeight: 3, darkness: 40, reach: 1, perMeter: 0.1, blur: 2, opacity: 100, exclude: [] };
 
-export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }: { ed: Editor; mv: MaskView; mask?: MaskInfo; terrain?: Terrain; redraw: () => void; onError: (e: string) => void; onBusy: (label: string) => void }) {
+export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }: { ed: Editor; mv: MaskView; mask?: MaskInfo; terrain?: Terrain; redraw: () => void; onError: Say; onBusy: (label: string) => void }) {
 	const [s, setS] = useToolState("imprint", DEFAULTS);
 	const set = (v: Partial<ImprintSettings>) => setS({ ...s, ...v });
 	// The number of objects in the shade layer.
@@ -52,11 +53,11 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 		setStaged(r.objects);
 	};
 	useEffect(() => {
-		const t = setTimeout(() => void sync().catch((e) => onError(String(e))), 250);
+		const t = setTimeout(() => void sync().catch((e) => onError(String(e), "error")), 250);
 		return () => clearTimeout(t);
 	}, [s.blur, s.opacity, s.exclude.join(","), mv.sat?.width, mask?.names.length]);
 	const run = async (target: "sat" | "mask" | "shade") => {
-		if (!size) return onError("Open a heightmap first.");
+		if (!size) return onError("Open a heightmap first.", "warning");
 		onBusy(target === "mask" ? "Imprinting on the mask" : target === "sat" ? "Imprinting on the satellite image" : "Imprinting the shade");
 		try {
 			const settings = {
@@ -97,10 +98,10 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 			}
 			await mv.idle();
 			const bad = r.failed.length ? ` These models did not load or show nothing from above: ${r.failed.slice(0, 5).join(", ")}${r.failed.length > 5 ? ` and ${r.failed.length - 5} more` : ""}.` : "";
-			if (target === "shade") onError(`Shade layer: ${(ids.length - r.skipped).toLocaleString()} object(s) added, ${r.objects.toLocaleString()} in total.${r.skipped ? ` ${r.skipped.toLocaleString()} object(s) are lower than ${s.minHeight} m and got no shade.` : ""}${bad} Click Apply to paint it on the satellite image.`);
-			else onError(`Imprinted ${ids.length.toLocaleString()} object(s) on ${target === "sat" ? "the satellite image" : `the mask layer ${mask?.names[mv.color] ?? ""}`}.${bad}`);
+			if (target === "shade") onError(`Shade layer: ${(ids.length - r.skipped).toLocaleString()} object(s) added, ${r.objects.toLocaleString()} in total.${r.skipped ? ` ${r.skipped.toLocaleString()} object(s) are lower than ${s.minHeight} m and got no shade.` : ""}${bad} Click Apply to paint it on the satellite image.`, bad ? "warning" : "result");
+			else onError(`Imprinted ${ids.length.toLocaleString()} object(s) on ${target === "sat" ? "the satellite image" : `the mask layer ${mask?.names[mv.color] ?? ""}`}.${bad}`, bad ? "warning" : "result");
 		} catch (e) {
-			onError(String(e) === "cancelled" ? `The imprint is cancelled. The ${target === "shade" ? "shade layer" : target === "sat" ? "satellite image" : "mask"} did not change.` : String(e));
+			onError(String(e) === "cancelled" ? `The imprint is cancelled. The ${target === "shade" ? "shade layer" : target === "sat" ? "satellite image" : "mask"} did not change.` : String(e), String(e) === "cancelled" ? "result" : "error");
 		} finally {
 			onBusy("");
 			redraw();
@@ -129,7 +130,7 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 			<label title="One color for each model: the mean color of its top view. Less noise at the size of a satellite pixel."><input type="radio" checked={!s.textured} onChange={() => set({ textured: false })} />Mean color</label>
 			<label className="field-row" title="The opacity of the color, in percent">Strength % {num(s.strength, (v) => set({ strength: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
 			<label className="field-row" title="Make the color darker, in percent (0: the color of the texture)">Darken % {num(s.darken, (v) => set({ darken: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
-			<button disabled={noSat} onClick={() => run("sat")} title={mv.sat ? `Paint the top view of the selected objects on the satellite image. One undo step (${keyText("edit.undo")}).` : "Open a satellite image first"}><Icon name="stamp-line" /> Imprint on satellite image</button>
+			<button disabled={noSat} onClick={() => run("sat")} title={mv.sat ? `Paint the top view of the selected objects on the satellite image. One undo step (${keyText("edit.undo")}).` : "Open a satellite image first"}><Icon name="footprint-line" /> Imprint on satellite image</button>
 			<b>Shade layer</b>
 			<div className="muted">A staging layer: a dark halo under and around the objects. The views show it on the satellite image, but it is not in the image until you click Apply. Objects in the layer: {staged.toLocaleString()}.</div>
 			<label className="field-row" title="Objects lower than this (the model height times the scale) get no shade. For example, bushes and small rocks.">Min height m {num(s.minHeight, (v) => set({ minHeight: Math.max(0, v) }), 0.5, 0)}</label>
@@ -146,8 +147,8 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 				))}
 			</div>}
 			<div className="row">
-				<button disabled={!staged || !mv.sat} onClick={() => void apply().catch((e) => onError(String(e)))} title="Paint the shade layer on the satellite image (one undo step), then clear the layer"><Icon name="check-line" /> Apply</button>
-				<button disabled={!staged} onClick={() => void clear().catch((e) => onError(String(e)))} title="Remove all shades from the shade layer. The satellite image does not change."><Icon name="eraser-line" /> Clear</button>
+				<button disabled={!staged || !mv.sat} onClick={() => void apply().catch((e) => onError(String(e), "error"))} title="Paint the shade layer on the satellite image (one undo step), then clear the layer"><Icon name="check-line" /> Apply</button>
+				<button disabled={!staged} onClick={() => void clear().catch((e) => onError(String(e), "error"))} title="Remove all shades from the shade layer. The satellite image does not change."><Icon name="eraser-line" /> Clear</button>
 			</div>
 			<b>Mask</b>
 			<label title="The outline of the top view of the visual LOD: a tree crown gives its full area (for example a forest floor layer)"><input type="radio" checked={!s.geometry} onChange={() => set({ geometry: false })} />Top view outline</label>
@@ -155,11 +156,11 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 			{/* The mask layer is the paint color of the Paint tab: a change here changes it there too. */}
 			<div className="split-btn">
 				{mask && <span className="swatch" style={{ background: `rgb(${mask.colors[mv.color].join(",")})` }} />}
-				<select disabled={!mask} value={mask ? mv.color : ""} onChange={(e) => ((mv.color = Number(e.target.value)), mv.redraw(), redraw())} title="The mask layer to paint. It is the same as the selected layer of the Paint tab.">
+				<select disabled={!mask} value={mask ? mv.color : ""} onChange={(e) => ((mv.color = Number(e.target.value)), redraw())} title="The mask layer to paint. It is the same as the selected layer of the Paint tab.">
 					{!mask && <option value="">No mask</option>}
 					{mask?.names.map((n, i) => <option key={i} value={i}>{n}</option>)}
 				</select>
-				<button disabled={!ids.length || !mask || !terrain} onClick={() => run("mask")} title={mask ? `Paint the outline of the selected objects in the mask layer. One undo step (${keyText("edit.undo")}).` : "Open a mask first"}><Icon name="stamp-line" /> Imprint on mask</button>
+				<button disabled={!ids.length || !mask || !terrain} onClick={() => run("mask")} title={mask ? `Paint the outline of the selected objects in the mask layer. One undo step (${keyText("edit.undo")}).` : "Open a mask first"}><Icon name="footprint-line" /> Imprint on mask</button>
 			</div>
 		</>
 	);

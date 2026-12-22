@@ -72,33 +72,38 @@ pub struct TileLayers {
 	/// Tile column (from the west) and row (from the north), as in the file name `M_<tx>_<ty>_lca.png`.
 	pub tx: u32,
 	pub ty: u32,
-	/// The image pixels of the tile: x0, y0, x1, y1 (x1 and y1 are not in it). Row 0 is the north row. The border outside the image
+	/// The mask pixels of the tile: x0, y0, x1, y1 (x1 and y1 are not in it). Row 0 is the north row. The border outside the image
 	/// repeats the edge pixels, so it adds no layer.
 	pub rect: [u32; 4],
 	/// Layer number and pixel count, the most pixels first.
 	pub layers: Vec<(u8, u64)>,
 }
 
-/// The layers of each tile, as the mask step finds them. `layer(x, y)` is the layer number of an image pixel.
-pub fn tile_layers(l: &Layout, layer: impl Fn(u32, u32) -> u8) -> Vec<TileLayers> {
-	let mut out = Vec::with_capacity((l.n * l.n) as usize);
-	let span = |t: u32| [l.origin(t).max(0) as u32, (l.origin(t) + l.tile_px as i64).min(l.image_px as i64) as u32];
-	for ty in 0..l.n {
-		let [y0, y1] = span(ty);
-		for tx in 0..l.n {
-			let [x0, x1] = span(tx);
-			let mut count = [0u64; 256];
-			for y in y0..y1 {
-				for x in x0..x1 {
-					count[layer(x, y) as usize] += 1;
-				}
+/// The layers of each tile, as the mask step finds them. `layer(x, y)` is the layer number of a mask pixel. The mask has `size` x `size`
+/// pixels: when the tiles are for an image of another size, the export scales the mask to it (nearest neighbor), and the result here has
+/// the mask pixels that a tile then uses. shortcut: with a mask larger than the image, this also counts mask pixels that the scale skips.
+pub fn tile_layers(l: &Layout, size: u32, layer: impl Fn(u32, u32) -> u8 + Sync) -> Vec<TileLayers> {
+	let px = |o: u32| crate::mask::nearest(o, l.image_px, size);
+	let span = |t: u32| [px(l.origin(t).max(0) as u32), px((l.origin(t) + l.tile_px as i64).min(l.image_px as i64) as u32 - 1) + 1];
+	crate::par_map((l.n * l.n) as usize, |t| {
+		let (tx, ty) = (t as u32 % l.n, t as u32 / l.n);
+		let ([x0, x1], [y0, y1]) = (span(tx), span(ty));
+		let mut count = [0u64; 256];
+		for y in y0..y1 {
+			for x in x0..x1 {
+				count[layer(x, y) as usize] += 1;
 			}
-			let mut layers: Vec<(u8, u64)> = (0..=255u8).filter(|&i| count[i as usize] > 0).map(|i| (i, count[i as usize])).collect();
-			layers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-			out.push(TileLayers { tx, ty, rect: [x0, y0, x1, y1], layers });
 		}
-	}
-	out
+		let mut layers: Vec<(u8, u64)> = (0..=255u8).filter(|&i| count[i as usize] > 0).map(|i| (i, count[i as usize])).collect();
+		layers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+		TileLayers { tx, ty, rect: [x0, y0, x1, y1], layers }
+	})
+}
+
+/// The error line of a tile with more than 6 layers. `present`: its layer numbers.
+pub fn too_many_layers(tx: u32, ty: u32, present: &[u8], cfg: &LayersCfg) -> String {
+	let names: Vec<&str> = present.iter().map(|&i| cfg.layers[i as usize].name.as_str()).collect();
+	format!("tile ({tx},{ty}) has {} layers: {}", present.len(), names.join(", "))
 }
 
 /// Source image (PNG or 24/32-bit BMP, or rows from memory) that the tool reads row by row. Each row is RGB.
@@ -212,6 +217,10 @@ impl<'a> Rows<'a> {
 	pub(crate) fn row(&self, r: u32) -> &[u8] {
 		&self.buf[(r - self.first) as usize]
 	}
+	/// The rows in memory: the number of the first row, and the rows.
+	fn band(&self) -> (u32, &VecDeque<Vec<u8>>) {
+		(self.first, &self.buf)
+	}
 	/// Load the rows of tile row `ty`. Rows outside the image are clamped.
 	fn load_band(&mut self, l: &Layout, ty: u32) -> Result<(), String> {
 		let o = l.origin(ty);
@@ -260,16 +269,18 @@ pub fn satellite_tiles_from(mut rows: Rows, l: &Layout, out: &Path, satout: Opti
 	check_size(&rows, l, "satellite image")?;
 	let tp = l.tile_px as usize;
 	let last = l.image_px as i64 - 1;
-	let mut tile = vec![0u8; tp * tp * 3];
 	for ty in 0..l.n {
 		if !progress(ty as f64 / l.n as f64) {
 			return Err(crate::CANCELLED.into());
 		}
 		rows.load_band(l, ty)?;
-		for tx in 0..l.n {
+		let (first, band) = rows.band();
+		let done = crate::par_map(l.n as usize, |tx| {
+			let tx = tx as u32;
+			let mut tile = vec![0u8; tp * tp * 3];
 			for r in 0..tp {
 				let y = l.origin(ty) + r as i64;
-				let src = rows.row(y.clamp(0, last) as u32);
+				let src = &band[(y.clamp(0, last) as u32 - first) as usize];
 				let dst = &mut tile[r * tp * 3..(r + 1) * tp * 3];
 				for c in 0..tp {
 					let x = l.origin(tx) + c as i64;
@@ -278,8 +289,9 @@ pub fn satellite_tiles_from(mut rows: Rows, l: &Layout, out: &Path, satout: Opti
 					dst[c * 3..c * 3 + 3].copy_from_slice(&satout.map_or(p, |b| b.color(l.image_px, x, y, p)));
 				}
 			}
-			write_png(&out.join(format!("S_{tx:03}_{ty:03}_lco.png")), l.tile_px, l.tile_px, png::ColorType::Rgb, &tile)?;
-		}
+			write_png(&out.join(format!("S_{tx:03}_{ty:03}_lco.png")), l.tile_px, l.tile_px, png::ColorType::Rgb, &tile)
+		});
+		done.into_iter().collect::<Result<(), String>>()?;
 	}
 	Ok(l.n * l.n)
 }
@@ -364,7 +376,8 @@ pub struct MaskJob<'a> {
 #[derive(Debug, Default)]
 pub struct MaskReport {
 	pub tiles: u32,
-	pub rvmats: u32,
+	/// The file names of the tile RVMAT files.
+	pub rvmats: Vec<String>,
 	/// One line for each tile with more than 6 layers.
 	pub errors: Vec<String>,
 	/// RVMAT path (prefix and file name) of each texture layer cell. Row 0 is the north row.
@@ -394,10 +407,8 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 	}
 	check_size(&rows, l, "mask image")?;
 	let tp = l.tile_px as usize;
-	let mut cache: HashMap<[u8; 3], u8> = job.layers.palette.iter().map(|&(c, i)| (c, i)).collect();
+	let palette: HashMap<[u8; 3], u8> = job.layers.palette.iter().map(|&(c, i)| (c, i)).collect();
 	let last = l.image_px as i64 - 1;
-	let mut ids = vec![0u8; tp * tp];
-	let mut rgba = vec![0u8; tp * tp * 4];
 	let cells = l.image_px / job.cell_px;
 	let mut rep = MaskReport {
 		cells: vec![String::new(); (cells * cells) as usize],
@@ -409,11 +420,16 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 			return Err(crate::CANCELLED.into());
 		}
 		rows.load_band(l, ty)?;
-		for tx in 0..l.n {
+		let (first, band) = rows.band();
+		let done = crate::par_map(l.n as usize, |tx| {
+			let tx = tx as u32;
+			let mut cache = palette.clone();
+			let mut ids = vec![0u8; tp * tp];
+			let mut rgba = vec![0u8; tp * tp * 4];
 			let mut count = [0u64; 256];
 			// The border outside the image repeats the nearest edge pixel, as in the satellite tiles. Verified with bro_msi.
 			for r in 0..tp {
-				let row = rows.row((l.origin(ty) + r as i64).clamp(0, last) as u32);
+				let row = &band[((l.origin(ty) + r as i64).clamp(0, last) as u32 - first) as usize];
 				for c in 0..tp {
 					let x = (l.origin(tx) + c as i64).clamp(0, last) as usize;
 					let key = [row[x * 3], row[x * 3 + 1], row[x * 3 + 2]];
@@ -425,9 +441,7 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 			// Slot list: the layers in the tile, in ascending layer number. Assumed rule, see the build brief.
 			let present: Vec<u8> = (0..=255u8).filter(|&i| count[i as usize] > 0).collect();
 			if present.len() > 6 {
-				let names: Vec<&str> = present.iter().map(|&i| job.layers.layers[i as usize].name.as_str()).collect();
-				rep.errors.push(format!("tile ({tx},{ty}) has {} layers: {}", present.len(), names.join(", ")));
-				continue;
+				return Ok(Err(too_many_layers(tx, ty, &present, job.layers)));
 			}
 			let mut slot = [0u8; 256];
 			for (s, &i) in present.iter().enumerate() {
@@ -437,7 +451,6 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 				px.copy_from_slice(&SLOT_CODES[slot[id as usize] as usize]);
 			}
 			write_png(&out.join(format!("M_{tx:03}_{ty:03}_lca.png")), l.tile_px, l.tile_px, png::ColorType::Rgba, &rgba)?;
-			rep.tiles += 1;
 			// Combinations: the set of slots in each texture layer cell that this tile owns.
 			let mut combos = BTreeSet::new();
 			let mut owned = Vec::new();
@@ -460,9 +473,7 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 				let names: Vec<String> = present.iter().enumerate().map(|(s, &i)| if bits & (1 << s) != 0 { format!("L{i:02}") } else { "N".into() }).collect();
 				format!("P_{tx:03}-{ty:03}_{}.rvmat", names.join("_"))
 			};
-			for (cell, bits) in owned {
-				rep.cells[cell] = format!("{}{}", job.prefix, file(bits));
-			}
+			let mut rvmats = Vec::with_capacity(combos.len());
 			for bits in combos {
 				let slots: Vec<Option<&LayerMat>> = present.iter().enumerate().map(|(s, &i)| (bits & (1 << s) != 0).then(|| &job.mats[i as usize])).collect();
 				let t = TileMat {
@@ -473,9 +484,22 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 					repeat: job.repeat,
 					slots,
 				};
+				rvmats.push(file(bits));
 				let path = out.join(file(bits));
 				std::fs::write(&path, rvmat::write_tile(&t)).map_err(|e| format!("{}: {e}", path.display()))?;
-				rep.rvmats += 1;
+			}
+			Ok(Ok((rvmats, owned.into_iter().map(|(cell, bits)| (cell, format!("{}{}", job.prefix, file(bits)))).collect::<Vec<_>>())))
+		});
+		for tile in done.into_iter().collect::<Result<Vec<Result<_, String>>, String>>()? {
+			match tile {
+				Err(e) => rep.errors.push(e),
+				Ok((rvmats, cells)) => {
+					rep.tiles += 1;
+					rep.rvmats.extend(rvmats);
+					for (cell, path) in cells {
+						rep.cells[cell] = path;
+					}
+				}
 			}
 		}
 	}
@@ -533,7 +557,7 @@ mod tests {
 		// 8 px image, 6 px tiles, 4 px overlap: step 2, so 4 tiles. Tile 0 covers x -2..4 (0..4 in the image).
 		let l = Layout::new(8, 6, 4, 1.0).unwrap();
 		assert_eq!(l.n, 4);
-		let t = tile_layers(&l, |x, _| if x == 7 { 9 } else { (x / 2) as u8 });
+		let t = tile_layers(&l, 8, |x, _| if x == 7 { 9 } else { (x / 2) as u8 });
 		assert_eq!(t.len(), 16);
 		assert_eq!((t[0].rect, &t[0].layers), ([0, 0, 4, 4], &vec![(0, 8), (1, 8)]));
 		// Tile 3 covers x 4..10 (4..8 in the image): layers 2, 3 (x 6), and 9 (x 7). The most pixels first.

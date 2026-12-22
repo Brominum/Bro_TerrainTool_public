@@ -10,7 +10,9 @@ import { setOutsideValue, type OutsideConfig } from "./mapconfig";
 import type { ModelLibrary } from "./models";
 import { decodeDxt, DEFAULT_SHAPE, matchGain, meanLinear, NO_TINT, tintPixels, toSrgb, type OutsideShape, type Tint } from "./outside";
 import { gamePath, onP, workDrive } from "./mapfiles";
-import type { OffMapLook, Viewer } from "./viewer";
+import type { OffMapLook } from "./offmap";
+import type { Viewer } from "./viewer";
+import type { Say } from "./messages";
 
 export interface Satout {
 	// The game path of the image (empty for an image from a file).
@@ -62,7 +64,7 @@ export class OutsideTool {
 	// The satellite path of the config at the last read (an image from a file stays until the config path changes).
 	private satPath = "";
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 
 	constructor(private viewer: () => Viewer | null) {}
 
@@ -92,12 +94,12 @@ export class OutsideTool {
 				}
 			}
 		}
-		if (notes.length) this.onError?.(notes.join(" "));
+		if (notes.length) this.onError?.(notes.join(" "), "warning");
 		this.rev++;
 		this.changed();
 	}
 
-	// The look of the ring for Viewer.setOffMap, or null when the config has no OutsideTerrain.
+	// The look of the ring for OffMapGround.set, or null when the config has no OutsideTerrain.
 	look(): OffMapLook | null {
 		if (!this.cfg) return null;
 		return { texture: this.layer0, scale: 1, diffuse: 1, satout: this.tex, tile: DEFAULT_SHAPE.tile };
@@ -142,8 +144,8 @@ export class OutsideTool {
 	// Send the shape and the tint to the 3D view, and make the mean color again.
 	changed() {
 		const v = this.viewer();
-		v?.setOutsideShape(this.shape(), this.cfg?.analysisLength ?? 300);
-		v?.setOutsideTint(this.tint);
+		v?.offMap.setShape(this.shape(), this.cfg?.analysisLength ?? 300);
+		v?.offMap.setTint(this.tint);
 		if (this.src) {
 			// The mean of the tinted image: the tint is linear, so the tint of the mean color is the mean of the tinted colors.
 			const m = meanLinear(this.src.px);
@@ -163,7 +165,7 @@ export class OutsideTool {
 		try {
 			let last = "";
 			for (let step = 0; step < 8; step++) {
-				const r = matchGain(await v.sampleBorder(MATCH_BAND));
+				const r = matchGain(await v.offMap.sampleBorder(MATCH_BAND));
 				if (!r) throw "The view does not show the map and the outside ground at the same distances. Look along the map border (the border goes from the bottom of the view to the horizon, the map at one side, the outside at the other side), then try again.";
 				const g = r.gain;
 				this.tint = { ...this.tint, gain: [0, 1, 2].map((i) => Math.min(8, Math.max(0.05, this.tint.gain[i] * g[i]))) as [number, number, number] };

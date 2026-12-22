@@ -5,7 +5,7 @@ pub type Progress<'a> = &'a mut dyn FnMut(f64) -> bool;
 pub const CANCELLED: &str = "cancelled";
 /// Run `f` for the jobs 0 to n - 1 on all CPU cores. The results are in the order of the jobs. A thread takes the next job when it is
 /// free, so jobs of different sizes keep all cores busy.
-pub(crate) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 	let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).min(n);
 	if threads <= 1 {
 		return (0..n).map(f).collect();
@@ -57,6 +57,7 @@ pub mod paaconv;
 pub mod roads;
 pub mod rvmat;
 pub mod sat;
+pub mod saveset;
 pub mod shp;
 pub mod ter;
 pub mod tiles;

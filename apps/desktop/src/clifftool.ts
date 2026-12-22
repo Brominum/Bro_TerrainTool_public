@@ -10,11 +10,12 @@ import type { Terrain } from "./data";
 import { maskPolygons } from "./data";
 import type { Editor } from "./editor";
 import type { MaskView } from "./maskview";
-import type { Change, Fill } from "./store";
+import { NEW, type Change, type Fill } from "./store";
 import { keyFinder } from "./modeltree";
 import { fromText } from "./transform";
 import { workRoot } from "./mapfiles";
 import type { Viewer } from "./viewer";
+import type { Say } from "./messages";
 
 export class CliffTool {
 	enabled = false;
@@ -29,7 +30,7 @@ export class CliffTool {
 	// The models that did not load in the last plan, with the reason.
 	failed: string[] = [];
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private outline = new THREE.Group();
 	private busy = false;
 	private boxes = new Map<string, Promise<RockModel>>();
@@ -39,7 +40,7 @@ export class CliffTool {
 		canvas.addEventListener("pointerdown", (e) => {
 			if (!this.enabled || e.button !== 0 || this.settings.whole) return;
 			const p = this.viewer.groundAt(e);
-			if (p) this.generate(p).catch((x) => this.onError?.(String(x)));
+			if (p) this.generate(p).catch((x) => this.onError?.(String(x), "error"));
 		});
 	}
 
@@ -120,8 +121,8 @@ export class CliffTool {
 		this.result = this.makePlan(t, this.point ?? null, rocks, stones, whole ? WHOLE_LIMIT : 5000);
 		this.draw();
 		this.onChange?.();
-		if (!this.result.zone.length) this.onError?.(this.noZone());
-		else if (!this.result.rocks.length) this.onError?.("No rock: all the rock kinds of this type have the weight 0.");
+		if (!this.result.zone.length) this.onError?.(this.noZone(), "warning");
+		else if (!this.result.rocks.length) this.onError?.("No rock: all the rock kinds of this type have the weight 0.", "warning");
 	}
 
 	// The plan for the zone of this tool.
@@ -177,28 +178,18 @@ export class CliffTool {
 			const s = this.settings;
 			const name = new RegExp(`^${this.label} \\d+$`);
 			const n = st.layers.filter((l) => !l.deleted && name.test(l.name)).length + 1;
-			// The new layer shows with the commit, and an undo of the commit removes it again (see `flip`).
-			const back = ed.activeLayer;
-			const layer = st.addLayer(`${this.label} ${n}`);
-			st.layers[layer].deleted = true;
+			const { layer, flip } = ed.newLayer(`${this.label} ${n}`);
 			const all = [...r.rocks, ...r.stones];
 			const fill: Fill = { name: st.layers[layer].name, layer, models: [...new Set(all.map((q) => q.model))], avoid: false, deleted: true };
 			const k = st.fills.push(fill) - 1;
 			const g = (x: number, y: number) => ed.ground(x, y);
 			const changes: Change[] = [];
-			let id = st.newId();
 			for (const q of all) {
 				const m = st.modelId(q.model);
 				const off = await ed.offset(m);
-				while (st.alive(id)) id++;
-				changes.push({ id: id++, before: null, after: { model: m, t: fromText(q, off, 0, 0, true, g), layer, fill: k } });
+				changes.push({ id: NEW, before: null, after: { model: m, t: fromText(q, off, 0, 0, true, g), layer, fill: k } });
 			}
-			// Undo removes the fill entry and the layer, and the layer that was active before is active again. Redo gives them back.
-			const flip = () => {
-				fill.deleted = st.layers[layer].deleted = !fill.deleted;
-				ed.activeLayer = !fill.deleted ? layer : st.layers[back]?.deleted ? st.shown()[0] : back;
-			};
-			ed.commit(changes, flip);
+			ed.commit(changes, () => ((fill.deleted = !fill.deleted), flip()));
 			await this.paint(r, s);
 			ed.merge(depth);
 			this.settings.seed = newSeed();

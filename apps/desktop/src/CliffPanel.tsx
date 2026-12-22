@@ -8,15 +8,16 @@ import { WHOLE_LIMIT, type CliffTool } from "./clifftool";
 import type { RidgeSettings } from "./ridge";
 import { RidgeTool } from "./ridgetool";
 import { Icon } from "./ui";
+import type { Say } from "./messages";
 
-export function CliffPanel({ ct, mask, hasSat, redraw, onError }: { ct: CliffTool; mask?: MaskInfo; hasSat: boolean; redraw: () => void; onError: (e: string) => void }) {
+export function CliffPanel({ ct, mask, hasSat, redraw, onError }: { ct: CliffTool; mask?: MaskInfo; hasSat: boolean; redraw: () => void; onError: Say }) {
 	const [busy, setBusy] = useState(false);
 	const s = ct.settings;
 	const ridge = ct instanceof RidgeTool;
 	// A change of a setting makes the plan again (same point or the whole map, same seed).
 	const set = (c: Partial<CliffSettings>) => {
 		Object.assign(ct.settings, c);
-		if (ct.point || (s.whole && ct.result)) ct.generate().catch((e) => onError(String(e)));
+		if (ct.point || (s.whole && ct.result)) ct.generate().catch((e) => onError(String(e), "error"));
 		redraw();
 	};
 	// A change between a point and the whole map removes the plan: a whole map plan starts only with "Generate".
@@ -31,7 +32,7 @@ export function CliffPanel({ ct, mask, hasSat, redraw, onError }: { ct: CliffToo
 		try {
 			await f();
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		} finally {
 			setBusy(false);
 			redraw();

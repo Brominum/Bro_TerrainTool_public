@@ -7,10 +7,11 @@ import { DECAL_SETS, DEFAULT_DECALS, decalModels, decalPlaces, type DecalModel, 
 import type { Editor } from "./editor";
 import { curve, roadId, segDist, type Shape } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
-import type { Change, Fill } from "./store";
+import { NEW, type Change, type Fill } from "./store";
 import { fromText } from "./transform";
 import { workRoot } from "./mapfiles";
 import type { Viewer } from "./viewer";
+import type { Say } from "./messages";
 
 export const DECAL_LAYER = "Road decals";
 // A click selects the nearest road when it is not more than this distance (meters) outside the road edge.
@@ -30,7 +31,7 @@ export class RoadDecalTool {
 	// shortcut: only the vanilla decals (vanilla.json). Add the mod catalogs of the model scan if a mod has decals with these names.
 	readonly models = decalModels((vanilla as { entries: string[][] }).entries);
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private sizes = new Map<string, Promise<DecalModel | null>>();
 	private line: THREE.Line;
 	private busy = false;
@@ -45,8 +46,8 @@ export class RoadDecalTool {
 		canvas.addEventListener("pointerdown", (e) => {
 			if (!this.enabled || e.button !== 0) return;
 			const r = this.pick(this.viewer.groundAt(e));
-			if (!r) return this.onError?.("Click nearer to a road (a line with a RoadsLib.cfg ID).");
-			this.place(r).catch((x) => this.onError?.(String(x)));
+			if (!r) return this.onError?.("Click nearer to a road (a line with a RoadsLib.cfg ID).", "warning");
+			this.place(r).catch((x) => this.onError?.(String(x), "error"));
 		});
 	}
 
@@ -112,13 +113,14 @@ export class RoadDecalTool {
 		const st = ed.store;
 		try {
 			const sets = DECAL_SETS.filter((s) => this.settings.sets[s.id]);
-			if (!sets.length) return this.onError?.("Select one or more decal sets in the property panel.");
+			if (!sets.length) return this.onError?.("Select one or more decal sets in the property panel.", "warning");
 			const pool = await Promise.all(sets.map(async (s) => (await Promise.all((this.models.get(s.id) ?? []).map((m) => this.size(m)))).filter((m): m is DecalModel => !!m)));
-			if (!pool.some((p) => p.length)) return this.onError?.(`The decal models did not load. Make sure that ${workRoot()}a3\\structures_f_enoch is unpacked.`);
+			if (!pool.some((p) => p.length)) return this.onError?.(`The decal models did not load. Make sure that ${workRoot()}a3\\structures_f_enoch is unpacked.`, "warning");
 			const ground = (x: number, y: number) => ed.ground(x, y);
 			const places = decalPlaces(r.line, r.width, pool, this.settings, ground);
 			let layer = st.layers.findIndex((l) => !l.deleted && l.name === DECAL_LAYER);
-			if (layer < 0) layer = st.addLayer(DECAL_LAYER);
+			const added = layer < 0 ? ed.newLayer(DECAL_LAYER, false) : undefined;
+			if (added) layer = added.layer;
 			// The decals of an earlier click on this road go.
 			const k0 = st.fills.findIndex((f) => !f.deleted && f.decal === r.shape.id);
 			const old = k0 >= 0 ? st.fills[k0] : undefined;
@@ -128,16 +130,15 @@ export class RoadDecalTool {
 			const changes: Change[] = [];
 			if (old) for (const id of st.ids()) if (st.fill[id] === k0) changes.push({ id, before: st.snapshot(id), after: null });
 			const offs = new Map<number, ArrayLike<number>>();
-			let id = st.newId();
 			for (const q of places) {
 				const m = st.modelId(q.model);
 				if (!offs.has(m)) offs.set(m, await ed.offset(m));
-				while (st.alive(id)) id++;
-				changes.push({ id: id++, before: null, after: { model: m, t: fromText({ ...q, z: 0, scale: 1 }, offs.get(m)!, 0, 0, true, ground), layer, fill: k } });
+				changes.push({ id: NEW, before: null, after: { model: m, t: fromText({ ...q, z: 0, scale: 1 }, offs.get(m)!, 0, 0, true, ground), layer, fill: k } });
 			}
 			ed.commit(changes, () => {
 				fill.deleted = !fill.deleted;
 				if (old) old.deleted = !old.deleted;
+				added?.flip();
 			});
 			this.settings.seed = newSeed();
 			this.onError?.(`${places.length} decal(s) on ${name}${old ? " (the earlier decals of this road are replaced)" : ""}.`);

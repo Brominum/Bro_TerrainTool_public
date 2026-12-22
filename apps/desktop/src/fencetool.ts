@@ -10,10 +10,11 @@
 import * as THREE from "three";
 import { buildingInfo } from "./data";
 import type { Editor } from "./editor";
-import type { Change } from "./store";
+import { NEW, type Change } from "./store";
 import { fromText } from "./transform";
 import type { Viewer } from "./viewer";
 import { is } from "./keys";
+import type { Say } from "./messages";
 
 export const DEFAULT_FENCE = "new_wiredfence_10m_f";
 // A line that starts nearer than this (meters, or half a piece) to the end of the last line starts at that end.
@@ -125,7 +126,7 @@ export class FenceTool {
 	piece: { length: number; xLong: boolean; from: string } | null = null;
 	private pieceOf = "";
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private start?: number[];
 	private end?: number[];
 	// The models of the same kind in the store (model ID: piece length and long axis), and the piece ends for the snap of one drag.
@@ -162,7 +163,7 @@ export class FenceTool {
 			const ring = this.ring(this.start, this.end, this.piece.length);
 			this.cancel();
 			if (this.mode === "line") this.lastEnd = ring[1];
-			if (ring.some((c) => Math.hypot(c[0] - ring[0][0], c[1] - ring[0][1]) > 0.1)) this.place(ring, this.piece).catch((e) => this.onError?.(String(e)));
+			if (ring.some((c) => Math.hypot(c[0] - ring[0][0], c[1] - ring[0][1]) > 0.1)) this.place(ring, this.piece).catch((e) => this.onError?.(String(e), "error"));
 		});
 		canvas.addEventListener("keydown", (e) => {
 			if (!this.enabled) return;
@@ -288,11 +289,9 @@ export class FenceTool {
 		const off = await ed.offset(model);
 		const ground = (x: number, y: number) => ed.ground(x, y);
 		const changes: Change[] = [];
-		let id = st.newId();
 		for (const p of fencePlaces(ring, length, xLong, ground)) {
 			if (this.upright) p.pitch = p.roll = 0;
-			while (st.alive(id)) id++;
-			changes.push({ id: id++, before: null, after: { model, t: fromText({ ...p, scale: 1, z: 0 }, off, 0, 0, true, ground), layer: ed.activeLayer } });
+			changes.push({ id: NEW, before: null, after: { model, t: fromText({ ...p, scale: 1, z: 0 }, off, 0, 0, true, ground), layer: ed.activeLayer } });
 		}
 		ed.commit(changes);
 		await this.findKin();

@@ -8,10 +8,13 @@ import type { Editor } from "./editor";
 import { RefGhost } from "./refghost";
 import type { Change } from "./store";
 import type { Cursor, Viewer } from "./viewer";
+import type { Say } from "./messages";
 
 export type TerrainTool = HeightTool | "stamp" | "blend";
 type Grip = "move" | "turn" | "scale";
 const GRIP_CURSOR: Record<Grip, string> = { move: "move", turn: "grab", scale: "nwse-resize" };
+
+type Stroke = { pending: number[][]; last?: number[]; busy: boolean; done: boolean; rect?: Rect; send: (pts: number[][]) => Promise<Rect | null>; close: () => void };
 
 // Bilinear height of an ASC-order array at local meters, the same as Viewer.heightAt.
 function sample(h: Float32Array, ncols: number, nrows: number, cell: number, x: number, y: number): number {
@@ -46,10 +49,13 @@ export class HeightBrush {
 	private ghost: RefGhost;
 	private drag?: { grip: Grip; h: number; at: number[]; start: RefPlace };
 	onChange?: () => void;
-	onError?: (e: string) => void;
+	onError?: Say;
 	private ring: THREE.LineLoop;
 	private queue: Promise<unknown> = Promise.resolve();
-	private stroke?: { pending: number[][]; last?: number[]; busy: boolean; done: boolean; rect?: Rect; base: Float32Array; send: (pts: number[][]) => Promise<Rect | null> };
+	private stroke?: Stroke;
+	// The end of the last brush stroke. The next stroke or stamp starts in the core after it, so that each one is its own undo step there.
+	private strokes: Promise<void> = Promise.resolve();
+	private open = 0;
 
 	constructor(private viewer: Viewer, private ed: Editor, private canvas: HTMLCanvasElement) {
 		const g = new THREE.BufferGeometry();
@@ -185,9 +191,14 @@ export class HeightBrush {
 		this.onChange?.();
 	}
 
+	// True while a stroke or a stamp has no undo step yet (see Editor.hold).
+	painting(): boolean {
+		return this.open > 0;
+	}
+
 	private job<T>(f: () => Promise<T>): Promise<T> {
 		const p = this.queue.then(f);
-		this.queue = p.catch((e) => this.onError?.(String(e)));
+		this.queue = p.catch((e) => this.onError?.(String(e), "error"));
 		return p;
 	}
 
@@ -202,7 +213,7 @@ export class HeightBrush {
 		if (!c) return;
 		const p = [c.x, c.y];
 		if (this.tool === "blend") {
-			if (!this.ref) return void this.onError?.("Load a reference heightmap first.");
+			if (!this.ref) return void this.onError?.("Load a reference heightmap first.", "warning");
 			if (this.placing) {
 				if (e.altKey) return;
 				this.drag = { grip: this.grip(c.x, c.y), h: c.h, at: p, start: this.place() };
@@ -211,7 +222,7 @@ export class HeightBrush {
 			}
 			if (e.ctrlKey) {
 				this.job(() => heightReferenceOffset(this.place(), p)).then((o) => {
-					if (o === null) return this.onError?.("The reference is not at that point.");
+					if (o === null) return this.onError?.("The reference is not at that point.", "warning");
 					Object.assign(this.blend, { offset: Math.round(o * 100) / 100, auto: false });
 					this.ghost.update(this.blend);
 					this.onChange?.();
@@ -228,18 +239,20 @@ export class HeightBrush {
 			return;
 		}
 		if (this.tool === "plane" && this.plane.length < 6) {
-			this.onError?.("Ctrl+click two points to set the plane first.");
+			this.onError?.("Ctrl+click two points to set the plane first.", "warning");
 			return;
 		}
-		const t = this.viewer.terrain;
-		const base = this.follow ? t.heights.slice() : new Float32Array(0);
 		if (this.tool === "stamp") {
 			const s = this.stamp;
 			if (!s.loaded) {
-				this.onError?.("Load a stamp image first.");
+				this.onError?.("Load a stamp image first.", "warning");
 				return;
 			}
-			this.job(() => heightStamp(p[0], p[1], s.size, s.height, s.max)).then((r) => r && this.finish(r, base));
+			const [size, height, max] = [s.size, s.height, s.max];
+			this.begin(async () => {
+				const r = await this.job(() => heightStamp(p[0], p[1], size, height, max));
+				if (r) await this.finish(r);
+			});
 			return;
 		}
 		const tool = this.tool;
@@ -248,10 +261,21 @@ export class HeightBrush {
 		const plane = this.plane.length === 6 ? [...this.plane] : [0, 0, 0, 0, 0, 0];
 		const seed = (Math.random() * 2 ** 32) >>> 0;
 		const place = this.place();
-		this.viewer.holdHeights(true);
 		const send = tool === "blend" ? (pts: number[][]) => heightBlend(pts, rad, hard, str, place) : (pts: number[][]) => heightPaint(pts, rad, hard, str, tool, value, plane, seed);
-		this.stroke = { pending: [p], busy: false, done: false, base, send };
-		this.flush();
+		const s: Stroke = { pending: [p], busy: true, done: false, send, close: () => {} };
+		this.stroke = s;
+		this.begin(() => {
+			this.viewer.holdHeights(true);
+			s.busy = false;
+			this.flush(s);
+			return new Promise<void>((r) => (s.close = r));
+		});
+	}
+
+	// Start a stroke or a stamp after the end of the one before it.
+	private begin(f: () => Promise<void>) {
+		this.open++;
+		this.strokes = this.strokes.then(f).catch(() => {}).finally(() => this.open--);
 	}
 
 	private move(e: PointerEvent) {
@@ -265,7 +289,7 @@ export class HeightBrush {
 		if (!(e.buttons & 1)) return this.up();
 		const p = this.ground(e);
 		if (p) s.pending.push(p);
-		this.flush();
+		this.flush(s);
 	}
 
 	private up() {
@@ -276,21 +300,25 @@ export class HeightBrush {
 			return;
 		}
 		const s = this.stroke;
-		if (!s || s.done) return;
+		if (!s) return;
+		this.stroke = undefined;
 		s.done = true;
-		this.flush();
+		this.flush(s);
 	}
 
-	// Send the waiting points (one request at a time, as in the 2D view). At the end: close the stroke and make the undo step.
-	private flush() {
-		const s = this.stroke;
-		if (!s || s.busy) return;
+	// Send the waiting points (one request at a time, as in maskview.ts). At the end: close the stroke and make the undo step.
+	private flush(s: Stroke) {
+		if (s.busy) return;
 		if (!s.pending.length) {
 			if (s.done) {
-				this.stroke = undefined;
+				s.busy = true;
 				this.job(() => heightEndStroke())
-					.then(() => s.rect && this.finish(s.rect, s.base, true))
-					.finally(() => this.viewer.holdHeights(false));
+					.then(() => s.rect && this.finish(s.rect, true))
+					.catch(() => {})
+					.finally(() => {
+						this.viewer.holdHeights(false);
+						s.close();
+					});
 			}
 			return;
 		}
@@ -304,25 +332,25 @@ export class HeightBrush {
 				s.rect = s.rect ? [Math.min(s.rect[0], r[0]), Math.min(s.rect[1], r[1]), Math.max(s.rect[2], r[2]), Math.max(s.rect[3], r[3])] : r;
 				await this.show(r);
 			})
+			.catch(() => {})
 			.finally(() => {
 				s.busy = false;
-				this.flush();
+				this.flush(s);
 			});
 	}
 
-	// The heights before a change, for "objects follow" (empty when it is off).
-	base(): Float32Array {
-		return this.follow && this.viewer.terrain ? this.viewer.terrain.heights.slice() : new Float32Array(0);
-	}
-
-	// After a stroke, a stamp, or a shape action: move the objects in the area with the ground, and put one undo step on the editor.
-	// `also`: other state of the same step. Undo and redo call it (each call switches that state).
-	async finish(r: Rect, base: Float32Array, shown = false, also?: () => void) {
+	// After a stroke, a stamp, or a shape action (the last undo step of the heights in the core): move the objects in the area with the
+	// ground, and put one undo step on the editor.
+	async finish(r: Rect, shown = false) {
 		if (!shown) await this.show(r);
 		const t = this.viewer.terrain!;
 		const st = this.ed.store;
 		const changes: Change[] = [];
-		if (this.follow && base.length) {
+		if (this.follow) {
+			// The heights of the area before the change, with two cells around it for the interpolation at its edge.
+			const [c0, r0, c1, r1] = [Math.max(0, r[0] - 2), Math.max(0, r[1] - 2), Math.min(t.ncols, r[2] + 2), Math.min(t.nrows, r[3] + 2)];
+			const old = await heightRegion([c0, r0, c1, r1], true);
+			const [w, h] = [c1 - c0, r1 - r0];
 			// The area in local meters, from the cells (row 0 is the north row).
 			const [x0, x1] = [r[0] * t.cell, (r[2] - 1) * t.cell];
 			const [y0, y1] = [(t.nrows - r[3]) * t.cell, (t.nrows - 1 - r[1]) * t.cell];
@@ -330,7 +358,7 @@ export class HeightBrush {
 				const o = id * 12;
 				const [x, y] = [st.t[o + 9], st.t[o + 11]];
 				if (x < x0 - t.cell || x > x1 + t.cell || y < y0 - t.cell || y > y1 + t.cell) continue;
-				const d = sample(t.heights, t.ncols, t.nrows, t.cell, x, y) - sample(base, t.ncols, t.nrows, t.cell, x, y);
+				const d = sample(t.heights, t.ncols, t.nrows, t.cell, x, y) - sample(old, w, h, t.cell, x - c0 * t.cell, y - (t.nrows - r1) * t.cell);
 				if (Math.abs(d) < 1e-4) continue;
 				const before = st.snapshot(id)!;
 				const after = { ...before, t: before.t.slice() };
@@ -342,7 +370,7 @@ export class HeightBrush {
 			st.apply(changes, true);
 		}
 		const redraw = (rect: Rect | null) => rect && this.show(rect);
-		this.ed.pushStep({ label: "Terrain change", images: ["heights"], changes, flip: () => (also?.(), this.job(() => heightUndo(false)).then(redraw)), redo: () => (also?.(), this.job(() => heightUndo(true)).then(redraw)) });
+		this.ed.pushStep({ label: "Terrain change", images: ["heights"], changes, flip: () => this.job(() => heightUndo(false)).then(redraw), redo: () => this.job(() => heightUndo(true)).then(redraw) });
 		this.onChange?.();
 	}
 }

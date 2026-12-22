@@ -6,15 +6,16 @@ import { readText, writeText, type MaskInfo } from "./data";
 import { KIND_PRESETS, type Kind, type SettleSettings, type Tier } from "./settlement";
 import type { SettleModel, SettleTool } from "./settletool";
 import { Icon } from "./ui";
+import type { Say } from "./messages";
 
-export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { st: SettleTool; mask?: MaskInfo; picked: string[]; shown?: string; redraw: () => void; onError: (e: string) => void }) {
+export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { st: SettleTool; mask?: MaskInfo; picked: string[]; shown?: string; redraw: () => void; onError: Say }) {
 	const [busy, setBusy] = useState(false);
 	const s = st.settings;
 	const toAdd = (picked.length ? picked : shown ? [shown] : []);
 	// A change of a setting makes the plan again (same point, same seed).
 	const set = (c: Partial<SettleSettings>) => {
 		Object.assign(st.settings, c);
-		if (st.point) st.generate().catch((e) => onError(String(e)));
+		if (st.point) st.generate().catch((e) => onError(String(e), "error"));
 		redraw();
 	};
 	const run = async (f: () => Promise<unknown>) => {
@@ -22,7 +23,7 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 		try {
 			await f();
 		} catch (e) {
-			onError(String(e));
+			onError(String(e), "error");
 		} finally {
 			setBusy(false);
 			redraw();
@@ -43,7 +44,7 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 	);
 	const setList = (k: "houses" | "props") => (l: SettleModel[]) => {
 		st[k] = l;
-		if (st.point) st.generate().catch((e) => onError(String(e)));
+		if (st.point) st.generate().catch((e) => onError(String(e), "error"));
 		redraw();
 	};
 	const num = (label: string, k: keyof SettleSettings, title: string, step = 1, min = 0) => (
@@ -178,7 +179,7 @@ function FootprintPanel({ st, busy, redraw, onError, run, set, list, setList, nu
 	st: SettleTool;
 	busy: boolean;
 	redraw: () => void;
-	onError: (e: string) => void;
+	onError: Say;
 	run: (f: () => Promise<unknown>) => Promise<void>;
 	set: (c: Partial<SettleSettings>) => void;
 	list: (title: string, items: SettleModel[], put: (l: SettleModel[]) => void) => React.ReactNode;
@@ -208,6 +209,10 @@ function FootprintPanel({ st, busy, redraw, onError, run, set, list, setList, nu
 				<label title="Divide a long footprint (a row of houses in one polygon) into parts along its long side"><input type="checkbox" checked={s.footSplit} onChange={(e) => set({ footSplit: e.target.checked })} />Divide long footprints</label>
 				<label title="A footprint without a model in the tolerance gets a random model of the list (orange outline)"><input type="checkbox" checked={s.footFallback} onChange={(e) => set({ footFallback: e.target.checked })} />Random model when no model fits</label>
 			</>}
+			<b className="sub">Rotation and spacing</b>
+			<label title="On: each building turns freely, so that its Y- side (Blender axes) points at the nearest road line (up to 500 m). Off: the building keeps the angle of the footprint, and the side with the door goes to the road when it can."><input type="checkbox" checked={s.footRoad} onChange={(e) => set({ footRoad: e.target.checked })} />Turn Y- to the nearest road</label>
+			{num("Random turn ± °", "footTurn", "A random turn of each building, plus or minus this angle", 1)}
+			{num("Min spacing m", "footGap", "Move each new building away from the others until this distance is between them (it moves 2 times this distance at most). Buildings that are on the map do not move. 0: the buildings do not overlap, but they can touch.", 0.5)}
 			<b className="sub">Terrain and mask</b>
 			<label><input type="checkbox" checked={s.flatten} onChange={(e) => set({ flatten: e.target.checked })} />Flatten under the buildings</label>
 			{num("Flat margin m", "margin", "The flat pad is larger than the footprint by this distance", 0.5)}
@@ -216,7 +221,7 @@ function FootprintPanel({ st, busy, redraw, onError, run, set, list, setList, nu
 			{num("Clear m", "clear", "Delete the objects that are there within this distance of each new building (visible layers that are not locked)", 0.5)}
 			<b className="sub">Actions</b>
 			{st.editing !== undefined && <div className="muted">Editing {st.ed.store.fills[st.editing]?.name}: Commit replaces it.</div>}
-			<div className="muted">{r ? `${r.houses.length} buildings, ${r.poor?.length ?? 0} random models, ${r.missed?.length ?? 0} footprints without a building, ${r.skipped ?? 0} parts without space (overlap)` : "No plan."}</div>
+			<div className="muted">{r ? `${r.houses.length} buildings, ${r.poor?.length ?? 0} random models, ${r.missed?.length ?? 0} footprints without a building, ${r.skipped ?? 0} parts without space` : "No plan."}</div>
 			<div className="row wrap">
 				<button disabled={busy} onClick={() => run(() => st.generate(st.point ?? [0, 0], (Math.random() * 2 ** 31) >>> 0))} title="A new plan with a new seed (other models of a near size)"><Icon name="refresh-line" /> Generate again</button>
 				<button disabled={busy || !r?.houses.length} onClick={() => run(async () => onError(await st.commit()))} title="Put the buildings on the map (one undo step; a new layer)"><Icon name="check-line" /> Commit</button>

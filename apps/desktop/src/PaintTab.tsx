@@ -1,9 +1,10 @@
-// Paint tab: the ribbon (layers.cfg, mask colors, paint, tools, view), the mask layers (browser), and the brush settings.
+// Paint tab: the ribbon (layers.cfg, mask colors, paint, tools, export), the mask layers (browser), and the brush settings.
 import type { MaskInfo, SatTool, Terrain } from "./data";
 import type { MaskTool, MaskView } from "./maskview";
 import { Btn, Group, inTauri, NumInput, num, RBtn } from "./ui";
 import { MaskBlendPanel } from "./MaskBlendPanel";
 import { keyText } from "./keys";
+import type { Say } from "./messages";
 
 export const NO_ADJUST = { hue: 0, saturation: 0, lightness: 0, brightness: 0, contrast: 0 };
 export type Adjust = typeof NO_ADJUST;
@@ -25,20 +26,20 @@ const TOOL_HELP: Record<MaskTool, string> = {
 	lasso: "Drag around an area. The area gets the selected layer.",
 };
 
-export function PaintRibbon({ mv, mask, hasMaskSrc, sat, busy, surface2d, setFlat, setMv, reloadCfg, openRemap, openClean, openNewCfg, hasCfg }: {
+export function PaintRibbon({ mv, mask, hasMaskSrc, sat, busy, setMv, reloadCfg, openRemap, openClean, openNewCfg, hasCfg, exportMask, exportSat }: {
 	mv: MaskView;
 	mask?: MaskInfo;
 	hasMaskSrc: boolean;
 	sat?: Size;
 	busy: string;
-	surface2d: boolean;
-	setFlat: (flat: boolean) => void;
 	setMv: (c: MvChange) => void;
 	reloadCfg: () => void;
 	openRemap: () => void;
 	openClean: () => void;
 	openNewCfg: () => void;
 	hasCfg: boolean;
+	exportMask: () => void;
+	exportSat: () => void;
 }) {
 	const busyOrNo = !inTauri || !!busy;
 	return (
@@ -63,9 +64,9 @@ export function PaintRibbon({ mv, mask, hasMaskSrc, sat, busy, surface2d, setFla
 					<RBtn key={t} icon={SAT_ICON[t]} label={t[0].toUpperCase() + t.slice(1)} disabled={!sat} on={mv.satTool === t} onClick={() => setMv({ satTool: t })} title={SAT_HELP[t]} />
 				))}
 			</Group>
-			<Group label="View">
-				<RBtn icon="artboard-line" label="2D painter" on={surface2d} onClick={() => setFlat(true)} title="Paint in the 2D view (all tools)" />
-				<RBtn icon="landscape-line" label="3D view" on={!surface2d} onClick={() => setFlat(false)} title="Paint on the 3D terrain (all mask tools)" />
+			<Group label="Export">
+				<RBtn icon="file-download-line" label="Mask PNG" disabled={busyOrNo || (!mask && !hasMaskSrc)} onClick={exportMask} title="Write the mask as one RGB PNG with the palette colors. Without layers.cfg: write the mask image (for example after Clean)." />
+				<RBtn icon="file-download-line" label="Satellite PNG" disabled={busyOrNo || !sat} onClick={exportSat} title="Write the satellite image as one 8-bit RGB PNG" />
 			</Group>
 		</>
 	);
@@ -111,8 +112,9 @@ export function PaintPanel(p: {
 	satFromMaskAll: () => void;
 	// The ground texture of each palette index ("" for none), for the satellite blend.
 	textures: string[];
-	onError: (e: string) => void;
+	onError: Say;
 }) {
+	const k = p.mv.metersPerPx();
 	const { mv, setMv, mask, sat, terrain, busy, adj, setAdj, applyAdjust, texture, openTexture, loadTexture, satFollow, setSatFollow, hasTextures, byHeight, setByHeight, paintByHeight, satFromMaskAll, textures, onError } = p;
 	return (
 		<>
@@ -144,7 +146,7 @@ export function PaintPanel(p: {
 			{mv.target === "mask" && (mv.tool === "polygon" || mv.tool === "lasso") && (
 				<label title="On: the polygon or the lasso restores the imported mask inside the shape (the same as the eraser). Off: it paints the selected layer."><input type="checkbox" checked={mv.polyErase} onChange={(e) => setMv({ polyErase: e.target.checked })} />Erase inside</label>
 			)}
-			<label className="field-row" title="Brush radius in pixels. Keys [ and ].">Radius px <input type="number" min={0.5} step={1} value={Number(mv.radius.toFixed(1))} onChange={(e) => setMv({ radius: Math.max(0.5, Number(e.target.value) || 0.5) })} /></label>
+			<label className="field-row" title={`Brush radius in meters${k ? ` (${+(mv.radius / k).toFixed(1)} px of the ${mv.target === "mask" ? "mask" : "satellite image"})` : ""}. Ctrl+wheel or the keys ${keyText("paint.smaller")} and ${keyText("paint.larger")}.`}>Radius m {num(mv.radius, (v) => setMv({ radius: Math.max(0.1, v) }), 1, 0.1)}</label>
 			<label className="field-row" title="Part of the radius with full opacity. Mask: below 1, the edge is dithered, and each pixel keeps an exact palette color. Satellite: the edge blends.">Hardness <input type="range" min={0} max={1} step={0.05} value={mv.hardness} onChange={(e) => setMv({ hardness: Number(e.target.value) })} /></label>
 			<label className="field-row" title="Mask: below 1, the brush sets only some pixels (dithered). Satellite: the strength of the blend. One stroke never goes above this value, except smooth.">Opacity <input type="range" min={0.05} max={1} step={0.05} value={mv.opacity} onChange={(e) => setMv({ opacity: Number(e.target.value) })} /></label>
 			{mv.target === "mask" && mask && <>

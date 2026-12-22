@@ -5,12 +5,14 @@
 //! user can delete the glTF folder at any time: the tool exports the models again when it needs them. The .gltf keeps the model path
 //! in `asset.extras["bi:source"]`. In memory, the tool packs the two files into GLB: `p3d` reads GLB bytes as an ODOL file.
 //! The export has the least detailed visual LOD and the special LODs (geometry, memory, land contact, roadway, paths). It has no
-//! clip flags ("On surface") and no proxies. The export flips z (glTF is right-handed). The reader flips z back, so that the mesh is
+//! proxies, and no clip flag for each vertex: the extras flag `bi:surfaceSnap` puts all vertices of a LOD "On surface" (see `lod`). The export flips z (glTF is right-handed). The reader flips z back, so that the mesh is
 //! in the same model space as the ODOL reader gives.
-use crate::p3d::{Mesh, Odol};
+use crate::p3d::{Mesh, Odol, CLIP_LAND_ON};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// binarize_x64.exe and the glTF folder (Settings tab, Paths). None: the tool does not export models.
 static SETTINGS: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
@@ -58,11 +60,10 @@ fn library_paths(vdf: &str) -> Vec<PathBuf> {
 		.collect()
 }
 
-/// Read a model file. When no reader for binarized files is registered, an ODOL model comes from its export in the glTF folder,
-/// as GLB bytes. The tool exports the model again when the .gltf file is not there or is older than the model.
+/// Read a model file. An ODOL model comes from its export in the glTF folder, as GLB bytes. The tool exports the model again when the .gltf file is not there or is older than the model.
 pub fn read_model(model: &Path) -> Result<Vec<u8>, String> {
 	let b = std::fs::read(model).map_err(|e| format!("{}: {e}", model.display()))?;
-	if !b.starts_with(b"ODOL") || crate::binarized::available() {
+	if !b.starts_with(b"ODOL") {
 		return Ok(b);
 	}
 	let Some((exe, folder)) = SETTINGS.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
@@ -114,9 +115,11 @@ fn export(exe: &Path, model: &Path, out: &Path) -> Result<Vec<u8>, String> {
 		));
 	}
 	let gltf = model.with_extension("gltf");
-	// binarize writes over files with these names. Do not remove a file that the user made.
+	// binarize writes over files with these names. Do not remove a file that the user made. An export of this model that did not get
+	// to its end (the PC or the tool stopped) can go.
+	let own = is_export_of(&gltf, model);
 	for p in [&gltf, &model.with_extension("bin")] {
-		if p.exists() {
+		if !own && p.exists() {
 			return Err(format!("{}: this file is next to the model. The export would write over it. Move it, then try again.", p.display()));
 		}
 	}
@@ -128,8 +131,13 @@ fn export(exe: &Path, model: &Path, out: &Path) -> Result<Vec<u8>, String> {
 	#[cfg(not(windows))]
 	cmd.arg(format!("-inputFile={}", model.display()));
 	crate::paaconv::hide_window(&mut cmd);
-	let run = cmd.output().map_err(|e| format!("{}: {e}", exe.display()))?;
-	let text = std::fs::read_to_string(&gltf).map_err(|_| format!("{}: binarize did not export the model (exit code {:?})", model.display(), run.status.code()))?;
+	let Some(code) = run(&mut cmd, TIME_LIMIT).map_err(|e| format!("{}: {e}", exe.display()))? else {
+		for p in [&gltf, &model.with_extension("bin")] {
+			let _ = std::fs::remove_file(p);
+		}
+		return Err(format!("{}: binarize did not end in {} s", model.display(), TIME_LIMIT.as_secs()));
+	};
+	let text = std::fs::read_to_string(&gltf).map_err(|_| format!("{}: binarize did not export the model (exit code {code:?})", model.display()))?;
 	let j: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", gltf.display()))?;
 	let uri = j["buffers"][0]["uri"].as_str().ok_or_else(|| format!("{}: no buffer", gltf.display()))?;
 	let bin_file = gltf.with_file_name(Path::new(uri).file_name().unwrap_or_default());
@@ -143,9 +151,37 @@ fn export(exe: &Path, model: &Path, out: &Path) -> Result<Vec<u8>, String> {
 	// The .gltf goes last: its time tells that the export is complete (see fresh).
 	std::fs::write(&out_bin, &bin).map_err(|e| format!("{}: {e}", out_bin.display()))?;
 	std::fs::write(out, &text).map_err(|e| format!("{}: {e}", out.display()))?;
-	let _ = std::fs::remove_file(&gltf);
+	// The .gltf goes last: it tells that the files are an export (see is_export_of).
 	let _ = std::fs::remove_file(&bin_file);
+	let _ = std::fs::remove_file(&gltf);
 	glb(text.as_bytes(), &bin)
+}
+
+/// The longest time of one binarize run. A large building takes some seconds.
+const TIME_LIMIT: Duration = Duration::from_secs(300);
+
+/// Run a program. Gives its exit code, or None when it does not end in the time `limit` (it is stopped then).
+fn run(cmd: &mut std::process::Command, limit: Duration) -> std::io::Result<Option<Option<i32>>> {
+	let end = Instant::now() + limit;
+	let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+	loop {
+		if let Some(s) = child.try_wait()? {
+			return Ok(Some(s.code()));
+		}
+		if Instant::now() > end {
+			child.kill()?;
+			child.wait()?;
+			return Ok(None);
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	}
+}
+
+/// True when the .gltf file is an export of this model by binarize (`bi:source`).
+fn is_export_of(gltf: &Path, model: &Path) -> bool {
+	let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
+	let source = std::fs::read(gltf).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|j| j["asset"]["extras"]["bi:source"].as_str().map(norm));
+	source.is_some_and(|s| s == norm(&model.to_string_lossy()))
 }
 
 /// Replace the buffer URI `old` of a .gltf text with `new`. The text keeps its format. When the text has the URI in another form,
@@ -329,6 +365,11 @@ pub fn lod(b: &[u8], o: &Odol, lod: usize) -> Result<Mesh, String> {
 		m.uv1.clear();
 	}
 	let extras = &mesh["extras"];
+	// "On surface": the game puts the vertices on the terrain (decals). No export with the flag is known yet, so it can be on the mesh,
+	// the node, or the file.
+	if [extras, &j["nodes"][node]["extras"], &j["asset"]["extras"]].iter().any(|e| e["bi:surfaceSnap"] == true) {
+		m.clip = vec![CLIP_LAND_ON; m.positions.len()];
+	}
 	m.properties = extras["bi:properties"]
 		.as_object()
 		.into_iter()
@@ -364,6 +405,11 @@ mod tests {
 
 	/// A small export: a visual LOD (one triangle), a geometry LOD with properties and a selection, and land contact points.
 	fn sample() -> Vec<u8> {
+		sample_with(json!({}))
+	}
+
+	/// `node`: the extras of the node of the visual LOD.
+	fn sample_with(node: Value) -> Vec<u8> {
 		let mut bin = Vec::new();
 		let mut put = |v: &[f32]| v.iter().for_each(|x| bin.extend(x.to_le_bytes()));
 		// Visual positions (0), normals (36), uvs (72), geometry positions (96), land contact (132).
@@ -388,7 +434,7 @@ mod tests {
 					"extras": {"bi:properties": {"placement": "slopelandcontact", "map": "house"}, "bi:namedSelections": [{"name": "door_1", "points": [1, 2]}]}},
 				{"primitives": [{"attributes": {"POSITION": 4}, "mode": 0}]}
 			],
-			"nodes": [{"name": "4", "mesh": 0}, {"name": "geometry", "mesh": 1}, {"name": "shadowVolume", "mesh": 0}, {"name": "landContact", "mesh": 2}],
+			"nodes": [{"name": "4", "mesh": 0, "extras": node}, {"name": "geometry", "mesh": 1}, {"name": "shadowVolume", "mesh": 0}, {"name": "landContact", "mesh": 2}],
 			"materials": [
 				{"name": "a3\\x\\data\\house.rvmat", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}},
 				{"name": "default"}
@@ -418,13 +464,49 @@ mod tests {
 		assert_eq!(g.selections, vec![("door_1".to_string(), vec![1, 2])]);
 		assert!(g.properties.contains(&("map".to_string(), "house".to_string())));
 		assert_eq!(lod(&b, &o, 2).unwrap().positions.len(), 2);
-		// The p3d functions read the GLB as an ODOL model, with no reader for binarized files.
+		// The p3d functions read the GLB as an ODOL model.
 		let m = crate::p3d::mesh(&b, true).unwrap();
 		assert_eq!(m.offset, [0.5, 1.0, -2.0]);
 		assert_eq!(m.land_contact, vec![[0.0, -0.5, 0.0], [1.0, -0.5, 0.0]]);
 		assert_eq!(crate::p3d::geometry_mesh(&b).unwrap().positions[0], [0.0, 0.0, -2.0]);
 		assert_eq!(crate::p3d::map_type(&b).as_deref(), Some("house"));
 		assert_eq!(crate::building::model_info(&b).unwrap().doors.len(), 1);
+	}
+
+	#[test]
+	fn surface_snap_puts_the_vertices_of_a_lod_on_the_terrain() {
+		let b = sample_with(json!({"bi:surfaceSnap": true}));
+		let o = read(&b).unwrap();
+		assert_eq!(lod(&b, &o, 0).unwrap().clip, vec![CLIP_LAND_ON; 3]);
+		assert!(lod(&b, &o, 1).unwrap().clip.is_empty());
+		let b = sample_with(json!({"bi:surfaceSnap": false}));
+		assert!(lod(&b, &read(&b).unwrap(), 0).unwrap().clip.is_empty());
+	}
+
+	#[test]
+	fn knows_the_exports_of_a_model() {
+		let d = std::env::temp_dir().join(format!("terrain_gltf_own_{}", std::process::id()));
+		std::fs::create_dir_all(&d).unwrap();
+		let f = d.join("house.gltf");
+		assert!(!is_export_of(&f, Path::new("P:\\a3\\x\\House.p3d")));
+		std::fs::write(&f, r#"{"asset": {"extras": {"bi:source": "p:\\a3\\x\\house.p3d"}}}"#).unwrap();
+		assert!(is_export_of(&f, Path::new("P:\\a3\\x\\House.p3d")));
+		assert!(!is_export_of(&f, Path::new("P:\\a3\\y\\House.p3d")));
+		std::fs::write(&f, r#"{"asset": {}}"#).unwrap();
+		assert!(!is_export_of(&f, Path::new("P:\\a3\\x\\House.p3d")));
+		std::fs::remove_dir_all(&d).unwrap();
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_program_that_does_not_end_is_stopped() {
+		let sh = |t: &str| {
+			let mut c = std::process::Command::new("sh");
+			c.args(["-c", t]);
+			c
+		};
+		assert_eq!(run(&mut sh("exit 3"), Duration::from_secs(9)).unwrap(), Some(Some(3)));
+		assert_eq!(run(&mut sh("exec sleep 60"), Duration::from_millis(100)).unwrap(), None);
 	}
 
 	#[test]

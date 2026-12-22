@@ -1,98 +1,22 @@
-// 2D painter: the satellite image with the layer mask on top. The image data stays in the Rust core.
-// The view loads both images in tiles of 512 x 512 px at a level of detail. Mask level n uses every 2^n-th pixel,
-// satellite level n is the mean of 2^n x 2^n pixels. The paint target selects the image that the tools change.
-// Mouse: left paints with the tool, right or middle drag pans, wheel zooms. Keys: [ and ] brush size, Ctrl+Z, Ctrl+Y,
-// Enter closes the polygon, Backspace removes its last point, Escape cancels it.
+// The paint tools of the mask and the satellite image. The image data stays in the Rust core. The paint target selects the image that
+// the tools change. The 3D view and the map from above (paint3d.ts) give the image points of the mouse.
 // Satellite: Ctrl+click picks the color (color tool), Alt+click sets the clone source.
-import { maskEndStroke, maskFill, maskPaint, maskPolygon, maskRegion, maskUndo, satEndStroke, satPaint, satAdjust, satPick, satRegion, satUndo, type MaskInfo, type SatAdjust, type Rect, type SatTool, type TileLayers } from "./data";
-import { actionFor } from "./keys";
+import { maskEndStroke, maskFill, maskPaint, maskPolygon, maskUndo, satEndStroke, satPaint, satAdjust, satPick, satUndo, type MaskInfo, type SatAdjust, type Rect, type SatTool } from "./data";
 import { setting } from "./settings";
+import type { Say } from "./messages";
 
 export type MaskTool = "brush" | "erase" | "fill" | "polygon" | "lasso";
-const TILE = 512;
-// Largest number of tiles in each cache.
-const CACHE = 300;
+type Target = "mask" | "sat";
 
-interface Tile {
-	level: number;
-	tx: number;
-	ty: number;
-	bmp?: ImageBitmap;
-	data?: Uint8Array;
-	// The tile changed after its data was read.
-	stale: boolean;
-	// Value of `seq` at the last change, and at the last request.
-	changed: number;
-	asked: number;
-	used: number;
-}
-
-// Tiles of one image at levels of detail. `fetch` gives the raw data and the RGBA pixels of one tile.
-class TileCache {
-	tiles = new Map<string, Tile>();
-	private loading = 0;
-	private seq = 0;
-	constructor(private fetch: (level: number, x: number, y: number) => Promise<{ data: Uint8Array; rgba: Uint8ClampedArray<ArrayBuffer> }>, private redraw: () => void, private error: (e: string) => void) {}
-
-	clear() {
-		this.tiles.forEach((t) => t.bmp?.close());
-		this.tiles.clear();
-	}
-
-	changed(r: Rect) {
-		this.seq++;
-		for (const t of this.tiles.values()) {
-			const s = TILE << t.level;
-			if (t.tx * s < r[2] && (t.tx + 1) * s > r[0] && t.ty * s < r[3] && (t.ty + 1) * s > r[1]) {
-				t.stale = true;
-				t.changed = this.seq;
-			}
-		}
-	}
-
-	// Get a tile. Load it when it is missing or stale, and `load` is true.
-	get(level: number, tx: number, ty: number, load = true): Tile {
-		const key = `${level}/${tx}/${ty}`;
-		let t = this.tiles.get(key);
-		if (!t) {
-			t = { level, tx, ty, stale: true, changed: 0, asked: -1, used: 0 };
-			this.tiles.set(key, t);
-		}
-		t.used = performance.now();
-		if (load && t.stale && t.asked < this.seq && this.loading < 6) {
-			const tile = t;
-			const asked = this.seq;
-			tile.asked = asked;
-			this.loading++;
-			this.fetch(level, tx * TILE, ty * TILE)
-				.then(async ({ data, rgba }) => {
-					const bmp = await createImageBitmap(new ImageData(rgba, TILE, TILE));
-					tile.bmp?.close();
-					tile.bmp = bmp;
-					tile.data = data;
-					tile.stale = tile.changed > asked;
-				})
-				.catch((e) => this.error(String(e)))
-				.finally(() => {
-					this.loading--;
-					this.redraw();
-				});
-		}
-		return t;
-	}
-
-	evict() {
-		if (this.tiles.size <= CACHE) return;
-		const old = [...this.tiles.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, this.tiles.size - CACHE);
-		for (const [k, t] of old) {
-			t.bmp?.close();
-			this.tiles.delete(k);
-		}
-	}
+// The brush radius (meters) one step larger or smaller.
+export function stepRadius(r: number, larger: boolean, min: number): number {
+	const k = setting("brushStep");
+	const v = r * (larger ? k : 1 / k);
+	return Math.max(min, Math.min(2000, Number(v.toPrecision(3))));
 }
 
 interface Stroke {
-	cache: TileCache;
+	target: Target;
 	send: (pts: number[][]) => Promise<Rect | null>;
 	end: () => Promise<void>;
 	// The last point that was sent, and the points that wait.
@@ -103,13 +27,8 @@ interface Stroke {
 	changed?: boolean;
 	// The mouse button is up. The stroke ends after the last points.
 	done: boolean;
-}
-
-export interface MaskCursor {
-	x: number;
-	y: number;
-	// Palette index under the cursor, -1 when it is not known.
-	color: number;
+	// The stroke is closed in the core, and its undo step is made.
+	close: () => void;
 }
 
 export class MaskView {
@@ -128,14 +47,15 @@ export class MaskView {
 	// Clone source point, and the offset (source minus destination) after the first stroke.
 	cloneSrc?: number[];
 	cloneOff?: number[];
-	// Brush radius in pixels.
+	// Brush radius in meters: the mask and the satellite image can have different sizes in pixels.
 	radius = 8;
 	hardness = 1;
 	opacity = 1;
 	// Opacity of the mask over the satellite image.
 	overlay = 0.6;
-	onCursor?: (c: MaskCursor | null) => void;
-	onError?: (e: string) => void;
+	// The width of the map in meters (0: no map).
+	mapWidth: () => number = () => 0;
+	onError?: Say;
 	// Called after a key or a click changes a setting, so that the UI can show it.
 	onKey?: () => void;
 	// Goes up with each change of the mask or the satellite image (for the project file). onChange is called after it.
@@ -147,169 +67,104 @@ export class MaskView {
 	// The editor puts it on its undo list, so that one Ctrl+Z works for all changes (see undoIn).
 	// `join`: the step belongs to the step before it (the satellite paint after a mask change, see `follow`).
 	onStep?: (target: "mask" | "sat", join?: boolean) => void;
+	// Goes up when another image comes (open, resize): the undo steps of the image before it do not change the new image. onNewImage is
+	// called after it.
+	image = { mask: 0, sat: 0 };
+	onNewImage?: (target: Target) => void;
 	// After each mask change: paint the satellite image under it (sat_from_mask). Its undo step joins the mask step.
 	follow?: () => Promise<Rect | null>;
 	// Paint the satellite image from the mask (the App sets it with the ground textures and their size): inside the polygons (pixels of
 	// the satellite image), or the whole image (null).
 	fromMask?: (rings: number[][][] | null) => Promise<Rect | null>;
-	// Ctrl+Z and Ctrl+Y in the 2D view. They go to the editor undo list.
-	onUndo?: (redo: boolean) => void;
-	// Middle mouse: move the 3D camera to an image point (click, or drag to move it). cameraPose gives the 3D camera in image
-	// pixels for the marker (yaw 0 is north, counterclockwise).
-	onCamera?: (p: number[]) => void;
-	cameraPose?: () => { x: number; y: number; yaw: number } | null;
-	// The game tiles of the tile check (Export page): the outline of each tile, the tiles with more than 6 layers in red, and the tile
-	// that "Show" selected (focus) in yellow. Null: not shown.
-	tileGrid: { tiles: TileLayers[]; focus?: [number, number] } | null = null;
-	private camDrag = false;
-	private ctx: CanvasRenderingContext2D;
-	// The mask tiles are drawn here with full opacity, then on the view with the overlay opacity. So two levels do not add up.
-	private layer = document.createElement("canvas");
-	private lctx = this.layer.getContext("2d")!;
-	// CSS pixels for each image pixel, and the image pixel at the top-left corner of the view.
-	private scale = 1;
-	private ox = 0;
-	private oy = 0;
-	private lut = new Uint32Array(256);
-	private maskTiles: TileCache;
-	private satTiles: TileCache;
 	// Paint jobs run one after the other.
 	private queue: Promise<unknown> = Promise.resolve();
+	// The end of the last brush stroke. The next stroke or paint action starts in the core after it, so that each one is its own undo
+	// step there, as in the undo list of the editor.
+	private strokes: Promise<void> = Promise.resolve();
+	// Strokes and paint actions without an undo step yet. Undo waits for them (see Editor.hold).
+	private open = 0;
 	// The open brush stroke. The mouse points wait in `pending` while a paint request runs. Then they go in one request,
 	// so that the requests do not wait in a long queue.
 	private stroke?: Stroke;
-	private poly: number[][] = [];
-	private lasso = false;
-	private pan?: { x: number; y: number };
-	private mouse?: { x: number; y: number };
-	private drawQueued = false;
-
-	constructor(private canvas: HTMLCanvasElement) {
-		this.ctx = canvas.getContext("2d")!;
-		const err = (e: string) => this.onError?.(e);
-		this.maskTiles = new TileCache(async (l, x, y) => {
-			const data = await maskRegion(l, x, y, TILE, TILE);
-			return { data, rgba: this.rgba(data) };
-		}, () => this.redraw(), err);
-		this.satTiles = new TileCache(async (l, x, y) => {
-			const data = await satRegion(l, x, y, TILE, TILE);
-			return { data, rgba: new Uint8ClampedArray(data.buffer as ArrayBuffer) };
-		}, () => this.redraw(), err);
-		new ResizeObserver(() => this.redraw()).observe(canvas);
-		canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-		// No auto scroll on the middle button: it moves the 3D camera.
-		canvas.addEventListener("mousedown", (e) => e.button === 1 && e.preventDefault());
-		canvas.addEventListener("pointerdown", (e) => this.down(e));
-		canvas.addEventListener("pointermove", (e) => this.move(e));
-		canvas.addEventListener("pointerup", (e) => this.up(e));
-		canvas.addEventListener("pointerleave", () => {
-			this.mouse = undefined;
-			this.onCursor?.(null);
-			this.redraw();
-		});
-		canvas.addEventListener("dblclick", () => this.isPolygon() && this.closePolygon());
-		canvas.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
-		canvas.addEventListener("keydown", (e) => this.key(e));
-	}
 
 	setMask(info: MaskInfo) {
 		this.info = info;
-		// The bytes R, G, B, A in memory order (little-endian). Index 255 (outside) stays transparent.
-		this.lut.fill(0);
-		info.colors.forEach((c, i) => (this.lut[i] = ((255 << 24) | (c[2] << 16) | (c[1] << 8) | c[0]) >>> 0));
-		this.maskTiles.clear();
 		this.color = 0;
-		this.poly = [];
 		// The mask is the default paint target.
 		this.target = "mask";
-		this.fit();
+		this.newImage("mask");
+	}
+
+	// The open mask has a new size. The layers and the selected layer stay.
+	setMaskSize(info: MaskInfo) {
+		this.info = info;
+		this.newImage("mask");
+	}
+
+	private newImage(target: Target) {
+		this.image[target]++;
+		this.onNewImage?.(target);
 	}
 
 	setSatellite(size: { width: number; height: number }) {
 		this.sat = size;
-		this.satTiles.clear();
 		this.cloneSrc = this.cloneOff = undefined;
 		if (!this.info) this.target = "sat";
-		this.fit();
+		this.newImage("sat");
 	}
 
-	// Size of the images. The mask and the satellite image have the same size.
+	// The size of the image that the tools change. The mask and the satellite image can have different sizes.
 	size(): { width: number; height: number } | undefined {
-		return this.info ?? this.sat;
+		return this.target === "sat" ? this.sat : this.info;
 	}
 
-	// RGBA pixels of palette indices.
-	rgba(ids: Uint8Array): Uint8ClampedArray<ArrayBuffer> {
-		const out = new Uint8ClampedArray(ids.length * 4);
-		const u = new Uint32Array(out.buffer);
-		for (let i = 0; i < ids.length; i++) u[i] = this.lut[ids[i]];
-		return out;
-	}
-
-	fit() {
+	// Meters for each pixel of the image that the tools change (0: no map or no image).
+	metersPerPx(): number {
 		const z = this.size();
-		if (!z) return;
-		const r = this.canvas.getBoundingClientRect();
-		this.scale = Math.min(r.width / z.width, r.height / z.height) * 0.95 || 1;
-		this.ox = z.width / 2 - r.width / 2 / this.scale;
-		this.oy = z.height / 2 - r.height / 2 / this.scale;
-		this.redraw();
+		return z ? this.mapWidth() / z.width : 0;
 	}
 
-	// Zoom to an image area (pixels) and put it at the center of the view.
-	showRect(r: Rect) {
-		const c = this.canvas.getBoundingClientRect();
-		if (!c.width || !c.height) return;
-		this.scale = Math.min(c.width / Math.max(1, r[2] - r[0]), c.height / Math.max(1, r[3] - r[1])) * 0.9;
-		this.center([(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]);
+	// An area of the mask (pixels) as an area of the satellite image.
+	toSat(r: Rect): Rect {
+		const [m, s] = [this.info, this.sat];
+		if (!m || !s) return r;
+		const [kx, ky] = [s.width / m.width, s.height / m.height];
+		return [Math.floor(r[0] * kx), Math.floor(r[1] * ky), Math.min(s.width, Math.ceil(r[2] * kx)), Math.min(s.height, Math.ceil(r[3] * ky))];
 	}
 
-	// Put an image point (pixels) at the center of the view. The zoom does not change.
-	center(p: number[]) {
-		const r = this.canvas.getBoundingClientRect();
-		this.ox = p[0] - r.width / 2 / this.scale;
-		this.oy = p[1] - r.height / 2 / this.scale;
-		this.redraw();
-	}
-
-	// The mask changed outside the view (a shape action): load the tiles of the area again.
+	// The mask changed outside the view (a shape action).
 	maskChanged(r: Rect) {
 		this.maskStep();
-		this.maskTiles.changed(r);
 		this.onPainted?.("mask", r);
 		this.version++;
 		this.onChange?.();
-		this.redraw();
 	}
 
 	// A change of the satellite image by a job outside the view (for example the imprint of objects): one undo step.
 	satStep(f: () => Promise<Rect | null>): Promise<unknown> {
-		return this.job(f, this.satTiles, true);
+		return this.action(f, "sat");
 	}
 
-	// The view of the satellite image changed without an undo step (the preview of the shade layer): load the tiles of the area again.
+	// The view of the satellite image changed without an undo step (the preview of the shade layer).
 	satRefresh(r: Rect) {
-		this.satTiles.changed(r);
 		this.onPainted?.("sat", r);
-		this.redraw();
 	}
 
 	// Change the colors of the whole satellite image (one undo step of the satellite image).
 	adjustSat(a: SatAdjust): Promise<unknown> {
-		return this.job(() => satAdjust(a), this.satTiles, true);
+		return this.action(() => satAdjust(a), "sat");
 	}
 
 	// Paint a band of one color on the satellite image along the points (pixels). `join`: the undo step joins the mask step before it
 	// (a shape action paints the mask first).
 	satBand(points: number[][], radius: number, hardness: number, rgb: number[], join: boolean): Promise<unknown> {
-		return this.job(
+		return this.action(
 			async () => {
 				const r = await satPaint(points, radius, hardness, 1, "color", rgb, [0, 0]);
 				await satEndStroke();
 				return r;
 			},
-			this.satTiles,
-			true,
+			"sat",
 			join,
 		);
 	}
@@ -318,45 +173,65 @@ export class MaskView {
 	satFromMask(rings: number[][][] | null): Promise<unknown> {
 		const f = this.fromMask;
 		if (!f) return Promise.reject("open a satellite image first");
-		return this.job(() => f(rings), this.satTiles, true);
+		return this.action(() => f(rings), "sat");
 	}
 
 	// Resolves when all paint jobs that are queued now are done.
 	idle(): Promise<unknown> {
-		return this.queue;
+		return this.strokes.then(() => this.queue);
 	}
 
 	// A mask change is one undo step; then the satellite image follows it (an option).
 	private maskStep() {
 		this.onStep?.("mask");
-		if (this.follow && this.sat) this.job(this.follow, this.satTiles, true, true);
+		if (this.follow && this.sat) this.job(this.follow, "sat", true, true);
 	}
 
 	// Undo or redo one step of the core undo list of an image. Only the editor undo list calls this (see onStep).
 	undoIn(target: "mask" | "sat", redo: boolean) {
-		if (target === "sat") this.job(() => satUndo(redo), this.satTiles);
-		else this.job(() => maskUndo(redo), this.maskTiles);
+		if (target === "sat") this.job(() => satUndo(redo), "sat");
+		else this.job(() => maskUndo(redo), "mask");
 	}
 
 	// Run a paint job after the jobs before it. Show its changed area. `step`: a change of pixels is one undo step.
-	private job(f: () => Promise<Rect | null | void>, cache: TileCache, step = false, join = false): Promise<Rect | null | void> {
+	private job(f: () => Promise<Rect | null | void>, target: Target, step = false, join = false): Promise<Rect | null | void> {
 		return (this.queue = this.queue.then(f).then(
 			(r) => {
 				if (!r) return;
-				const target = cache === this.satTiles ? "sat" : "mask";
 				if (step) {
 					if (target === "mask") this.maskStep();
 					else this.onStep?.(target, join);
 				}
-				cache.changed(r);
 				this.onPainted?.(target, r);
 				this.version++;
 				this.onChange?.();
-				this.redraw();
 				return r;
 			},
-			(e) => this.onError?.(String(e)),
+			(e) => this.onError?.(String(e), "error"),
 		));
+	}
+
+	// True while a stroke or a paint action has no undo step yet.
+	painting(): boolean {
+		return this.open > 0;
+	}
+
+	// Start a stroke after the end of the stroke before it.
+	private start(s: Stroke) {
+		const before = this.strokes;
+		this.open++;
+		s.busy = true;
+		this.strokes = new Promise((r) => (s.close = () => (this.open--, r())));
+		before.then(() => {
+			s.busy = false;
+			this.flush(s);
+		});
+	}
+
+	// A paint action (one undo step) after the end of the brush strokes.
+	private action(f: () => Promise<Rect | null | void>, target: Target, join = false): Promise<unknown> {
+		this.open++;
+		return this.strokes.then(() => this.job(f, target, true, join)).finally(() => this.open--);
 	}
 
 	// Send the waiting points of a stroke, or end the stroke when the mouse button is up and all points are sent.
@@ -365,12 +240,12 @@ export class MaskView {
 		if (!s.pending.length) {
 			if (s.done) {
 				s.done = false;
-				this.job(s.end, s.cache).then(() => {
+				this.job(s.end, s.target).then(() => {
 					if (s.changed) {
-						if (s.cache === this.satTiles) this.onStep?.("sat");
+						if (s.target === "sat") this.onStep?.("sat");
 						else this.maskStep();
 					}
-					this.redraw();
+					s.close();
 				});
 			}
 			return;
@@ -379,225 +254,27 @@ export class MaskView {
 		s.last = s.pending[s.pending.length - 1];
 		s.pending = [];
 		s.busy = true;
-		this.job(() => s.send(pts), s.cache).then((r) => {
+		this.job(() => s.send(pts), s.target).then((r) => {
 			s.changed ||= !!r;
 			s.busy = false;
 			this.flush(s);
 		});
 	}
 
-	private top(): number {
-		const z = this.size();
-		let l = 0;
-		while (z && Math.max(z.width, z.height) > TILE << l) l++;
-		return l;
-	}
-
-	private level(): number {
-		return Math.max(0, Math.min(this.top(), Math.floor(Math.log2(1 / this.scale))));
-	}
-
-	private toImage(e: { offsetX: number; offsetY: number }): number[] {
-		return [this.ox + e.offsetX / this.scale, this.oy + e.offsetY / this.scale];
-	}
-
-	redraw() {
-		if (this.drawQueued) return;
-		this.drawQueued = true;
-		requestAnimationFrame(() => {
-			this.drawQueued = false;
-			this.draw();
-		});
-	}
-
-	// Draw the tiles of one image that the view shows: the top level first, as the background while finer tiles load.
-	private drawTiles(g: CanvasRenderingContext2D, cache: TileCache, z: { width: number; height: number }, w: number, h: number) {
-		const top = this.top();
-		for (const l of this.level() === top ? [top] : [top, this.level()]) {
-			const s = TILE << l;
-			const x0 = Math.max(0, Math.floor(this.ox / s));
-			const y0 = Math.max(0, Math.floor(this.oy / s));
-			const x1 = Math.min(Math.ceil(z.width / s), Math.ceil((this.ox + w / this.scale) / s));
-			const y1 = Math.min(Math.ceil(z.height / s), Math.ceil((this.oy + h / this.scale) / s));
-			for (let ty = y0; ty < y1; ty++) {
-				for (let tx = x0; tx < x1; tx++) {
-					// During a stroke, the background level waits: it is slow to make again, and the finer level covers it.
-					const t = cache.get(l, tx, ty, !(this.stroke && l === top && top !== this.level()));
-					if (t.bmp) g.drawImage(t.bmp, tx * s, ty * s, s, s);
-				}
-			}
-		}
-		cache.evict();
-	}
-
-	private draw() {
-		const c = this.canvas;
-		const dpr = window.devicePixelRatio;
-		const r = c.getBoundingClientRect();
-		if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) {
-			c.width = Math.round(r.width * dpr);
-			c.height = Math.round(r.height * dpr);
-		}
-		// The view is hidden (3D view).
-		if (!c.width || !c.height) return;
-		const g = this.ctx;
-		g.setTransform(1, 0, 0, 1, 0, 0);
-		g.fillStyle = "#1e2124";
-		g.fillRect(0, 0, c.width, c.height);
-		const z = this.size();
-		if (!z) return;
-		const k = dpr * this.scale;
-		g.setTransform(k, 0, 0, k, -this.ox * k, -this.oy * k);
-		g.fillStyle = "#000";
-		g.fillRect(0, 0, z.width, z.height);
-		// Zoomed in, the pixels show as squares.
-		g.imageSmoothingEnabled = this.scale < 1;
-		if (this.sat) this.drawTiles(g, this.satTiles, z, r.width, r.height);
-		if (this.info) {
-			const m = this.lctx;
-			if (this.layer.width !== c.width || this.layer.height !== c.height) [this.layer.width, this.layer.height] = [c.width, c.height];
-			m.setTransform(1, 0, 0, 1, 0, 0);
-			m.clearRect(0, 0, c.width, c.height);
-			m.setTransform(k, 0, 0, k, -this.ox * k, -this.oy * k);
-			m.imageSmoothingEnabled = false;
-			this.drawTiles(m, this.maskTiles, z, r.width, r.height);
-			g.setTransform(1, 0, 0, 1, 0, 0);
-			g.globalAlpha = this.overlay;
-			g.drawImage(this.layer, 0, 0);
-			g.globalAlpha = 1;
-		}
-		g.setTransform(dpr, 0, 0, dpr, 0, 0);
-		const sx = (x: number) => (x - this.ox) * this.scale;
-		const sy = (y: number) => (y - this.oy) * this.scale;
-		if (this.tileGrid) this.drawTileGrid(g, sx, sy);
-		g.strokeStyle = "#fff";
-		g.lineWidth = 1;
-		if (this.poly.length) {
-			g.beginPath();
-			this.poly.forEach((p, i) => (i ? g.lineTo(sx(p[0]), sy(p[1])) : g.moveTo(sx(p[0]), sy(p[1]))));
-			if (this.mouse && !this.lasso) g.lineTo(this.mouse.x, this.mouse.y);
-			g.stroke();
-		}
-		if (this.mouse && this.isBrush()) {
-			g.beginPath();
-			g.arc(this.mouse.x, this.mouse.y, Math.max(this.radius * this.scale, 1), 0, Math.PI * 2);
-			g.stroke();
-		}
-		// The 3D camera: a dot with an arrow in the view direction.
-		const cam = this.cameraPose?.();
-		if (cam) {
-			const [x, y, dx, dy] = [sx(cam.x), sy(cam.y), -Math.sin(cam.yaw), -Math.cos(cam.yaw)];
-			g.fillStyle = "#ffd040";
-			g.strokeStyle = "#000";
-			g.beginPath();
-			g.moveTo(x + dx * 18, y + dy * 18);
-			g.lineTo(x - dy * 7, y + dx * 7);
-			g.lineTo(x + dy * 7, y - dx * 7);
-			g.closePath();
-			g.fill();
-			g.stroke();
-			g.beginPath();
-			g.arc(x, y, 4, 0, Math.PI * 2);
-			g.fill();
-			g.stroke();
-			g.strokeStyle = "#fff";
-		}
-		// Clone source: a cross at the source point, or at the point that the brush copies from.
-		if (this.target === "sat" && this.satTool === "clone") {
-			const p = this.cloneOff && this.mouse ? [this.mouse.x + this.cloneOff[0] * this.scale, this.mouse.y + this.cloneOff[1] * this.scale] : this.cloneSrc && [sx(this.cloneSrc[0]), sy(this.cloneSrc[1])];
-			if (p) {
-				g.beginPath();
-				g.moveTo(p[0] - 6, p[1]);
-				g.lineTo(p[0] + 6, p[1]);
-				g.moveTo(p[0], p[1] - 6);
-				g.lineTo(p[0], p[1] + 6);
-				g.stroke();
-			}
-		}
-	}
-
-	// See tileGrid. The tiles overlap, so the outlines of two tiles are near each other in the overlap.
-	private drawTileGrid(g: CanvasRenderingContext2D, sx: (x: number) => number, sy: (y: number) => number) {
-		const grid = this.tileGrid!;
-		const pad = (v: number) => String(v).padStart(3, "0");
-		g.save();
-		g.font = "12px sans-serif";
-		g.textAlign = "center";
-		g.textBaseline = "middle";
-		// Good tiles first, so that the red and the yellow outlines are on top.
-		const bad = (t: TileLayers) => t.layers.length > 6;
-		const focus = (t: TileLayers) => !!grid.focus && t.tx === grid.focus[0] && t.ty === grid.focus[1];
-		const order = [...grid.tiles].sort((a, b) => Number(bad(a)) + 2 * Number(focus(a)) - Number(bad(b)) - 2 * Number(focus(b)));
-		for (const t of order) {
-			const [x0, y0, x1, y1] = [sx(t.rect[0]), sy(t.rect[1]), sx(t.rect[2]), sy(t.rect[3])];
-			if (bad(t)) {
-				g.fillStyle = "rgba(255, 40, 40, 0.18)";
-				g.fillRect(x0, y0, x1 - x0, y1 - y0);
-			}
-			g.strokeStyle = focus(t) ? "#ffd040" : bad(t) ? "#ff3030" : "rgba(255, 255, 255, 0.45)";
-			g.lineWidth = focus(t) ? 3 : bad(t) ? 2 : 1;
-			g.strokeRect(x0, y0, x1 - x0, y1 - y0);
-			if (x1 - x0 < 90) continue;
-			const text = `M_${pad(t.tx)}_${pad(t.ty)}: ${t.layers.length} layers`;
-			const [cx, cy] = [(x0 + x1) / 2, (y0 + y1) / 2];
-			g.fillStyle = "rgba(0, 0, 0, 0.6)";
-			g.fillRect(cx - g.measureText(text).width / 2 - 4, cy - 9, g.measureText(text).width + 8, 18);
-			g.fillStyle = bad(t) ? "#ff8080" : "#fff";
-			g.fillText(text, cx, cy);
-		}
-		g.restore();
-	}
-
 	private isBrush(): boolean {
 		return this.target === "sat" || this.tool === "brush" || this.tool === "erase";
 	}
 
-	private isPolygon(): boolean {
-		return this.target === "mask" && this.tool === "polygon";
-	}
-
-	// Palette index at a mask pixel from the finest loaded tile, -1 when no tile has it.
-	private colorAt(x: number, y: number): number {
-		for (let l = this.level(); l <= this.top(); l++) {
-			const s = TILE << l;
-			const d = this.maskTiles.tiles.get(`${l}/${Math.floor(x / s)}/${Math.floor(y / s)}`)?.data;
-			if (d) {
-				const v = d[Math.floor((y % s) / (1 << l)) * TILE + Math.floor((x % s) / (1 << l))];
-				return v === 255 ? -1 : v;
-			}
-		}
-		return -1;
-	}
-
 	// A new stroke with the settings of now.
 	private newStroke(p: number[]): Stroke {
-		const b = [this.radius, this.hardness, this.opacity] as const;
-		const base = { pending: [p], busy: false, done: false };
+		const b = [this.radius / this.metersPerPx(), this.hardness, this.opacity] as const;
+		const base = { pending: [p], busy: false, done: false, close: () => {} };
 		if (this.target === "mask") {
 			const [color, seed] = [this.tool === "erase" ? -1 : this.color, (Math.random() * 2 ** 32) >>> 0];
-			return { ...base, cache: this.maskTiles, send: (pts) => maskPaint(pts, ...b, color, seed), end: maskEndStroke };
+			return { ...base, target: "mask", send: (pts) => maskPaint(pts, ...b, color, seed), end: maskEndStroke };
 		}
 		const [tool, rgb, off] = [this.satTool, [...this.rgb], this.cloneOff ?? [0, 0]];
-		return { ...base, cache: this.satTiles, send: (pts) => satPaint(pts, ...b, tool, rgb, off), end: satEndStroke };
-	}
-
-	private down(e: PointerEvent) {
-		this.canvas.focus();
-		const z = this.size();
-		if (!z) return;
-		this.canvas.setPointerCapture(e.pointerId);
-		if (e.button === 1) {
-			e.preventDefault();
-			this.camDrag = true;
-			this.onCamera?.(this.toImage(e));
-			this.redraw();
-			return;
-		}
-		if (e.button !== 0) {
-			this.pan = { x: e.offsetX, y: e.offsetY };
-			return;
-		}
-		this.begin(this.toImage(e), e);
+		return { ...base, target: "sat", send: (pts) => satPaint(pts, ...b, tool, rgb, off), end: satEndStroke };
 	}
 
 	// The tools that the 3D view paints with the brush ring: the brushes and the flood fill (the polygon and the lasso: see areaTool).
@@ -605,19 +282,18 @@ export class MaskView {
 		return this.isBrush() || (this.target === "mask" && this.tool === "fill");
 	}
 
-	// Start the tool at an image point (pixels). The 2D view and the 3D view (paint3d.ts) use it.
+	// Start the tool at an image point (pixels).
 	begin(p: number[], e: { ctrlKey: boolean; altKey: boolean }) {
 		const z = this.size();
-		if (!z) return;
+		if (!z || !this.metersPerPx()) return;
 		const inside = p[0] >= 0 && p[1] >= 0 && p[0] < z.width && p[1] < z.height;
 		if (this.target === "sat") {
-			if (!this.sat) return;
 			if (this.satTool === "color" && e.ctrlKey) {
 				if (inside)
 					satPick(Math.floor(p[0]), Math.floor(p[1])).then((c) => {
 						this.rgb = c;
 						this.onKey?.();
-					}, (err) => this.onError?.(String(err)));
+					}, (err) => this.onError?.(String(err), "error"));
 				return;
 			}
 			if (this.satTool === "clone") {
@@ -625,56 +301,24 @@ export class MaskView {
 					this.cloneSrc = p;
 					this.cloneOff = undefined;
 					this.onError?.("");
-					this.redraw();
 					return;
 				}
 				if (!this.cloneSrc) {
-					this.onError?.("Alt+click to set the clone source first.");
+					this.onError?.("Alt+click to set the clone source first.", "warning");
 					return;
 				}
 				// The offset stays for the next strokes (aligned clone), until a new Alt+click.
 				this.cloneOff ??= [this.cloneSrc[0] - p[0], this.cloneSrc[1] - p[1]];
 			}
-		} else if (!this.info) {
-			return;
 		}
 		if (this.isBrush()) {
+			this.endStroke();
 			this.stroke = this.newStroke(p);
-			this.flush(this.stroke);
+			this.start(this.stroke);
 		} else if (this.tool === "fill") {
 			const color = this.color;
-			if (inside) this.job(() => maskFill(Math.floor(p[0]), Math.floor(p[1]), color), this.maskTiles, true);
-		} else if (this.tool === "lasso") {
-			this.poly = [p];
-			this.lasso = true;
-		} else {
-			this.poly.push(p);
+			if (inside) this.action(() => maskFill(Math.floor(p[0]), Math.floor(p[1]), color), "mask");
 		}
-		this.redraw();
-	}
-
-	private move(e: PointerEvent) {
-		this.mouse = { x: e.offsetX, y: e.offsetY };
-		const p = this.toImage(e);
-		if (this.size()) this.onCursor?.({ x: Math.floor(p[0]), y: Math.floor(p[1]), color: this.info ? this.colorAt(p[0], p[1]) : -1 });
-		// A button release that the view did not get: stop the pan or the stroke.
-		if (this.pan && !(e.buttons & 6)) this.pan = undefined;
-		if (this.camDrag) {
-			if (e.buttons & 4) this.onCamera?.(p);
-			else this.camDrag = false;
-		}
-		if ((this.stroke || this.lasso) && !(e.buttons & 1)) this.up(e);
-		if (this.pan) {
-			this.ox -= (e.offsetX - this.pan.x) / this.scale;
-			this.oy -= (e.offsetY - this.pan.y) / this.scale;
-			this.pan = { x: e.offsetX, y: e.offsetY };
-		} else if (this.stroke) {
-			this.strokeTo(p);
-		} else if (this.lasso) {
-			const q = this.poly[this.poly.length - 1];
-			if (Math.hypot(p[0] - q[0], p[1] - q[1]) * this.scale > 2) this.poly.push(p);
-		}
-		this.redraw();
 	}
 
 	// The next point of the open brush stroke (image pixels).
@@ -692,28 +336,10 @@ export class MaskView {
 		this.stroke = undefined;
 	}
 
-	private up(e: PointerEvent) {
-		this.pan = undefined;
-		this.camDrag = false;
-		this.endStroke();
-		if (this.lasso) {
-			this.lasso = false;
-			this.closePolygon();
-		}
-		this.canvas.releasePointerCapture(e.pointerId);
-	}
-
-	private closePolygon() {
-		const pts = this.poly;
-		this.poly = [];
-		this.paintPolygon(pts);
-		this.redraw();
-	}
-
-	// Paint the selected layer inside a polygon (image pixels), or restore the imported mask there (polyErase). The 3D view uses it too.
+	// Paint the selected layer inside a polygon (image pixels), or restore the imported mask there (polyErase).
 	paintPolygon(pts: number[][]) {
 		const color = this.polyErase ? -1 : this.color;
-		if (this.info && pts.length >= 3) this.job(() => maskPolygon(pts, color), this.maskTiles, true);
+		if (this.info && pts.length >= 3) this.action(() => maskPolygon(pts, color), "mask");
 	}
 
 	// The polygon or the lasso tool of the mask, else null.
@@ -721,37 +347,9 @@ export class MaskView {
 		return this.target === "mask" && (this.tool === "polygon" || this.tool === "lasso") ? this.tool : null;
 	}
 
-	private wheel(e: WheelEvent) {
-		e.preventDefault();
-		const z = this.size();
-		if (!z) return;
-		const [mx, my] = this.toImage(e);
-		const max = 32;
-		const min = Math.min(this.canvas.clientWidth / z.width, this.canvas.clientHeight / z.height) / 4;
-		this.scale = Math.min(max, Math.max(min, this.scale * Math.pow(1.2, -e.deltaY / 100)));
-		this.ox = mx - e.offsetX / this.scale;
-		this.oy = my - e.offsetY / this.scale;
-		this.redraw();
-	}
-
-	private key(e: KeyboardEvent) {
-		const id = actionFor(e, ["common", "paint"]);
-		if (id === "edit.undo" || id === "edit.redo") {
-			e.preventDefault();
-			this.onUndo?.(id === "edit.redo");
-		} else if (id === "paint.smaller" || id === "paint.larger") {
-			const k = setting("brushStep");
-			this.radius = Math.max(0.5, Math.min(2000, this.radius * (id === "paint.smaller" ? 1 / k : k)));
-		} else if (id === "tool.finish") {
-			this.closePolygon();
-		} else if (id === "tool.backPoint") {
-			this.poly.pop();
-		} else if (id === "tool.cancel") {
-			this.poly = [];
-		} else {
-			return;
-		}
-		this.redraw();
+	// One step of the brush size (keys, Ctrl+wheel).
+	resize(larger: boolean) {
+		this.radius = stepRadius(this.radius, larger, 0.1);
 		this.onKey?.();
 	}
 }
