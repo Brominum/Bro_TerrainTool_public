@@ -5,7 +5,8 @@ import { Icon } from "./ui";
 import { open } from "@tauri-apps/plugin-dialog";
 import { dirExists, scanModels, texturesChanged, tmlModels } from "./data";
 import { newFolders, workRoot } from "./mapfiles";
-import { buildTree, modelKinds, treeRows, type Catalog, type Kind } from "./modeltree";
+import { pref, setPref } from "./pref";
+import { buildTree, isRuin, modelKinds, treeRows, type Catalog, type Kind } from "./modeltree";
 import vanilla from "./vanilla.json";
 import { ModelLibrary, type Model } from "./models";
 import { Preview } from "./preview";
@@ -83,6 +84,8 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 	const [search, setSearch] = useState("");
 	// Kind filter (see modelKinds): all, trees, bushes, or rocks.
 	const [kind, setKind] = useState<"" | Kind>("");
+	// Hide ruins: the classes (or the models without a class) with "ruin" in the name.
+	const [noRuins, setNoRuins] = useState(() => pref("noRuins", "0") === "1");
 	const [busy, setBusy] = useState(false);
 	const [model, setModel] = useState<Model>();
 	const [picked, setPicked] = useState<string[]>([]);
@@ -119,7 +122,7 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 	const tree = useMemo(() => buildTree(keys, paths, [mods, vanilla as Catalog]), [keys, paths, mods]);
 	const kinds = useMemo(() => modelKinds(keys, paths, [mods, vanilla as Catalog]), [keys, paths, mods]);
 	useEffect(() => onKinds?.(kinds), [kinds]);
-	const view = useMemo(() => treeRows(tree, openIds, (l) => !kind || kinds.get(l.key) === kind, search, LIST_MAX), [tree, openIds, search, kind, kinds]);
+	const view = useMemo(() => treeRows(tree, openIds, (l) => (!kind || kinds.get(l.key) === kind) && !(noRuins && isRuin(l)), search, LIST_MAX), [tree, openIds, search, kind, kinds, noRuins]);
 	// The shown models in their order, for Shift+click (a model with more than one class is there one time).
 	const found = useMemo(() => [...new Set(view.leaves.map((l) => l.key))], [view]);
 	const toggle = (id: string) => setOpenIds((o) => {
@@ -229,6 +232,7 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 					<button key={k} role="radio" aria-checked={kind === k} className={kind === k ? "on" : ""} onClick={() => setKind(k)} title={k ? `Only the ${label.toLowerCase()}: the map type of the model (P3D) or the editor subcategory of its class` : "All models"}>{label}</button>
 				))}
 			</div>
+			<label title="Hide the objects with 'ruin' in the class name. For a model without a class: in the file name."><input type="checkbox" checked={noRuins} onChange={(e) => (setNoRuins(e.target.checked), setPref("noRuins", e.target.checked ? "1" : "0"))} />Hide ruins</label>
 			<ul className="list tree" title="Source, category, subcategory, then the objects (display name, class name, and model). Click shows a model. Ctrl+click and Shift+click select more models (object fill, settlement). The search finds display names, class names, and model names.">
 				{view.rows.map((row, i) =>
 					row.branch ? (

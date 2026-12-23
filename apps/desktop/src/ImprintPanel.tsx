@@ -5,14 +5,18 @@
 // height get no shade, and the reach grows with the model height. The layer has a blur, an opacity, and mask layers where it does not
 // go. The view shows it over the satellite image. Apply paints it into the image (one undo step) and clears it.
 // Mask: the outline of the top view or of the geometry LOD, in the selected mask layer.
+// Heightmap: the ground goes to the level of each object, flat under its outline, with a feather. The objects do not move.
 import { useEffect, useState } from "react";
 import { useToolState } from "./toolstate";
-import { imprint, shadeApply, shadeClear, shadeSet, type Imprinted, type MaskInfo, type Terrain } from "./data";
+import { heightPads, imprint, shadeApply, shadeClear, shadeSet, type Imprinted, type MaskInfo, type Terrain } from "./data";
 import type { Editor } from "./editor";
+import { padOf } from "./footprints";
 import { objectBytes } from "./GameExport";
+import type { HeightBrush } from "./heightbrush";
 import type { MaskView } from "./maskview";
 import { Icon, num } from "./ui";
 import { keyText } from "./keys";
+import { inside } from "./shapes";
 import type { Say } from "./messages";
 
 interface ImprintSettings {
@@ -31,12 +35,14 @@ interface ImprintSettings {
 	opacity: number;
 	// Palette indices of the mask layers where the shade does not go.
 	exclude: number[];
+	// Heightmap: the feather around the flat ground (meters).
+	feather: number;
 }
 
 // The settings stay when the panel closes, and the project file keeps them (see toolstate.ts).
-const DEFAULTS: ImprintSettings = { textured: false, strength: 70, darken: 20, grow: 0, geometry: false, minHeight: 3, darkness: 40, reach: 1, perMeter: 0.1, blur: 2, opacity: 100, exclude: [] };
+const DEFAULTS: ImprintSettings = { textured: false, strength: 70, darken: 20, grow: 0, geometry: false, minHeight: 3, darkness: 40, reach: 1, perMeter: 0.1, blur: 2, opacity: 100, exclude: [], feather: 10 };
 
-export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }: { ed: Editor; mv: MaskView; mask?: MaskInfo; terrain?: Terrain; redraw: () => void; onError: Say; onBusy: (label: string) => void }) {
+export function ImprintPanel({ ed, mv, hb, mask, terrain, redraw, onError, onBusy }: { ed: Editor; mv: MaskView; hb: HeightBrush | null; mask?: MaskInfo; terrain?: Terrain; redraw: () => void; onError: Say; onBusy: (label: string) => void }) {
 	const [s, setS] = useToolState("imprint", DEFAULTS);
 	const set = (v: Partial<ImprintSettings>) => setS({ ...s, ...v });
 	// The number of objects in the shade layer.
@@ -107,6 +113,38 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 			redraw();
 		}
 	};
+	const flatten = async () => {
+		if (!hb) return;
+		onBusy("Flattening the ground");
+		try {
+			const st = ed.store;
+			const models = [...new Set(ids.map((id) => st.model[id]))];
+			await ed.loadInfos(models.map((m) => st.models[m]));
+			const offsets = new Map(await Promise.all(models.map(async (m) => [m, await ed.offset(m)] as const)));
+			const pads = ids.flatMap((id) => {
+				const info = ed.infos.get(st.models[st.model[id]]);
+				return info ? [padOf(info, offsets.get(st.model[id])!, st.t, id * 12)] : [];
+			});
+			// The outlines in a grid of 32 m, to find the objects in them.
+			const grid = new Map<string, number[][][]>();
+			const cell = (v: number) => Math.floor(v / 32);
+			for (const { ring } of pads) {
+				const [xs, ys] = [ring.map((p) => cell(p[0])), ring.map((p) => cell(p[1]))];
+				for (let a = Math.min(...xs); a <= Math.max(...xs); a++) for (let b = Math.min(...ys); b <= Math.max(...ys); b++) grid.set(`${a}|${b}`, [...(grid.get(`${a}|${b}`) ?? []), ring]);
+			}
+			const selected = new Set(ids);
+			const r = pads.length ? await heightPads(pads, s.grow, s.feather) : null;
+			// The objects in an outline stay too: for example the furniture on the floor of a house.
+			if (r) await hb.finish(r, false, (id, x, y) => selected.has(id) || !!grid.get(`${cell(x)}|${cell(y)}`)?.some((ring) => inside(ring, x, y)));
+			const none = ids.length - pads.length;
+			onError(`${r ? `The ground is flat under ${pads.length.toLocaleString()} object(s).` : "The ground did not change."}${none ? ` ${none.toLocaleString()} object(s) have no outline (trees, bushes, and models that did not load).` : ""}`, none && !pads.length ? "warning" : "result");
+		} catch (e) {
+			onError(String(e), "error");
+		} finally {
+			onBusy("");
+			redraw();
+		}
+	};
 	const apply = async () => {
 		await mv.satStep(() => shadeApply());
 		await mv.idle();
@@ -123,8 +161,8 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 	return (
 		<>
 			<b>Imprint</b>
-			<div className="muted">Paint the top view of the selected objects ({ids.length.toLocaleString()}) on the satellite image or the mask. For example, trees give the ground under them the color of the crowns, so a forest shows also far away.</div>
-			<label className="field-row" title="Make the outline larger by this distance (a negative value makes it smaller). For the satellite image, the shade, and the mask.">Grow m {num(s.grow, (v) => set({ grow: v }), 0.25)}</label>
+			<div className="muted">Paint the top view of the selected objects ({ids.length.toLocaleString()}) on the satellite image or the mask, or make the ground flat under them. For example, trees give the ground under them the color of the crowns, so a forest shows also far away.</div>
+			<label className="field-row" title="Make the outline larger by this distance (a negative value makes it smaller). For the satellite image, the shade, the mask, and the heightmap (there, a negative value is 0).">Grow m {num(s.grow, (v) => set({ grow: v }), 0.25)}</label>
 			<b>Satellite image</b>
 			<label title="The texture colors of the top faces of each model"><input type="radio" checked={s.textured} onChange={() => set({ textured: true })} />Texture colors</label>
 			<label title="One color for each model: the mean color of its top view. Less noise at the size of a satellite pixel."><input type="radio" checked={!s.textured} onChange={() => set({ textured: false })} />Mean color</label>
@@ -162,6 +200,10 @@ export function ImprintPanel({ ed, mv, mask, terrain, redraw, onError, onBusy }:
 				</select>
 				<button disabled={!ids.length || !mask || !terrain} onClick={() => run("mask")} title={mask ? `Paint the outline of the selected objects in the mask layer. One undo step (${keyText("edit.undo")}).` : "Open a mask first"}><Icon name="footprint-line" /> Imprint on mask</button>
 			</div>
+			<b>Heightmap</b>
+			<div className="muted">The ground goes to the level of each object, and is flat under its outline plus Grow. The selected objects and the objects in their outlines do not move.</div>
+			<label className="field-row" title="The distance around the flat ground where the change falls smoothly to 0">Feather m {num(s.feather, (v) => set({ feather: Math.max(0, v) }), 1, 0)}</label>
+			<button disabled={!ids.length || !terrain || !hb} onClick={() => void flatten()} title={`Put the ground at the zero height of each selected object (z = 0 in Terrain Builder), so that it stands correctly. Other objects around it move with the ground when 'Objects follow the terrain' (Terrain tab) is on. One undo step (${keyText("edit.undo")}).`}><Icon name="landscape-line" /> Flatten the ground</button>
 		</>
 	);
 }

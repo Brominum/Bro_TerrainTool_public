@@ -50,6 +50,8 @@ export function parseObjects(b: ArrayBuffer): Objects {
 export const loadAsc = async (path: string) => parseAsc(await invoke<ArrayBuffer>("open_asc", { path }));
 // A new flat terrain in the core.
 export const newTerrain = async (ncols: number, nrows: number, cell: number, xll: number, yll: number, height: number) => parseAsc(await invoke<ArrayBuffer>("new_terrain", { ncols, nrows, cell, xll, yll, height }));
+// Scale the open heightmap to size x size points. The shape stays (see Heights::resized in the core). The undo steps of the heights go.
+export const heightResize = async (size: number) => parseAsc(await invoke<ArrayBuffer>("height_resize", { size }));
 // A WRP gives the terrain and the objects. The WRP has no TB offset, so xllcorner and yllcorner are 0.
 // The result stays in the core. The terrain and the objects come in parts (see resultRange), each into its own buffer.
 export const loadWrp = async (path: string) => {
@@ -100,6 +102,8 @@ export interface Mesh {
 	groups: { texture: string; material: string; indices: Uint32Array }[];
 	land: Float32Array;
 	contact: Float32Array;
+	// placement = slope: the game skews the model with the slope of the terrain.
+	slope: boolean;
 }
 
 // A model material (RVMAT). Stage n is stages[n]. See rvmat::Material in the core library.
@@ -151,11 +155,12 @@ export function parseMesh(b: ArrayBuffer): Mesh {
 		groups.push({ texture, material, indices: new Uint32Array(b, o, count) });
 		o += count * 4;
 	}
-	// LandContact points (model space) of a model that the game shears to the terrain (placement = slopelandcontact).
+	// LandContact points (model space) of a model that the game skews with the terrain under them (a placement other than slope).
 	const k = d.getUint32(o, true);
 	o += 4;
 	const contact = f(k * 3);
-	return { min, max, offset, positions, normals, uvs, uv1, groups, land, contact };
+	const slope = d.getUint32(o, true) === 1;
+	return { min, max, offset, positions, normals, uvs, uv1, groups, land, contact, slope };
 }
 
 export function parseDds(b: ArrayBuffer): Dds {
@@ -508,6 +513,8 @@ export const missionRead = (path: string) => invoke<Mission>("mission_read", { p
 // For each model path: the path of the file with the same name that the view shows, when no file is at the path (see objdb.rs).
 export const modelsOtherPath = (names: string[]) => invoke<(string | null)[]>("models_other_path", { names });
 export const modelMapTypes = (names: string[]) => invoke<(string | null)[]>("model_map_types", { names });
+// The ground goes to the level of objects: a flat pad under each convex outline (local meters), with a feather outside. One undo step.
+export const heightPads = (pads: { ring: number[][]; level: number }[], grow: number, feather: number) => invoke<Rect | null>("height_pads", { pads, grow, feather });
 // Building pads: flatten each polygon (local meters) to its mean height, with a feather outside. One undo step.
 export const heightFlattenPolygons = (rings: number[][][], feather: number) => invoke<Rect | null>("height_flatten_polygons", { rings, feather });
 // Paint the inside of each polygon (mask pixels) with a palette index. One undo step.
@@ -564,6 +571,12 @@ export interface BuildingInfo {
 	roadwayH: number[][];
 	// Snap points [x, y, z] (snap_N selections) of modular pieces.
 	snaps: number[][];
+	// The AI positions [x, y, z] (posN selections of the Paths LOD).
+	pos: number[][];
+	// The convex solid parts of the geometry LOD: the planes [nx, ny, nz, d] of each part (a point p is inside when n * p <= d for all).
+	solids?: number[][][];
+	// The named property `map` of the geometry LOD (rock, wall, fence, house, ...).
+	map?: string;
 }
 export const buildingInfo = (name: string) => invoke<BuildingInfo>("building_info", { name });
 // Cut or fill along lines (one undo step). maxSlope and maxTilt are fractions (0.12 is 12 %), 0 for no limit and flat across.

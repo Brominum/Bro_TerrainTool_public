@@ -183,6 +183,12 @@ pub(crate) async fn height_flatten_polygons(rings: Vec<Vec<[f64; 2]>>, feather: 
 	with_heights(&state, move |h| Ok(h.flatten_polygons(&rings, feather))).await
 }
 
+/// Put the ground at the level of objects: a flat pad under each outline, as one undo step. See Heights::pads.
+#[tauri::command]
+pub(crate) async fn height_pads(pads: Vec<height::Pad>, grow: f64, feather: f64, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	with_heights(&state, move |h| Ok(h.pads(&pads, grow, feather))).await
+}
+
 /// Raise (or lower, with a negative value) all heights by `dh` meters.
 #[tauri::command]
 pub(crate) async fn height_offset(dh: f32, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
@@ -218,6 +224,17 @@ pub(crate) async fn open_asc(path: String, terrain: State<'_, TerrainState>) -> 
 		let b = terrain_bytes(&a);
 		*keep.lock().unwrap_or_else(PoisonError::into_inner) = Some(a);
 		Ok(b)
+	})
+	.await
+}
+
+/// Scale the open heights to a grid of `size` x `size` points (see `Heights::resized`). The undo steps of the heights go. The result is
+/// as `open_asc`.
+#[tauri::command]
+pub(crate) async fn height_resize(size: usize, state: State<'_, TerrainState>) -> Result<Response, String> {
+	with_heights(&state, move |h| {
+		*h = h.resized(size)?;
+		Ok(Response::new(terrain_bytes(h)))
 	})
 	.await
 }

@@ -189,10 +189,29 @@ function SizeField({ px, help, set, meters, busy }: { px: number; help: string; 
 	);
 }
 
+// The grid of the heightmap: the points on each side, a power of 2 as the game needs it, then Apply.
+const GRIDS = [512, 1024, 2048, 4096, 8192];
+function GridField({ terrain, set, busy }: { terrain: Terrain; set: (n: number) => void; busy: string }) {
+	const [v, setV] = useState(terrain.ncols);
+	return (
+		<>
+			<div className="row size-row">
+				<label title="The points of the heightmap on each side. The map size stays, so more points give smaller cells. Larger: the terrain keeps its exact shape. Smaller: it loses detail.">Grid{" "}
+					<select value={v} onChange={(e) => setV(Number(e.target.value))}>
+						{[...new Set([...GRIDS, terrain.ncols])].sort((a, b) => a - b).map((n) => <option key={n} value={n}>{n} x {n}</option>)}
+					</select>
+				</label>
+				<Btn icon="check-line" disabled={!inTauri || !!busy || v === terrain.ncols} onClick={() => set(v)} title="Scale the heightmap to this grid (the tool asks first)">Apply</Btn>
+			</div>
+			{v !== terrain.ncols && <div className="muted">New cell size: {+((terrain.ncols * terrain.cell) / v).toFixed(4)} m</div>}
+		</>
+	);
+}
+
 // The Rasters page of the Map tab (left panel), as the raster list of TB: the heightmap, the satellite image, and the mask, with their
 // files and sizes. The eyes set the ground of the 3D view, as Ground in the viewport panel. The heightmap always shows. One raster
 // always shows (without a satellite image, Satellite shows the height colors).
-export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, layersCfg, ground, setGround, busy, resize }: {
+export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, layersCfg, ground, setGround, busy, resize, resizeHeights }: {
 	terrain?: Terrain;
 	heightSrc: string;
 	sat?: { width: number; height: number };
@@ -204,6 +223,7 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 	setGround: (g: Ground) => void;
 	busy: string;
 	resize: (which: "sat" | "mask", px: number) => void;
+	resizeHeights: (n: number) => void;
 }) {
 	const size = terrain ? terrain.ncols * terrain.cell : 0;
 	const satOn = ground !== "mask";
@@ -252,6 +272,7 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 					{r.file && <div className="muted path-value selectable" title={r.file}>{r.file}</div>}
 					<div className="muted">{r.info}</div>
 					{r.warn.map((w) => <div key={w} className="warn-text">{w}</div>)}
+					{r.name === "Heightmap" && terrain && terrain.ncols === terrain.nrows && <GridField key={terrain.ncols} terrain={terrain} set={resizeHeights} busy={busy} />}
 					{r.size && !!size && <SizeField key={r.size.px} {...r.size} meters={size} busy={busy} />}
 				</div>
 			))}

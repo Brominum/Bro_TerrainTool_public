@@ -144,6 +144,8 @@ export class ObjectStore {
 	size = 0;
 	count = 0;
 	private free: number[] = [];
+	// The IDs that were deleted after the last map check (see liveGroups). A new object can use such an ID again.
+	freed?: Set<number>;
 	private modelIndex = new Map<string, number>();
 	// Called after objects are added, changed, or removed, with their IDs.
 	onChange?: (ids: number[]) => void;
@@ -259,6 +261,7 @@ export class ObjectStore {
 			this.model[id] = -1;
 			this.raw[id] = undefined;
 			this.free.push(id);
+			this.freed?.add(id);
 			return;
 		}
 		this.model[id] = s.model;

@@ -1,6 +1,7 @@
 // Model library: build Three.js meshes from the P3D meshes and the PAA (DXT) textures. Each model and texture loads one time.
 import * as THREE from "three";
 import { DECAL_DEPTH_LIFT, groundUniforms, HEIGHT_COMMON, withFog, withSurfaceBias, withWind } from "./env";
+import { skewOf, type Skew } from "./skew";
 import { oneGroupBox } from "./viewer";
 import { buildingInfo, loadDds, loadMaterial, loadMesh, type Dds, type Material, type Mesh } from "./data";
 
@@ -13,8 +14,8 @@ export interface Model {
 	missing: string[];
 	// Shift of the binarizer in Arma model space (original origin = centered origin + offset). Zero when the model did not load.
 	offset: number[];
-	// The model has LandContact points (placement = slopelandcontact, for example fences). The game shears it to the terrain, so it must stay upright.
-	contact?: boolean;
+	// The game skews the model to the terrain (placement = slopelandcontact or slope, for example fences), so it must stay upright.
+	skew?: Skew | null;
 	// Set when the model did not load. The geometry is then a red box.
 	error?: string;
 	// The model has no visual LOD, or an empty one, and no roadway LOD. It shows nothing, and it is not an error.
@@ -147,23 +148,17 @@ function isFoliage(texture: string, mat: Material | string | undefined): boolean
 	return /_ca\.paa$/i.test(texture) && /plants|vegetation|tree|bush|polyplane|leaves|crown|foliage/i.test(texture);
 }
 // The game moves some vertices to the terrain: "On surface" vertices (attribute aLand = 1, decals such as helipads) go onto the
-// ground, and a model with LandContact points (placement = slopelandcontact, fences) is sheared up or down so that the points
-// touch the ground. The shear changes linearly between the two points (one point: a shift). LandContact heights are bilinear, as
-// Viewer.heightAt. "On surface" heights are on the terrain triangles, as Viewer.meshHeightAt, so a decal lies on the same surface as a road.
-// shortcut: the shadow map uses the model without these changes, and more than 2 LandContact points use the 2 that are furthest apart.
+// ground, and a model with placement = slopelandcontact or slope (fences, camouflage nets) is skewed with the terrain (see skew.ts).
+// The heights are on the terrain triangles, as Viewer.meshHeightAt, so a decal lies on the same surface as a road.
+// shortcut: the shadow map uses the model without these changes.
 const GROUND_COMMON = /* glsl */ `${HEIGHT_COMMON}
 attribute float aLand;
-uniform vec3 uC0;
-uniform vec3 uC1;
-uniform float uCN;
-float gH(vec3 w) {
-	vec2 c = clamp(vec2(w.x, -w.z) / uGCell, vec2(0.0), uGSize - 1.0);
-	vec2 i = min(floor(c), uGSize - 2.0);
-	vec2 f = c - i;
-	ivec2 k = ivec2(i);
-	return mix(mix(gAt(k), gAt(k + ivec2(1, 0)), f.x), mix(gAt(k + ivec2(0, 1)), gAt(k + ivec2(1, 1)), f.x), f.y);
-}
-float gHT(vec3 w) {
+uniform int uKN;
+uniform vec3 uKO;
+uniform vec3 uKP[3];
+uniform vec3 uKW[3];
+// The height, and the rise per meter to the east and the north, of the terrain triangle at a world position.
+vec3 gTri(vec3 w) {
 	vec2 c = clamp(vec2(w.x, -w.z) / uGCell, vec2(0.0), uGSize - 1.0);
 	vec2 i = min(floor(c), uGSize - 2.0);
 	vec2 f = c - i;
@@ -172,27 +167,31 @@ float gHT(vec3 w) {
 	float h01 = gAt(k + ivec2(0, 1));
 	if (f.x + f.y <= 1.0) {
 		float h00 = gAt(k);
-		return h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
+		return vec3(h00 + f.x * (h10 - h00) + f.y * (h01 - h00), vec2(h10 - h00, h01 - h00) / uGCell);
 	}
 	float h11 = gAt(k + ivec2(1, 1));
-	return h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
+	return vec3(h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11), vec2(h11 - h01, h11 - h10) / uGCell);
 }`;
+// uKN: 0 no skew, 1 to 3 the number of LandContact points, 4 the slope of the terrain.
 const GROUND_VERTEX = /* glsl */ `
 mat4 gM = modelMatrix;
 #ifdef USE_INSTANCING
 gM = gM * instanceMatrix;
 #endif
 float gDy = 0.0;
-if (uCN > 0.5) {
-	vec3 w0 = (gM * vec4(uC0, 1.0)).xyz;
-	vec3 w1 = (gM * vec4(uC1, 1.0)).xyz;
-	vec2 dd = uC1.xz - uC0.xz;
-	float t = uCN > 1.5 ? clamp(dot(transformed.xz - uC0.xz, dd) / max(dot(dd, dd), 1e-6), 0.0, 1.0) : 0.0;
-	gDy = mix(gH(w0) - w0.y, gH(w1) - w1.y, t);
-}
+vec3 gW = (gM * vec4(transformed, 1.0)).xyz;
 if (aLand > 0.5) {
-	vec3 w = (gM * vec4(transformed, 1.0)).xyz;
-	gDy = gHT(w) + 0.02 - w.y;
+	gDy = gTri(gW).x + 0.02 - gW.y;
+} else if (uKN > 0) {
+	vec3 o = (gM * vec4(uKO, 1.0)).xyz;
+	vec3 g = gTri(o);
+	if (uKN > 3) {
+		gDy = g.y * (gW.x - o.x) - g.z * (gW.z - o.z);
+	} else {
+		for (int i = 0; i < 3; i++) {
+			if (i < uKN) gDy += (gTri((gM * vec4(uKP[i], 1.0)).xyz).x - g.x) * dot(uKW[i], vec3(1.0, transformed.x, transformed.z));
+		}
+	}
 }
 transformed += inverse(mat3(gM)) * vec3(0.0, gDy * uGOn, 0.0);`;
 
@@ -212,11 +211,12 @@ export function decalRank(positions: ArrayLike<number>, land: ArrayLike<number>)
 // Helpers (the roadway of a clutter cutter) are not in the game view, and decals that lie fully on the terrain are flat: no shadow.
 export const castsShadow = (materials: THREE.Material[]) => !materials.some((m) => m.userData.helper || m.userData.surface);
 
-// Add the terrain changes above to a material. `contact` holds 0 to 2 LandContact points (Three.js model space).
-function withGround<T extends THREE.Material>(m: T, contact: THREE.Vector3[]): T {
+// Add the terrain changes above to a material.
+function withGround<T extends THREE.Material>(m: T, skew: Skew | null): T {
 	const prev = m.onBeforeCompile.bind(m);
 	const key = m.customProgramCacheKey();
-	const u = { uC0: { value: contact[0] ?? new THREE.Vector3() }, uC1: { value: contact[1] ?? new THREE.Vector3() }, uCN: { value: contact.length } };
+	const three = (v: THREE.Vector3[] = []) => [0, 1, 2].map((i) => v[i] ?? new THREE.Vector3());
+	const u = { uKN: { value: skew ? skew.at.length || 4 : 0 }, uKO: { value: skew?.origin ?? new THREE.Vector3() }, uKP: { value: three(skew?.at) }, uKW: { value: three(skew?.w) } };
 	m.onBeforeCompile = (sh, r) => {
 		prev(sh, r);
 		Object.assign(sh.uniforms, groundUniforms, u);
@@ -224,16 +224,6 @@ function withGround<T extends THREE.Material>(m: T, contact: THREE.Vector3[]): T
 	};
 	m.customProgramCacheKey = () => `${key}|ground`;
 	return m;
-}
-
-// LandContact points (Arma model space, x y z for each) in Three.js space. More than 2: the 2 that are furthest apart.
-function contactPoints(c: Float32Array): THREE.Vector3[] {
-	const p: THREE.Vector3[] = [];
-	for (let i = 0; i + 2 < c.length; i += 3) p.push(new THREE.Vector3(c[i], c[i + 1], -c[i + 2]));
-	if (p.length <= 2) return p;
-	let best = [p[0], p[1]];
-	for (const a of p) for (const b of p) if (a.distanceToSquared(b) > best[0].distanceToSquared(best[1])) best = [a, b];
-	return best;
 }
 const greyMaterial = withFog(new THREE.MeshLambertMaterial({ color: 0x9a9a9a, shadowSide: THREE.DoubleSide }));
 
@@ -450,10 +440,10 @@ export class ModelLibrary {
 			if (!mesh.groups.some((g) => g.indices.length)) return (await roadwayHelper(name, [...mesh.offset])) ?? { name, geometry: new THREE.BufferGeometry(), materials: [], triangles: 0, missing: [], offset: [...mesh.offset], empty: true };
 			const missing: string[] = [];
 			let materials = await Promise.all(mesh.groups.map((g) => this.faceMaterial(g, missing, groupCenter(mesh, g.indices))));
-			const contact = contactPoints(mesh.contact);
-			if (contact.length || mesh.land.some((v) => v > 0)) {
+			const skew = skewOf(mesh.offset, mesh.contact, mesh.slope);
+			if (skew || mesh.land.some((v) => v > 0)) {
 				// The grey material is shared, so a model with terrain changes gets its own.
-				materials = materials.map((x) => withGround(x === greyMaterial ? withFog(new THREE.MeshLambertMaterial({ color: 0x9a9a9a, shadowSide: THREE.DoubleSide })) : x, contact));
+				materials = materials.map((x) => withGround(x === greyMaterial ? withFog(new THREE.MeshLambertMaterial({ color: 0x9a9a9a, shadowSide: THREE.DoubleSide })) : x, skew));
 			}
 			// Decals ("On surface" vertices) all lie 2 cm above the terrain, so two decals on top of each other flickered. A smaller decal
 			// draws later, so the largest decal is at the bottom and the smallest on top.
@@ -475,7 +465,7 @@ export class ModelLibrary {
 				materials = materials.map((x) => withWind(x === greyMaterial ? withFog(new THREE.MeshLambertMaterial({ color: 0x9a9a9a, shadowSide: THREE.DoubleSide })) : x, base, plant[1].toLowerCase() === "t" ? 0.008 : 0.05));
 			}
 			// Many faces can use the same missing texture: show each message one time.
-			return { name, geometry, materials, triangles, missing: [...new Set(missing)], offset: [...mesh.offset], contact: contact.length > 0 };
+			return { name, geometry, materials, triangles, missing: [...new Set(missing)], offset: [...mesh.offset], skew };
 		} catch (e) {
 			if (String(e).includes("no visual LOD")) return (await roadwayHelper(name, [0, 0, 0])) ?? { name, geometry: new THREE.BufferGeometry(), materials: [], triangles: 0, missing: [], offset: [0, 0, 0], empty: true };
 			return { name, geometry: oneGroupBox(), materials: [failMaterial], triangles: 12, missing: [], offset: [0, 0, 0], error: String(e) };

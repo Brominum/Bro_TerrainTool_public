@@ -22,10 +22,10 @@ import { SetNum } from "./SettingsTab";
 
 type Switch = { enabled: boolean; setEnabled: (on: boolean) => void } | null;
 
-// Objects tab: import, export, select, transform, snap, imprint, show and lock, compositions, and check. The tools with settings (random,
+// Objects tab: import, export, select, transform, snap, imprint, replace, show and lock, compositions, and check. The tools with settings (random,
 // sink, clear around, and so on) are in the property panel (ObjectTools.tsx).
 // The page of the property panel of the Objects tab (null: the selected objects).
-export type ObjectPage = "check" | "export" | "imprint" | "composition" | null;
+export type ObjectPage = "check" | "export" | "imprint" | "replace" | "composition" | null;
 
 export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, importText, importMission, page, setPage, onMessage }: {
 	ed: Editor;
@@ -37,7 +37,7 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 	importMission: () => void;
 	// The placement of compositions (Compositions > Place).
 	ct: CompositionTool | null;
-	// The page of the property panel: the map check, the object export, the imprint, the composition, or (null) the selected objects.
+	// The page of the property panel: the map check, the object export, the imprint, the replacement of buildings, the composition, or (null) the selected objects.
 	page: ObjectPage;
 	setPage: (p: ObjectPage) => void;
 	onMessage: Say;
@@ -97,7 +97,10 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 				</Stack>
 			</Group>
 			<Group label="Imprint">
-				<RBtn icon="footprint-line" label="Imprint" on={page === "imprint"} onClick={() => setPage(page === "imprint" ? null : "imprint")} title="Show the imprint in the property panel: paint the top view of the selected objects on the satellite image (colors, contact darkening) or their outline in a mask layer. Click again to hide it." />
+				<RBtn icon="footprint-line" label="Imprint" on={page === "imprint"} onClick={() => setPage(page === "imprint" ? null : "imprint")} title="Show the imprint in the property panel: paint the top view of the selected objects on the satellite image (colors, contact darkening) or their outline in a mask layer, or make the ground flat under them. Click again to hide it." />
+			</Group>
+			<Group label="Replace">
+				<RBtn icon="home-gear-line" label="Buildings" on={page === "replace"} onClick={() => setPage(page === "replace" ? null : "replace")} title="Show the replacement of buildings in the property panel: a random part of the selected buildings gets other models from a list, spread evenly, where they fit. Click again to hide it." />
 			</Group>
 			<Group label="Hide and lock">
 				<Stack>

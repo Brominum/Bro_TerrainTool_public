@@ -341,7 +341,8 @@ export class HeightBrush {
 
 	// After a stroke, a stamp, or a shape action (the last undo step of the heights in the core): move the objects in the area with the
 	// ground, and put one undo step on the editor.
-	async finish(r: Rect, shown = false) {
+	// `stay`: the objects that do not move with the ground (their id and position).
+	async finish(r: Rect, shown = false, stay?: (id: number, x: number, y: number) => boolean) {
 		if (!shown) await this.show(r);
 		const t = this.viewer.terrain!;
 		const st = this.ed.store;
@@ -359,7 +360,7 @@ export class HeightBrush {
 				const [x, y] = [st.t[o + 9], st.t[o + 11]];
 				if (x < x0 - t.cell || x > x1 + t.cell || y < y0 - t.cell || y > y1 + t.cell) continue;
 				const d = sample(t.heights, t.ncols, t.nrows, t.cell, x, y) - sample(old, w, h, t.cell, x - c0 * t.cell, y - (t.nrows - r1) * t.cell);
-				if (Math.abs(d) < 1e-4) continue;
+				if (Math.abs(d) < 1e-4 || stay?.(id, x, y)) continue;
 				const before = st.snapshot(id)!;
 				const after = { ...before, t: before.t.slice() };
 				after.t[10] += d;

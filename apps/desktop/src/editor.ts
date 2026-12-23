@@ -13,6 +13,7 @@ import { stem, type Kind } from "./modeltree";
 import { formatLine, joinLines, parseObjectText, TB_CORNER, textCorner, textZMode } from "./objtext";
 import { inside, segDist } from "./shapes";
 import { NEW, ObjectStore, PackedChanges, type Change, type Fill, type Snapshot } from "./store";
+import type { Skew } from "./skew";
 import { centerShift, fromTb, fromText, fromThree, matrixOf, moveOrigin, tbAngles, toTb, toText, upAngles, type TextValues } from "./transform";
 import type { Viewer } from "./viewer";
 import { actionFor } from "./keys";
@@ -562,6 +563,16 @@ export class Editor {
 		this.changed();
 	}
 
+	// The heightmap has another grid now (see height_resize), so the height steps of the core are gone. A height step also moves objects, and
+	// the steps before it need it, so all steps up to the last height step go, and the redo steps.
+	dropHeightSteps() {
+		let n = this.undoStack.length;
+		while (n > 0 && !this.undoStack[n - 1].images?.includes("heights")) n--;
+		this.undoStack.splice(0, n);
+		this.redoStack = [];
+		this.changed();
+	}
+
 	// The last undo step (the settlement tool checks if its settlement is the last change).
 	topStep(): Step | undefined {
 		return this.undoStack[this.undoStack.length - 1];
@@ -999,6 +1010,12 @@ export class Editor {
 	selectSame(scope: "view" | "layer" | "map"): number {
 		const st = this.store;
 		const models = new Set([...this.selection].map((id) => st.model[id]));
+		// A model can have two names on a map: its file name (from the model list) and its game path (from a WRP). Two different paths with
+		// the same file name are different models.
+		const path = (n: string) => /[\\/]/.test(n);
+		const names = [...models].map((m) => st.models[m]);
+		const [short, all] = [new Set(names.filter((n) => !path(n)).map(stem)), new Set(names.map(stem))];
+		st.models.forEach((n, m) => (path(n) ? short : all).has(stem(n)) && models.add(m));
 		const layers = new Set([...this.selection].map((id) => st.layer[id]));
 		const ids = scope === "view" ? this.viewer.objectsIn(new THREE.Vector2(-1, -1), new THREE.Vector2(1, 1)) : [...st.ids()];
 		this.select(ids.filter((id) => models.has(st.model[id]) && (scope !== "layer" || layers.has(st.layer[id]))));
@@ -1320,9 +1337,9 @@ export class Editor {
 		return off;
 	}
 
-	// True when the model has LandContact points (placement = slopelandcontact). False without a model library.
-	async landContact(model: number): Promise<boolean> {
-		return this.lib ? !!(await this.lib.model(this.store.models[model])).contact : false;
+	// The skew of the model to the terrain (see skew.ts). Null when the game does not skew it, and without a model library.
+	async skewOf(model: number): Promise<Skew | null> {
+		return (this.lib && (await this.lib.model(this.store.models[model])).skew) ?? null;
 	}
 
 	// Length of a model along its long horizontal axis, and true when that axis is the model x axis. 4 m without a model library.

@@ -55,6 +55,9 @@ export interface Leaf {
 	find: string;
 }
 
+// A ruin: "ruin" is in the class name, or in the file name of a model without a class (the Hide ruins checkbox).
+export const isRuin = (l: Leaf) => /ruin/i.test(l.cls || stem(l.key));
+
 export interface Branch {
 	id: string;
 	label: string;
@@ -131,7 +134,7 @@ export interface Row {
 	open?: boolean;
 }
 
-// The rows to show: the open branches, or with a search, all branches with a match (open). `ok` filters the leaves (kind).
+// The rows to show: the open branches, or with a search, all branches with a match (open). `ok` filters the leaves (kind, ruins).
 // At most `limit` leaves show. `leaves` is the order of the shown leaves (for Shift+click).
 export function treeRows(root: Branch, open: Set<string>, ok: (l: Leaf) => boolean, search: string, limit: number): { rows: Row[]; leaves: Leaf[]; more: boolean } {
 	const words = search.trim().toLowerCase().split(/\s+/).filter(Boolean);

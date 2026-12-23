@@ -70,7 +70,7 @@ export function presets(latitude: number, month: number, day: number): { name: s
 // Hour as hh:mm.
 export const hhmm = (h: number) => `${String(Math.floor(h)).padStart(2, "0")}:${String(Math.round((h % 1) * 60)).padStart(2, "0")}`;
 
-// The terrain heights for the object materials (decals on the surface, fences sheared to the terrain). The viewer sets them.
+// The terrain heights for the object materials (decals on the surface, fences skewed to the terrain). The viewer sets them.
 export const groundUniforms = {
 	uGHeight: { value: null as THREE.Texture | null },
 	uGSize: { value: new THREE.Vector2(2, 2) },

@@ -155,7 +155,7 @@ export class Grid<T> {
 	}
 }
 
-const boxOf = (pts: number[][]) => pts.reduce((b, q) => [Math.min(b[0], q[0]), Math.min(b[1], q[1]), Math.max(b[2], q[0]), Math.max(b[3], q[1])], [Infinity, Infinity, -Infinity, -Infinity]);
+export const boxOf = (pts: number[][]) => pts.reduce((b, q) => [Math.min(b[0], q[0]), Math.min(b[1], q[1]), Math.max(b[2], q[0]), Math.max(b[3], q[1])], [Infinity, Infinity, -Infinity, -Infinity]);
 
 // The point of the road segments nearest to p, within `reach` meters (null when there is no road segment so near).
 export function nearRoad(grid: Grid<number[][]>, p: number[], reach: number): number[] | null {
@@ -204,6 +204,15 @@ export function yaws(info: BuildingInfo, u: number[]): number[] {
 	const base = sz >= sx ? Math.atan2(u[0], u[1]) * deg : Math.atan2(-u[1], u[0]) * deg;
 	const list = Math.abs(sx - sz) < 0.1 * Math.max(sx, sz) ? [0, 90, 180, 270] : [0, 180];
 	return list.map((d) => (((base + d) % 360) + 360) % 360);
+}
+
+// The pad of an object (see Heights::pads in the core): its outline on the ground, and the level of the ground that the model is made
+// for: its origin before the binarizer moved it to the center (`offset`), z = 0 in TB. t: the transforms of the store.
+export function padOf(info: BuildingInfo, offset: ArrayLike<number>, t: ArrayLike<number>, i: number): { ring: number[][]; level: number } {
+	return {
+		ring: outlineOf(info).map(([x, z]) => [t[i] * x + t[i + 6] * z + t[i + 9], t[i + 2] * x + t[i + 8] * z + t[i + 11]]),
+		level: t[i + 10] - (t[i + 1] * offset[0] + t[i + 4] * offset[1] + t[i + 7] * offset[2]),
+	};
 }
 
 // The plan: a model in each footprint (or in each part of it). `existing` are the outlines of the buildings that are there.

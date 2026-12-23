@@ -315,6 +315,11 @@ button.on {
 	flex: none;
 	max-height: 30vh;
 }
+.check-group li button {
+	padding: 0;
+	border: none;
+	background: none;
+}
 .check-group .name {
 	flex: 1;
 	text-align: left;
@@ -417,6 +422,9 @@ button.on {
 }
 .size-row input {
 	width: 90px;
+}
+.size-row select {
+	width: 120px;
 }
 /* Asset folders dialog (ModelPanel.tsx): the path cell takes the free width and cuts long paths. */
 .dialog.asset-folders {

@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
-import { setGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, layerDetail, dirExists, maskByHeight, maskOutline, maskPolygons, satFromMask, satPaintMask, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, satExport, satOpen, satResize, maskResize, satRegion, satTexture, type MaskInfo, type Mission, type Project, type Terrain } from "./data";
+import { setGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, layerDetail, dirExists, maskByHeight, maskOutline, maskPolygons, satFromMask, satPaintMask, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, satExport, satOpen, satResize, heightResize, maskResize, satRegion, satTexture, type MaskInfo, type Mission, type Project, type Terrain } from "./data";
 import { HeightBrush, type TerrainTool } from "./heightbrush";
 import { Editor } from "./editor";
 import { ObjectStore, storeFromWrp } from "./store";
@@ -46,6 +46,8 @@ import { DEFAULT_ENV, hhmm, type Environment } from "./env";
 import { BrushPanel, HeightPanel, MapRibbon, ProjectPanel, RasterPanel, TerrainRibbon } from "./TerrainTab";
 import { FencePanel, LayersPanel, RoadDecalPanel, ObjectsRibbon, ObjectProps, HistoryPanel, PopulateRibbon, MissionDialog, type ObjectPage } from "./ObjectsTab";
 import { ImprintPanel } from "./ImprintPanel";
+import { ReplacePanel } from "./ReplacePanel";
+import { ReplaceTool } from "./replacetool";
 import { ObjectExport } from "./ObjectExport";
 import { ObjectTools } from "./ObjectTools";
 import type { Level, Say } from "./messages";
@@ -243,6 +245,7 @@ export function App() {
 	const decals = useRef<RoadDecalTool>(null);
 	const pathTool = useRef<PathTool>(null);
 	const composition = useRef<CompositionTool>(null);
+	const replace = useRef<ReplaceTool>(null);
 	// Object erase tools of the Populate tab: delete the objects inside a polygon or a lasso area.
 	const erasePoly = useRef<EraseArea>(null);
 	const eraseLasso = useRef<EraseArea>(null);
@@ -474,6 +477,9 @@ export function App() {
 		pt.onBusy = setBusy;
 		const ct = new CompositionTool(ed);
 		composition.current = ct;
+		const rt = new ReplaceTool(v, ed);
+		replace.current = rt;
+		rt.onChange = () => setTick((n) => n + 1);
 		// The settings of the tools that the project file keeps (see toolstate.ts).
 		keepFields("paint", mv, ["target", "tool", "satTool", "color", "polyErase", "rgb", "radius", "hardness", "opacity"]);
 		keepFields("terrain", hb, ["radius", "strength", "hardness", "flatten", "noiseSize", "follow", "blend"]);
@@ -485,6 +491,7 @@ export function App() {
 		keepFields("roadDecals", rd, ["settings"]);
 		keepFields("path", pt, ["settings"]);
 		keepFields("composition", ct, ["settings"]);
+		keepFields("replace", rt, ["settings"]);
 		ct.onChange = () => setTick((n) => n + 1);
 		const doc = new ConfigDoc(() => editor.current);
 		configDoc.current = doc;
@@ -693,6 +700,26 @@ export function App() {
 			}
 			opened.current++;
 			say(`The ${name} now has ${px} x ${px} px.`);
+		} catch (e) {
+			fail(e);
+		} finally {
+			setBusy("");
+		}
+	};
+	// Rasters page: scale the heightmap to a new grid. The shape of the terrain stays, so the objects stay on the ground.
+	const resizeHeights = async (n: number) => {
+		const [v, t] = [viewer.current!, terrain];
+		if (!t) return;
+		const cell = +((t.ncols * t.cell) / n).toFixed(4);
+		const text = `Scale the heightmap from ${t.ncols} x ${t.nrows} points (cell ${t.cell} m) to ${n} x ${n} points (cell ${cell} m)?\n\n${n < t.ncols ? "The terrain loses detail, and a larger grid later does not give it back. Objects can float or sink. " : "The terrain keeps its shape, so the objects stay on the ground. It has no more detail until you change it. "}The undo steps up to the last terrain change go away. The file that you opened does not change.`;
+		if (!(await ask(text, { title: "Terrain Tool", kind: "warning" }))) return;
+		setBusy("Scaling the heightmap");
+		try {
+			const cam = v.cameraState();
+			useTerrain(await heightResize(n), heightSrc);
+			v.setCameraState(cam);
+			editor.current!.dropHeightSteps();
+			say(`The heightmap now has ${n} x ${n} points, cell ${cell} m.`);
 		} catch (e) {
 			fail(e);
 		} finally {
@@ -1226,7 +1253,7 @@ export function App() {
 						stl?.edit(k);
 					}} />}</div>
 					<div className="panel layers page" style={{ display: stage === "shapes" && shapeBrowse === "shapes" ? "flex" : "none" }}>{ed && se && hb && mv && <ShapesPanel part="list" se={se} ed={ed} hb={hb} mv={mv} mask={mask} terrain={terrain} shown={shown} recipe={recipe} onError={say} onBusy={setBusy} />}</div>
-					{stage === "map" && <div className="panel layers page"><RasterPanel terrain={terrain} heightSrc={heightSrc} sat={sat} satSrc={satSrc} mask={mask} maskSrc={maskSrc} layersCfg={cfgPath.current ?? undefined} ground={ground} setGround={setGround} busy={busy} resize={resizeRaster} /></div>}
+					{stage === "map" && <div className="panel layers page"><RasterPanel terrain={terrain} heightSrc={heightSrc} sat={sat} satSrc={satSrc} mask={mask} maskSrc={maskSrc} layersCfg={cfgPath.current ?? undefined} ground={ground} setGround={setGround} busy={busy} resize={resizeRaster} resizeHeights={resizeHeights} /></div>}
 					{stage === "imagery" && <div className="panel layers page">{mv && <MaskBrowser mv={mv} mask={mask} setMv={setMv} />}</div>}
 					{stage === "config" && configDoc.current && configView.current && <ConfigBrowser doc={configDoc.current} cv={configView.current} layers={layerFiles} terrain={terrain} redraw={redraw} />}
 				</div>
@@ -1264,7 +1291,8 @@ export function App() {
 					{stage === "config" && configDoc.current && configView.current && viewer.current && <div className="panel layers"><ConfigProps doc={configDoc.current} cv={configView.current} viewer={viewer.current} layers={layerFiles} terrain={terrain} shown={shown} mask={mask} hasSat={!!sat} paint={paintAirport} outside={outside.current!} satout={mapRes.files.satout} paaExe={(game ?? defaultSettings(tbProject.current)).imageToPaa} redraw={redraw} /></div>}
 					{stage === "objects" && <div className="panel layers">
 						{objPage === "export" ? ed && <ObjectExport ed={ed} relative={relative} onError={say} onBusy={setBusy} />
-							: objPage === "imprint" ? ed && mv && <ImprintPanel ed={ed} mv={mv} mask={mask} terrain={terrain} redraw={redraw} onError={say} onBusy={setBusy} />
+							: objPage === "imprint" ? ed && mv && <ImprintPanel ed={ed} mv={mv} hb={heights.current} mask={mask} terrain={terrain} redraw={redraw} onError={say} onBusy={setBusy} />
+							: objPage === "replace" ? replace.current && <ReplacePanel rt={replace.current} picked={picked} shown={shown} redraw={redraw} onError={say} />
 							: objPage === "check" ? ed && viewer.current && <MapCheck ed={ed} viewer={viewer.current} shapes={shapeEd.current} terrain={terrain} onError={say} onBusy={setBusy} />
 							: objPage === "composition" ? composition.current && <CompositionPanel ct={composition.current} redraw={redraw} onMessage={say} />
 							: ed && <>

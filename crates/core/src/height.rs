@@ -184,6 +184,31 @@ fn noise(seed: u32, x: f64, y: f64) -> f64 {
 	((v(i, j) * (1.0 - u) + v(i + 1, j) * u) * (1.0 - w) + (v(i, j + 1) * (1.0 - u) + v(i + 1, j + 1) * u) * w) * 2.0 - 1.0
 }
 
+/// The outline of an object on the ground (local meters, convex), and the height of the ground under it. See `Heights::pads`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Pad {
+	pub ring: Vec<[f64; 2]>,
+	pub level: f64,
+}
+
+/// The distance between two convex rings, 0 when they touch or overlap.
+fn convex_dist(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
+	let edges = |r: &[[f64; 2]]| -> Vec<[[f64; 2]; 2]> { (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]]).collect() };
+	let (ea, eb) = (edges(a), edges(b));
+	// Separating axis test: no gap across an edge of a or b is an overlap.
+	let gap = ea.iter().chain(&eb).any(|[p, q]| {
+		let n = [q[1] - p[1], p[0] - q[0]];
+		let span = |r: &[[f64; 2]]| r.iter().map(|v| v[0] * n[0] + v[1] * n[1]).fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+		let ((a0, a1), (b0, b1)) = (span(a), span(b));
+		a1 < b0 || b1 < a0
+	});
+	if !gap {
+		return 0.0;
+	}
+	let near = |pts: &[[f64; 2]], edges: &[[[f64; 2]; 2]]| pts.iter().flat_map(|p| edges.iter().map(move |e| crate::mask::seg_dist(*p, e[0], e[1]).0)).fold(f64::MAX, f64::min);
+	near(a, &eb).min(near(b, &ea))
+}
+
 pub struct Heights {
 	pub ncols: usize,
 	pub nrows: usize,
@@ -304,6 +329,46 @@ impl Heights {
 		let (ax, ay) = (fx - x0 as f64, fy - y0 as f64);
 		let h = |c: usize, r: usize| self.get(c, self.nrows - 1 - r) as f64;
 		(h(x0, y0) * (1.0 - ax) + h(x0 + 1, y0) * ax) * (1.0 - ay) + (h(x0, y0 + 1) * (1.0 - ax) + h(x0 + 1, y0 + 1) * ax) * ay
+	}
+	/// Height at local meters on the triangles of the terrain (diagonal from (i + 1, j) to (i, j + 1), as in the game and the 3D view).
+	/// `v`: see `values`. Next to a NODATA cell: the value of the nearest point.
+	fn mesh_at(&self, v: &[f32], x: f64, y: f64) -> f32 {
+		let fx = (x / self.cellsize).clamp(0.0, (self.ncols - 1) as f64);
+		let fy = (y / self.cellsize).clamp(0.0, (self.nrows - 1) as f64);
+		let x0 = (fx.floor() as usize).min(self.ncols - 2);
+		let y0 = (fy.floor() as usize).min(self.nrows - 2);
+		let (ax, ay) = (fx - x0 as f64, fy - y0 as f64);
+		let h = |c: usize, r: usize| v[(self.nrows - 1 - r) * self.ncols + c];
+		let (se, nw) = (h(x0 + 1, y0), h(x0, y0 + 1));
+		// The third corner, and the weights of the corners at the south-east and the north-west.
+		let (o, we, wn) = if ax + ay <= 1.0 { (h(x0, y0), ax, ay) } else { (h(x0 + 1, y0 + 1), 1.0 - ay, 1.0 - ax) };
+		if [o, se, nw].contains(&(self.nodata as f32)) {
+			return h(x0 + ax.round() as usize, y0 + ay.round() as usize);
+		}
+		let o = o as f64;
+		(o + we * (se as f64 - o) + wn * (nw as f64 - o)) as f32
+	}
+	/// The heights of a square map on a grid of `n` x `n` points, with the same map size. The new points are on the triangles of the old
+	/// terrain, so a grid with 2, 4, ... times the points has exactly the same shape. A smaller grid loses detail. The new heights have
+	/// no undo steps and no source text.
+	pub fn resized(&self, n: usize) -> Result<Heights, String> {
+		if self.ncols != self.nrows {
+			return Err(format!("the heightmap must be square. It is {} x {} points.", self.ncols, self.nrows));
+		}
+		if n < 2 || n * n > 1 << 28 {
+			return Err(format!("a grid of {n} x {n} points is not possible"));
+		}
+		let cell = self.ncols as f64 * self.cellsize / n as f64;
+		let v = self.values();
+		let south: Vec<f32> = (0..n * n).map(|i| self.mesh_at(&v, (i % n) as f64 * cell, (i / n) as f64 * cell)).collect();
+		let mut a = Asc::from_south_rows(n, n, &south, self.xll, self.yll, cell);
+		a.nodata = self.nodata;
+		if let Some(l) = a.header.last_mut() {
+			*l = format!("NODATA_value {}", self.nodata);
+		}
+		let mut h = Heights::from_asc(&a);
+		h.decimals = self.decimals;
+		Ok(h)
 	}
 	/// Set the cells, then keep the changed area for undo. Returns the changed area in cells.
 	fn write(&mut self, writes: Vec<(usize, usize, f32)>) -> Option<Rect> {
@@ -514,6 +579,50 @@ impl Heights {
 		}
 		let t = target.unwrap_or(if n > 0 { sum / n as f64 } else { return None });
 		self.write(weights.into_iter().map(|(c, row, h, w)| (c, row, (h + (t - h) * w) as f32)).collect())
+	}
+	/// Put the ground at the level of each pad, as one undo step. All terrain triangles that touch the outline (or are not more than `grow`
+	/// meters from it) become flat, also when the cells are larger than the pad. Then the change falls smoothly to 0 across `feather`
+	/// meters. Where flat pads meet, the lowest level counts, so that no ground goes above the floor of an object.
+	pub fn pads(&mut self, pads: &[Pad], grow: f64, feather: f64) -> Option<Rect> {
+		self.end_step();
+		let (cs, grow, f) = (self.cellsize, grow.max(0.0), feather.max(0.0));
+		// For each point: the lowest flat level, the largest feather weight, the sum of the weights, and the sum of weight x level.
+		let mut points: std::collections::HashMap<(usize, usize), (Option<f64>, f64, f64, f64)> = std::collections::HashMap::new();
+		for p in pads.iter().filter(|p| p.ring.len() >= 3 && p.level.is_finite()) {
+			let reach = grow + f + cs;
+			let range = |k: usize, n: usize| {
+				let (lo, hi) = p.ring.iter().fold((f64::MAX, f64::MIN), |(lo, hi), q| (lo.min(q[k]), hi.max(q[k])));
+				(((lo - reach) / cs).ceil().max(0.0) as usize)..(((hi + reach) / cs).floor() + 1.0).clamp(0.0, n as f64) as usize
+			};
+			for j in range(1, self.nrows) {
+				for c in range(0, self.ncols) {
+					let (x, y) = (c as f64 * cs, j as f64 * cs);
+					// The triangles at this point (see mesh_at for the diagonal).
+					let around = [[1.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, -1.0]].map(|o| [x + o[0] * cs, y + o[1] * cs]);
+					let far = convex_dist(&around, &p.ring) - grow;
+					let e = (far <= 0.0 || far < f).then(|| points.entry((c, self.nrows - 1 - j)).or_default());
+					match e {
+						Some(e) if far <= 0.0 => e.0 = Some(e.0.map_or(p.level, |l| l.min(p.level))),
+						Some(e) => {
+							let t = far / f;
+							let w = 1.0 - t * t * (3.0 - 2.0 * t);
+							*e = (e.0, e.1.max(w), e.2 + w, e.3 + w * p.level);
+						}
+						None => {}
+					}
+				}
+			}
+		}
+		let writes = points
+			.into_iter()
+			.filter_map(|((c, r), (flat, w, sum, levels))| {
+				let h = self.get(c, r) as f64;
+				(h != self.nodata).then(|| (c, r, flat.unwrap_or_else(|| h + (levels / sum - h) * w) as f32))
+			})
+			.collect();
+		let r = self.write(writes);
+		self.end_step();
+		r
 	}
 	/// Cut or fill the terrain along a line (local meters), for a road or a runway. The target height is the terrain on the centre
 	/// line, smoothed along the line with a mean over `smooth` meters. Full change inside `width` / 2, then a smooth fall across `feather`.
@@ -1055,6 +1164,64 @@ mod tests {
 		assert!((rf.at(&big, 16.0, 6.0).unwrap()).abs() < 1e-9);
 		let (w, hh, v) = rf.preview(4);
 		assert_eq!((w, hh, v.len()), (4, 4, 16));
+	}
+	#[test]
+	fn pads_are_flat_under_the_outline() {
+		let pad = |x: f64, y: f64, r: f64, level: f64| super::Pad {
+			ring: vec![[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r]],
+			level,
+		};
+		// A slope of 1 m for each 10 m cell. The pad of 6 m is smaller than a cell and has no point in it.
+		let slope: Vec<f32> = (0..32 * 32).map(|i| (i % 32) as f32).collect();
+		let new = || Heights::from_asc(&Asc::from_south_rows(32, 32, &slope, 0.0, 0.0, 10.0));
+		let mut h = new();
+		h.pads(&[pad(155.0, 155.0, 3.0, 20.0)], 0.0, 0.0).unwrap();
+		let v = h.values();
+		for i in 0..=60 {
+			for j in 0..=60 {
+				assert_eq!(h.mesh_at(&v, 152.0 + i as f64 * 0.1, 152.0 + j as f64 * 0.1), 20.0);
+			}
+		}
+		// Without a feather, the other points stay.
+		assert_eq!(v.iter().zip(new().values()).filter(|(a, b)| **a != *b).count(), 4);
+		h.undo();
+		assert_eq!(h.values(), new().values());
+		// Grow makes the flat area larger. The feather falls to 0: a point after its end stays.
+		h.pads(&[pad(155.0, 155.0, 3.0, 20.0)], 10.0, 30.0).unwrap();
+		let at = |h: &Heights, c: usize| h.get(c, 31 - 15);
+		assert_eq!((at(&h, 14), at(&h, 17), at(&h, 24)), (20.0, 20.0, 24.0));
+		assert!(at(&h, 19) < 20.0 && at(&h, 19) > 19.0 && at(&h, 13) > 19.0);
+		// Two pads that meet: the lowest level counts, in both orders.
+		for order in [[10.0, 12.0], [12.0, 10.0]] {
+			let mut h = new();
+			h.pads(&[pad(155.0, 155.0, 3.0, order[0]), pad(163.0, 155.0, 3.0, order[1])], 0.0, 0.0).unwrap();
+			assert_eq!(at(&h, 16), 10.0);
+		}
+		assert!(new().pads(&[], 0.0, 5.0).is_none());
+	}
+	#[test]
+	fn resized_keeps_the_shape() {
+		// 16 x 16 points of 10 m with rough heights.
+		let data: Vec<f32> = (0..256).map(|i| ((i * 7919) % 101) as f32 * 0.25).collect();
+		let h = Heights::from_asc(&Asc::from_south_rows(16, 16, &data, 200000.0, 0.0, 10.0));
+		let big = h.resized(32).unwrap();
+		assert_eq!((big.ncols, big.cellsize, big.xll), (32, 5.0, 200000.0));
+		let (v, w) = (h.values(), big.values());
+		// The same surface at all points between the outer points.
+		for i in 0..5000 {
+			let (x, y) = ((i * 37 % 1499) as f64 / 10.0, (i * 91 % 1493) as f64 / 10.0);
+			assert!((h.mesh_at(&v, x, y) - big.mesh_at(&w, x, y)).abs() < 1e-4, "{x} {y}");
+		}
+		// The old points are exact, so the old grid comes back.
+		assert_eq!(big.resized(16).unwrap().values(), v);
+		assert!(h.resized(1).is_err());
+	}
+	#[test]
+	fn resized_does_not_mix_nodata() {
+		let mut data = vec![5.0f32; 64];
+		data[9] = -9999.0;
+		let v = Heights::from_asc(&Asc::from_south_rows(8, 8, &data, 0.0, 0.0, 1.0)).resized(16).unwrap().values();
+		assert!(v.iter().all(|h| *h == 5.0 || *h == -9999.0) && v.contains(&-9999.0));
 	}
 	#[test]
 	fn stamp_adds_or_raises() {

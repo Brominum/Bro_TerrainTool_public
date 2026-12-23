@@ -2,11 +2,15 @@
 // the first object of a model) and a place, so that the UI can go there and select it.
 import * as THREE from "three";
 import { exportIds } from "./GameExport";
+import { clipped, type ClipModel } from "./clipping";
+import { barycentric } from "./cutter";
+import type { BuildingInfo } from "./data";
 import { modelKinds, type Catalog } from "./modeltree";
 import vanilla from "./vanilla.json";
 import { pointsOutside, roadId } from "./shapes";
 import type { ObjectStore } from "./store";
-import { angles, matrixOf, toText } from "./transform";
+import { skewOf } from "./skew";
+import { angles, matrixOf, toText, toThree } from "./transform";
 
 export interface Issue {
 	// The objects of the problem (one object, or all objects of a model that did not load).
@@ -14,6 +18,8 @@ export interface Issue {
 	x: number;
 	y: number;
 	text: string;
+	// The model path of an object (see byModel).
+	model?: string;
 }
 
 export interface CheckGroup {
@@ -39,12 +45,69 @@ export interface CheckInput {
 	otherPath?: Map<string, string>;
 	// An object with a TB relative height (z) above or below this is floating or sunk.
 	tolerance: number;
-	// True when the model number has LandContact points (placement = slopelandcontact, for example fences).
+	// True when the game skews the model to the terrain (placement = slopelandcontact or slope, for example fences).
 	contact: (model: number) => boolean;
 	// The face points of each model number (see facePoints), or undefined for a model without faces (it is not in the Buried group).
 	points?: (model: number) => FacePoints | undefined;
 	// Buried: an object with this part (0 to 1) of its face area or less above the ground. 0: no part shows.
 	buriedTolerance?: number;
+	// The floor points of each model number (see floorPoints), or undefined for a model that is not a building with a floor.
+	floor?: (model: number) => number[][] | undefined;
+	// Ground in buildings: a building with more than this part (0 to 1) of its floor under the ground is in the group.
+	floorTolerance?: number;
+	// The height of the drawn terrain triangles, for the floors (a few cm count). Without it: `ground`.
+	mesh?: (x: number, y: number) => number | null;
+	// Clipping: the data of each model number (undefined: not in the test), and the part (0 to 1) of an object that can be inside another one.
+	clip?: (model: number) => ClipModel | undefined;
+	clipTolerance?: number;
+	// Change the matrix of an object of this model as the game does (the skew to the terrain).
+	skew?: (model: number, m: THREE.Matrix4) => void;
+}
+
+// The floor of a building (model space: x, up, z forward), as a grid of points FLOOR_STEP meters apart. The floor is the roadway LOD near
+// the AI positions of the Paths LOD: not more than FLOOR_NEAR meters from one of them, and at its height (FLOOR_DY). So the porches and
+// the foundation, which go into the ground, are not the floor. Where floors are above each other, the lowest one counts. Undefined for a
+// model without AI positions (rocks, walls) or without a floor at them.
+const FLOOR_STEP = 0.25;
+const FLOOR_NEAR = 3;
+const FLOOR_DY = 0.5;
+// The ground covers a floor point when it is higher than this above it (meters).
+const FLOOR_OVER = 0.05;
+export function floorPoints(i: Pick<BuildingInfo, "roadway" | "roadwayH" | "pos">): number[][] | undefined {
+	if (!i.pos.length) return undefined;
+	const low = new Map<string, number[]>();
+	i.roadway.forEach((tri, k) => {
+		const h = i.roadwayH[k];
+		const n = new THREE.Vector3(tri[1][0] - tri[0][0], h[1] - h[0], tri[1][1] - tri[0][1]).cross(new THREE.Vector3(tri[2][0] - tri[0][0], h[2] - h[0], tri[2][1] - tri[0][1]));
+		// Not a floor: steeper than 45 degrees.
+		if (Math.abs(n.y) <= Math.SQRT1_2 * n.length()) return;
+		const cells = (a: number) => [Math.ceil(Math.min(...tri.map((c) => c[a])) / FLOOR_STEP), Math.floor(Math.max(...tri.map((c) => c[a])) / FLOOR_STEP)];
+		const [[x0, x1], [z0, z1]] = [cells(0), cells(1)];
+		for (let a = x0; a <= x1; a++) {
+			for (let b = z0; b <= z1; b++) {
+				const [x, z] = [a * FLOOR_STEP, b * FLOOR_STEP];
+				const w = barycentric(tri, x, z);
+				if (!w) continue;
+				const y = w[0] * h[0] + w[1] * h[1] + w[2] * h[2];
+				const old = low.get(`${a}|${b}`);
+				if ((!old || y < old[1]) && i.pos.some((p) => Math.abs(p[1] - y) <= FLOOR_DY && Math.hypot(p[0] - x, p[2] - z) <= FLOOR_NEAR)) low.set(`${a}|${b}`, [x, y, z]);
+			}
+		}
+	});
+	// Some points only (a step, an edge) are not a floor.
+	return low.size >= 8 ? [...low.values()] : undefined;
+}
+
+// The part of the floor points under the ground (0 to 1), and the largest depth in meters. t: the transforms of the store.
+export function floorUnder(floor: number[][], t: ArrayLike<number>, i: number, ground: (x: number, y: number) => number): { part: number; depth: number } {
+	let [n, depth] = [0, 0];
+	for (const [x, y, z] of floor) {
+		const at = (k: number) => t[i + k] * x + t[i + 3 + k] * y + t[i + 6 + k] * z + t[i + 9 + k];
+		const d = ground(at(0), at(2)) - at(1);
+		if (d > FLOOR_OVER) n++;
+		depth = Math.max(depth, d);
+	}
+	return { part: n / floor.length, depth };
 }
 
 // Points on the faces of a model (model space, Three.js frame: x, up, z). Each face is cut into m × m equal small triangles (sides of
@@ -102,11 +165,12 @@ export function facePoints(g: THREE.BufferGeometry, step = 0.5): FacePoints {
 
 // True when the part of the faces of the object above the ground is `tolerance` (0 to 1) of the face area or less (0: no part shows).
 // t: the transforms of the store (see matrixOf). Points on "On surface" vertices always show (the game puts them onto the terrain).
-// flat: a model with LandContact points (the game shears it to the terrain): the points use the ground height at the object position.
-export function buried(fp: FacePoints, t: ArrayLike<number>, i: number, ground: (x: number, y: number) => number, tolerance = 0, flat = false): boolean {
+// flat: the model offset of a model that the game skews to the terrain (see skew.ts): the points use the ground height at the original origin.
+export function buried(fp: FacePoints, t: ArrayLike<number>, i: number, ground: (x: number, y: number) => number, tolerance = 0, flat: ArrayLike<number> | null = null): boolean {
 	if (!(fp.area > 0)) return false;
 	const m = matrixOf(t, i);
-	const g0 = flat ? ground(t[i + 9], t[i + 11]) : 0;
+	const o = flat && skewOf(flat, [], true)!.origin.applyMatrix4(m);
+	const g0 = o ? ground(o.x, -o.z) : 0;
 	const limit = Math.max(0, tolerance) * fp.area;
 	const p = new THREE.Vector3();
 	let shown = 0;
@@ -146,6 +210,35 @@ export function modelRole(path: string): "wire" | "bridge" | "rock" | null {
 // The distance from the edge (meters) for the road points that Move inside moves.
 export const ROAD_PAD = 2;
 
+// The issues of each model as one issue with all their objects. A model with one issue, and an issue without a model, stay as they are.
+export function byModel(items: Issue[]): (Issue & { items?: Issue[] })[] {
+	const models = new Map<string | Issue, Issue[]>();
+	for (const i of items) {
+		const list = models.get(i.model ?? i);
+		if (list) list.push(i);
+		else models.set(i.model ?? i, [i]);
+	}
+	return [...models.values()].map((list) => (list.length === 1 ? list[0] : { ...list[0], ids: list.flatMap((i) => i.ids), text: `${list[0].model!.split(/[\\/]/).pop()} (${list.length} objects)`, items: list }));
+}
+
+// The groups without the objects that were deleted after the check. An ID in `freed` can be a new object now: it counts only when the
+// same model is at the same place (the deletion was undone).
+export function liveGroups(groups: CheckGroup[], st: ObjectStore): CheckGroup[] {
+	const freed = st.freed;
+	if (!freed?.size) return groups;
+	return groups.map((g) => ({
+		...g,
+		items: g.items.flatMap((i) => {
+			const ids = i.ids.filter((id) => !freed.has(id) || (i.ids.length === 1 && st.alive(id) && st.models[st.model[id]] === i.model && st.t[id * 12 + 9] === i.x && st.t[id * 12 + 11] === i.y));
+			if (ids.length === i.ids.length) return [i];
+			return ids.length ? [{ ...i, ids, text: i.text.replace(/\(\d+ objects\)/, `(${ids.length} objects)`) }] : [];
+		}),
+	}));
+}
+
+// Alphabetical, and the numbers in the text by value (fence_2 before fence_10).
+const { compare } = new Intl.Collator("en", { numeric: true });
+
 export function checkMap(st: ObjectStore, c: CheckInput): CheckGroup[] {
 	const { ids, outside } = exportIds(st, c.width, c.height);
 	const at = (id: number) => ({ x: st.t[id * 12 + 9], y: st.t[id * 12 + 11] });
@@ -158,6 +251,8 @@ export function checkMap(st: ObjectStore, c: CheckInput): CheckGroup[] {
 	const sea: Issue[] = [];
 	const tilted: Issue[] = [];
 	const under: Issue[] = [];
+	const floors: Issue[] = [];
+	const mesh = (x: number, y: number) => c.mesh?.(x, y) ?? c.ground(x, y);
 	const failed = new Map<string, number[]>();
 	const other = new Map<string, number[]>();
 	const seen = new Map<string, number>();
@@ -176,40 +271,53 @@ export function checkMap(st: ObjectStore, c: CheckInput): CheckGroup[] {
 		const key = `${st.model[id]}|${Math.round(p.x * 10)}|${Math.round(p.y * 10)}`;
 		const copyOf = exact.get(twin);
 		const first = seen.get(key);
-		if (copyOf !== undefined) dups.push({ ids: [id], ...p, text: `${name(id)}: copy of the object at ${f1(p.x)}, ${f1(p.y)}` });
-		else if (first !== undefined) stacked.push({ ids: [id], ...p, text: `${name(id)} on another ${name(first)}` });
+		if (copyOf !== undefined) dups.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: copy of the object at ${f1(p.x)}, ${f1(p.y)}` });
+		else if (first !== undefined) stacked.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)} on another ${name(first)}` });
 		if (copyOf === undefined) exact.set(twin, id);
 		if (first === undefined) seen.set(key, id);
 		if (c.contact(st.model[id])) {
 			const a = angles(t);
-			if (Math.abs(a.pitch) > TILT || Math.abs(a.roll) > TILT) tilted.push({ ids: [id], ...p, text: `${name(id)}: pitch ${f1(a.pitch)}°, roll ${f1(a.roll)}°` });
+			if (Math.abs(a.pitch) > TILT || Math.abs(a.roll) > TILT) tilted.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: pitch ${f1(a.pitch)}°, roll ${f1(a.roll)}°` });
 		}
 		const pts = c.points?.(st.model[id]);
-		if (pts && buried(pts, st.t, id * 12, c.ground, c.buriedTolerance ?? 0, c.contact(st.model[id]))) under.push({ ids: [id], ...p, text: `${name(id)}: ${c.buriedTolerance ? `${f1((c.buriedTolerance ?? 0) * 100)} % or less shows` : "all of it is under the ground"}` });
+		if (pts && buried(pts, st.t, id * 12, c.ground, c.buriedTolerance ?? 0, c.contact(st.model[id]) ? c.offset(st.model[id]) : null)) under.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: ${c.buriedTolerance ? `${f1((c.buriedTolerance ?? 0) * 100)} % or less shows` : "all of it is under the ground"}` });
 		if (out.has(id)) continue;
+		const floor = c.floor?.(st.model[id]);
+		if (floor) {
+			const f = floorUnder(floor, st.t, id * 12, mesh);
+			if (f.part > (c.floorTolerance ?? 0)) floors.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: ${Math.max(1, Math.round(f.part * 100))} % of the floor is under the ground, up to ${f.depth.toFixed(2)} m` });
+		}
 		const z = toText(st.t, id * 12, c.offset(st.model[id]), 0, 0, true, c.ground).z;
 		const role = roles[st.model[id]];
-		if (z > c.tolerance && role !== "wire" && role !== "bridge") floating.push({ ids: [id], ...p, text: `${name(id)}: ${f1(z)} m above the ground` });
-		else if (z < -c.tolerance && role !== "bridge" && role !== "rock") sunk.push({ ids: [id], ...p, text: `${name(id)}: ${f1(-z)} m below the ground` });
+		if (z > c.tolerance && role !== "wire" && role !== "bridge") floating.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: ${f1(z)} m above the ground` });
+		else if (z < -c.tolerance && role !== "bridge" && role !== "rock") sunk.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: ${f1(-z)} m below the ground` });
 		const g = c.ground(p.x, p.y);
-		if (g < 0) sea.push({ ids: [id], ...p, text: `${name(id)}: ground ${f1(g)} m` });
+		if (g < 0) sea.push({ ids: [id], model: st.models[st.model[id]], ...p, text: `${name(id)}: ground ${f1(g)} m` });
 	}
+	// Copies and stacked objects are in their own groups.
+	const same = (a: number, b: number) => st.model[a] === st.model[b] && Math.hypot(at(a).x - at(b).x, at(a).y - at(b).y) < 0.1;
+	const clips: Issue[] = !c.clip ? [] : clipped(ids, (id) => c.clip!(st.model[id]), (id, m) => (toThree(st.t, id * 12, m.elements, 0), c.skew?.(st.model[id], m)), c.clipTolerance ?? 0, same)
+		.map((x) => ({ ids: [x.id], model: st.models[st.model[x.id]], ...at(x.id), text: `${name(x.id)}: ${Math.round(x.part * 100)} % inside ${name(x.other)}` }));
 	const roads: Issue[] = st.shapes.flatMap((s) => {
 		const out = s.deleted || s.kind !== "line" || roadId(s) === undefined ? [] : pointsOutside(s, c.width, c.height);
 		const [x, y] = s.points[out[0]] ?? [];
 		return out.length ? [{ ids: [], x, y, text: `${s.name || `Road ${s.id}`}: ${out.length} point(s) outside the map` }] : [];
 	});
-	return [
+	const groups: CheckGroup[] = [
 		{ key: "roadsOutside", title: "Roads outside the map", help: `Road lines (lines with an ID) with points outside the map. Move inside moves each of these points to ${ROAD_PAD} m inside the edge (one undo step). Roads in hidden or locked shape layers stay.`, items: roads, fix: "inside" },
-		{ key: "outside", title: "Outside the map", help: "Binarize stops on an object outside the map. Delete or move these objects, or let the export leave them out.", items: outside.map((id) => ({ ids: [id], ...at(id), text: `${name(id)} at ${f1(at(id).x)}, ${f1(at(id).y)}` })) },
+		{ key: "outside", title: "Outside the map", help: "Binarize stops on an object outside the map. Delete or move these objects, or let the export leave them out.", items: outside.map((id) => ({ ids: [id], model: st.models[st.model[id]], ...at(id), text: `${name(id)} at ${f1(at(id).x)}, ${f1(at(id).y)}` })) },
 		{ key: "missing", title: "Models that did not load", help: "The model is not in the asset folders, or it does not read. The game needs it at the same path.", items: [...failed].map(([m, list]) => ({ ids: list, ...at(list[0]), text: `${m.split(/[\\/]/).pop()} (${list.length} objects)` })) },
 		{ key: "otherPath", title: "Models at a different path", help: "No file is at the path of the model. The view shows a file with the same name from another folder of the asset folders, but the game does not find the model. Replace the model, or put the file at its path.", items: [...other].map(([m, list]) => ({ ids: list, ...at(list[0]), text: `${m} (${list.length} objects): the view shows ${c.otherPath!.get(m)}` })) },
 		{ key: "duplicates", title: "Duplicates", help: "Copies: the same model at the same position, with the same turn and scale as another object (for example an import done two times). The first object stays out of the list. Delete duplicates deletes the copies and keeps one of each.", items: dups, fix: "delete" },
 		{ key: "stacked", title: "Stacked objects", help: "The same model within 10 cm of another one, but not a duplicate (a different turn or scale, or a small move). The first one stays out of the list.", items: stacked },
+		{ key: "clipping", title: "Clipping", help: "Objects that are inside another object by more than the clipping tolerance, for example a bush in a house or a rock in a wall. The row and the selection are the object that is inside. The test uses points on the faces of the object (a tree: only its trunk) and the solid parts (Geometry LOD) of the other object. Plants, rocks, and buildings are also inside when they are in a room (below a roof and above the floor). Not in this list: rocks in rocks, walls in walls, objects in plants, wires, furniture in rooms, and flat plates on the ground (decals, pavements).", items: clips },
 		{ key: "floating", title: "Floating", help: "Higher above the ground than the tolerance (TB relative z). Wires and bridges are not in this list. Objects on roofs and bridges are correct here.", items: floating },
 		{ key: "sunk", title: "Sunk", help: "Lower than the ground by more than the tolerance (TB relative z). Bridges and rocks are not in this list.", items: sunk },
-		{ key: "buried", title: "Buried", help: "No part of the object shows, or only the buried tolerance: its faces are under the terrain (the real faces, not the bounding box). All the models are in this test, also rocks and bridges. Faces that the game puts onto the terrain (land decals, 'On surface' vertices) always show. Models with LandContact points use the ground at their position, because the game moves them with the terrain. Select all, then Delete.", items: under },
-		{ key: "tilted", title: "Tilted LandContact objects", help: "Models with LandContact points (placement = slopelandcontact, for example fences) must stay upright: the game shears them to the terrain. A pitch or roll tilts them a second time. Make upright sets the pitch and roll to 0, and keeps the yaw, the scale, and the height above the ground.", items: tilted, fix: "upright" },
+		{ key: "buried", title: "Buried", help: "No part of the object shows, or only the buried tolerance: its faces are under the terrain (the real faces, not the bounding box). All the models are in this test, also rocks and bridges. Faces that the game puts onto the terrain (land decals, 'On surface' vertices) always show. Models that the game skews to the terrain (LandContact, slope) use the ground at their origin. Select all, then Delete.", items: under },
+		{ key: "floors", title: "Ground in buildings", help: "The terrain comes through the floor of the building. The floor is the roadway LOD near the AI positions (posN) of the Paths LOD, so the porches and the foundation do not count. A building without these positions, or without a roadway LOD, is not in this test. Move the building up, or make the ground lower.", items: floors },
+		{ key: "tilted", title: "Tilted LandContact objects", help: "Models with placement = slopelandcontact, landcontact, or slope (for example fences) must stay upright: the game skews them to the terrain. A pitch or roll tilts them a second time. Make upright sets the pitch and roll to 0, and keeps the yaw, the scale, and the height above the ground.", items: tilted, fix: "upright" },
 		{ key: "sea", title: "In the sea", help: "The ground under the object is below 0 m. Piers and boats are correct here.", items: sea },
 	];
+	for (const g of groups) g.items.sort((a, b) => compare(a.text, b.text));
+	return groups;
 }

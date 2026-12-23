@@ -9,6 +9,7 @@ import { dayOfYear, DEFAULT_LIGHT, exposure, HAZE, lightAt, shadowStrength, SKY_
 import { Post } from "./post";
 import { codeName, held, is } from "./keys";
 import { onSettings, setting } from "./settings";
+import { skewMatrix, type Skew } from "./skew";
 import { toThree } from "./transform";
 import { Clutter, type ClutterItem } from "./clutter";
 import { Reflector } from "three/examples/jsm/objects/Reflector.js";
@@ -38,6 +39,8 @@ const NEAR_LIMITS = [40, 250];
 const CELL = 250;
 // First size of the instance buffers. A buffer doubles when more instances are visible.
 const START_CAPACITY = 256;
+// A click selects an object that is at most this deep (m) under the terrain. The pick uses other heights than the drawn terrain (bilinear, not triangles).
+const PICK_SINK = 0.2;
 
 interface ObjectGroup {
 	model: number;
@@ -46,8 +49,9 @@ interface ObjectGroup {
 	// Object ID of each instance in the last update.
 	highIds: number[];
 	lowIds: number[];
-	// Model offset (see Model.offset).
+	// Model offset and skew (see Model).
 	offset: number[];
+	skew?: Skew | null;
 	radius: number;
 	near: number;
 	// Grid cell key (ObjectGrid.key) and the object IDs in that cell: the cells of this model in Viewer.grid.
@@ -872,11 +876,13 @@ export class Viewer {
 		let high: { geometry: THREE.BufferGeometry; materials: THREE.Material[] } = { geometry: box, materials: [withFog(new THREE.MeshLambertMaterial({ color: new THREE.Color().setHSL(hue(name), 0.7, 0.5) }))] };
 		let low = high;
 		let offset = [0, 0, 0];
+		let skew: Skew | null | undefined;
 		if (this.lib) {
 			const [h, l] = await Promise.all([this.lib.model(name), this.lib.model(name, true)]);
 			if (h.error) failed.push(h);
 			high = h;
 			offset = h.offset;
+			skew = h.skew;
 			low = l.error ? h : l;
 		}
 		if (into.has(model)) return;
@@ -889,7 +895,7 @@ export class Viewer {
 			return mesh;
 		};
 		const clamp = (v: number, l: number[]) => Math.min(l[1], Math.max(l[0], v));
-		into.set(model, { model, offset, high: make(high), low: make(low), highIds: [], lowIds: [], radius, near: clamp(radius * NEAR, NEAR_LIMITS), cells: this.grid.cells(model) });
+		into.set(model, { model, offset, skew, high: make(high), low: make(low), highIds: [], lowIds: [], radius, near: clamp(radius * NEAR, NEAR_LIMITS), cells: this.grid.cells(model) });
 	}
 
 	// The name of the GPU that WebGL uses. "SwiftShader" or "Basic Render Driver" is software rendering: very slow with many objects.
@@ -1023,21 +1029,51 @@ export class Viewer {
 		a.needsUpdate = true;
 	}
 
-	// The object under a screen position (-1 to 1), from the instances in the last update. Null when there is none.
-	// `ok` skips the objects that it gives false for (the ray goes through them).
+	// The object under a screen position (-1 to 1), from the instances in the last update. Null when there is none, or when the
+	// terrain hides it. `ok` skips the objects that it gives false for (the ray goes through them).
 	objectAt(ndc: THREE.Vector2, ok?: (id: number) => boolean): number | null {
 		const ray = new THREE.Raycaster();
 		ray.setFromCamera(ndc, this.view);
-		const meshes: THREE.Object3D[] = [];
-		for (const g of this.groups.values()) meshes.push(g.high, g.low);
-		// The raycast uses the bounding sphere of all instances. The instances change, so compute it again.
-		for (const m of meshes as THREE.InstancedMesh[]) m.boundingSphere = null;
-		for (const hit of ray.intersectObjects(meshes, false)) {
-			const g = [...this.groups.values()].find((x) => x.high === hit.object || x.low === hit.object);
-			const id = g && hit.instanceId !== undefined ? (hit.object === g.high ? g.highIds : g.lowIds)[hit.instanceId] : undefined;
-			if (id !== undefined && (!ok || ok(id))) return id;
+		const owner = new Map<THREE.Object3D, { g: ObjectGroup; ids: number[] }>();
+		for (const g of this.groups.values()) owner.set(g.high, { g, ids: g.highIds }).set(g.low, { g, ids: g.lowIds });
+		const meshes = [...owner.keys()] as THREE.InstancedMesh[];
+		// The vertex shader skews some models to the terrain (see skew.ts). Do the same here, and put the matrices back at the end.
+		const each = (set: (m: THREE.Matrix4, s: Skew) => THREE.Matrix4) => {
+			const m = new THREE.Matrix4();
+			for (const [mesh, { g, ids }] of owner) {
+				if (!g.skew) continue;
+				for (let k = 0; k < ids.length; k++) {
+					toThree(this.store!.t, ids[k] * 12, m.elements, 0);
+					(mesh as THREE.InstancedMesh).setMatrixAt(k, set(m, g.skew));
+				}
+			}
+		};
+		// The first object of a ray that is not farther than `far`. `land`: only the faces on "On surface" vertices, or only the others.
+		const first = (r: THREE.Raycaster, land: boolean, far: number) => {
+			r.far = far;
+			for (const hit of r.intersectObjects(meshes, false)) {
+				const id = hit.instanceId === undefined ? undefined : owner.get(hit.object)!.ids[hit.instanceId];
+				const on = (hit.object as THREE.InstancedMesh).geometry.getAttribute("aLand")?.getX(hit.face!.a) > 0;
+				if (id !== undefined && on === land && (!ok || ok(id))) return id;
+			}
+			return null;
+		};
+		each((m, s) => skewMatrix(m, s, (x, y) => this.meshHeightAt(x, y), (x, y) => this.meshSlopeAt(x, y)));
+		try {
+			// The raycast uses the bounding sphere of all instances. The instances change, so compute it again.
+			for (const m of meshes) m.boundingSphere = null;
+			const dist = (c: Cursor | null) => (c ? ray.ray.origin.distanceTo(new THREE.Vector3(c.x, c.h, -c.y)) : Infinity);
+			// A camera under the terrain sees all objects.
+			const { x, y, z } = ray.ray.origin;
+			const ground = y > (this.heightAt(x, -z) ?? -Infinity) ? this.pick(ndc) : null;
+			const near = first(ray, false, dist(ground));
+			if (near !== null || !ground) return near;
+			// The game puts "On surface" faces (decals) onto the ground: look for them straight down at the ground point.
+			const down = new THREE.Raycaster(new THREE.Vector3(ground.x, 1e4, -ground.y), new THREE.Vector3(0, -1, 0));
+			return first(down, true, Infinity) ?? first(ray, false, dist(this.pick(ndc, PICK_SINK)));
+		} finally {
+			each((m) => m);
 		}
-		return null;
 	}
 
 	// The objects in the last update whose position is inside a screen rectangle (-1 to 1).
@@ -1089,6 +1125,19 @@ export class Viewer {
 		return ax + ay <= 1 ? h00 + ax * (h10 - h00) + ay * (h01 - h00) : h11 + (1 - ax) * (h01 - h11) + (1 - ay) * (h10 - h11);
 	}
 
+	// The rise per meter to the east and the north of the terrain triangle at local meters. Null outside the terrain.
+	meshSlopeAt(x: number, y: number): number[] | null {
+		const t = this.terrain;
+		if (!t || this.meshHeightAt(x, y) === null) return null;
+		const x0 = Math.min(Math.floor(x / t.cell), t.ncols - 2);
+		const y0 = Math.min(Math.floor(y / t.cell), t.nrows - 2);
+		const h = (c: number, r: number) => t.heights[(t.nrows - 1 - r) * t.ncols + c];
+		const [h10, h01] = [h(x0 + 1, y0), h(x0, y0 + 1)];
+		if (x / t.cell - x0 + y / t.cell - y0 <= 1) return [(h10 - h(x0, y0)) / t.cell, (h01 - h(x0, y0)) / t.cell];
+		const h11 = h(x0 + 1, y0 + 1);
+		return [(h11 - h01) / t.cell, (h11 - h10) / t.cell];
+	}
+
 	heightAt(x: number, y: number): number | null {
 		const t = this.terrain;
 		if (!t) return null;
@@ -1111,7 +1160,8 @@ export class Viewer {
 		return c && [c.x, c.y];
 	}
 
-	pick(ndc: THREE.Vector2): Cursor | null {
+	// `sink`: the point where the ray is this deep (m) under the terrain.
+	pick(ndc: THREE.Vector2, sink = 0): Cursor | null {
 		const t = this.terrain;
 		if (!t) return null;
 		const ray = new THREE.Raycaster();
@@ -1120,7 +1170,7 @@ export class Viewer {
 		const d = ray.ray.direction;
 		const above = (s: number) => {
 			const h = this.heightAt(o.x + d.x * s, -(o.z + d.z * s));
-			return h === null ? null : o.y + d.y * s - h;
+			return h === null ? null : o.y + d.y * s - h + sink;
 		};
 		const step = t.cell;
 		const max = this.view.far;
@@ -1141,7 +1191,7 @@ export class Viewer {
 			}
 			const x = o.x + d.x * hi;
 			const y = -(o.z + d.z * hi);
-			return { x, y, h: this.heightAt(x, y) ?? 0 };
+			return { x, y, h: (this.heightAt(x, y) ?? 0) - sink };
 		}
 		return null;
 	}

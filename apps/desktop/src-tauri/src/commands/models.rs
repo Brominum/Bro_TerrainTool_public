@@ -127,7 +127,8 @@ pub(crate) async fn scan_models(app: tauri::AppHandle, roots: Vec<String>, full:
 /// Binary result: vertex count u32, group count u32, min and max (6 f32), offset of the binarizer (3 f32), positions (3 f32), normals (3 f32), uvs (2 f32),
 /// second uvs (2 f32, zero when the model has no second UV set), "on surface" (1 f32: 1 or 0),
 /// then for each group: index count u32, texture path length u32, the path, material path length u32, the path
-/// (each path UTF-8, padded to 4 bytes), the indices (u32). At the end: LandContact point count u32, the points (3 f32).
+/// (each path UTF-8, padded to 4 bytes), the indices (u32). At the end: LandContact point count u32, the points (3 f32),
+/// then 1 (u32) for a model with `placement = slope`, else 0.
 /// Positions are in Arma model space (x right, y up, z forward). `low` selects the least detailed visual LOD.
 #[tauri::command]
 pub(crate) async fn model_mesh(app: tauri::AppHandle, name: String, low: bool, models: State<'_, Models>) -> Result<Response, String> {
@@ -181,6 +182,7 @@ pub(crate) async fn model_mesh(app: tauri::AppHandle, name: String, low: bool, m
 		for v in m.land_contact.iter().flatten() {
 			b.extend(v.to_le_bytes());
 		}
+		b.extend((m.slope as u32).to_le_bytes());
 		Ok(b)
 	})
 	.await

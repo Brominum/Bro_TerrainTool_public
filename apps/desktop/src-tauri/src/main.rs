@@ -311,6 +311,7 @@ fn main() {
 			mask::mask_band,
 			heights::height_flatten_polygon,
 			heights::height_flatten_polygons,
+			heights::height_pads,
 			heights::height_road,
 			heights::height_offset,
 			heights::height_deformer,
@@ -333,6 +334,7 @@ fn main() {
 			satellite::sat_adjust,
 			project::reset_state,
 			heights::new_terrain,
+			heights::height_resize,
 		])
 		.run(tauri::generate_context!())
 		.expect("Terrain Tool did not start");

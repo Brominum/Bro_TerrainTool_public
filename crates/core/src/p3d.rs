@@ -13,6 +13,8 @@ pub struct MlodLod {
 	pub faces: Vec<MlodFace>,
 	/// Names of the named selections (tags without `#`), in file order.
 	pub selections: Vec<String>,
+	/// The points of each `ComponentN` selection (the convex parts of the geometry LOD): name and point indices.
+	pub components: Vec<(String, Vec<u32>)>,
 	/// Second UV set (tag `#UVSet#` with index 1): one value for each face corner, in face order. Empty when the LOD has no second set.
 	pub uv1: Vec<[f32; 2]>,
 	/// Named properties (tag `#Property#`): name and value, for example `autocenter` and `0`.
@@ -46,14 +48,17 @@ pub struct Mesh {
 	/// Clip flags of each vertex. `CLIP_LAND_ON` (Object Builder "On surface"): the game puts the vertex on the terrain (decals).
 	/// An MLOD point flag "On surface" becomes `CLIP_LAND_ON`.
 	pub clip: Vec<u32>,
-	/// Points of the LandContact LOD (centered model space) when the geometry LOD has `placement = slopelandcontact`.
-	/// The game shears the model up or down so that these points touch the terrain (fences on slopes). Else empty.
+	/// Points of the LandContact LOD (centered model space) when the geometry LOD has a `placement` other than `slope`
+	/// (mostly `slopelandcontact`). Without `placement`, the game does not use the points (billboards).
+	/// The game skews the model with the terrain under these points (fences on slopes). The height above the terrain stays. Else empty.
 	pub land_contact: Vec<[f32; 3]>,
+	/// The geometry LOD has `placement = slope`: the game skews the model with the slope of the terrain at its original origin.
+	pub slope: bool,
 	/// Named properties of the LOD (ODOL only).
 	pub properties: Vec<(String, String)>,
 	/// Proxies: other models that the game draws at a place in this model (for example the wire of a fence).
 	pub proxies: Vec<Proxy>,
-	/// Named selections (ODOL only): name and vertex indices.
+	/// Named selections: name and vertex indices. An MLOD gives only the `ComponentN` selections.
 	pub selections: Vec<(String, Vec<u32>)>,
 }
 
@@ -163,6 +168,7 @@ pub fn read_mlod(b: &[u8]) -> Result<Vec<MlodLod>, String> {
 			return Err("MLOD: TAGG is missing".into());
 		}
 		let mut selections = Vec::new();
+		let mut components = Vec::new();
 		let mut uv1 = Vec::new();
 		let mut properties = Vec::new();
 		let corners: usize = faces.iter().map(|f| f.verts.len()).sum();
@@ -179,6 +185,10 @@ pub fn read_mlod(b: &[u8]) -> Result<Vec<MlodLod>, String> {
 			if name == "#UVSet#" && size == 4 + corners * 8 && data[0..4] == 1u32.to_le_bytes() {
 				let f = |o: usize| f32::from_le_bytes(data[o..o + 4].try_into().unwrap());
 				uv1 = (0..corners).map(|k| [f(4 + k * 8), f(8 + k * 8)]).collect();
+			}
+			// Named selection: one byte (the weight) for each point, then one byte for each face.
+			if name.to_ascii_lowercase().starts_with("component") && size == np + nf {
+				components.push((name.clone(), (0..np as u32).filter(|&i| data[i as usize] != 0).collect()));
 			}
 			// Property: 64 bytes name and 64 bytes value, each ends with a zero byte.
 			if name == "#Property#" && size == 128 {
@@ -202,6 +212,7 @@ pub fn read_mlod(b: &[u8]) -> Result<Vec<MlodLod>, String> {
 			normals,
 			faces,
 			selections,
+			components,
 			uv1,
 			properties,
 			proxy,
@@ -233,8 +244,9 @@ pub fn map_type(b: &[u8]) -> Option<String> {
 	props.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("map")).map(|(_, v)| v.trim().to_ascii_lowercase())
 }
 
-fn slope_land_contact(props: &[(String, String)]) -> bool {
-	props.iter().any(|(k, v)| k.eq_ignore_ascii_case("placement") && v.trim().eq_ignore_ascii_case("slopelandcontact"))
+/// The value of the named property `placement` in lower case (`slope`, `slopelandcontact`, `landcontact`). Empty without the property.
+fn placement<'a>(mut props: impl Iterator<Item = &'a (String, String)>) -> String {
+	props.find(|(k, _)| k.eq_ignore_ascii_case("placement")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default()
 }
 
 /// Read a P3D file and make the mesh of its most detailed visual LOD, or with `low` its least detailed visual LOD.
@@ -250,7 +262,9 @@ pub fn mesh(b: &[u8], low: bool) -> Result<Mesh, String> {
 					p[k] -= off[k];
 				}
 			}
-			if lods.iter().filter(|l| near(l.resolution, 1e13)).any(|l| slope_land_contact(&l.properties)) {
+			let place = placement(lods.iter().filter(|l| near(l.resolution, 1e13)).flat_map(|l| &l.properties));
+			m.slope = place == "slope";
+			if !place.is_empty() && !m.slope {
 				if let Some(l) = lods.iter().find(|l| near(l.resolution, 2e15)) {
 					m.land_contact = l.points.iter().map(|p| [p[0] - off[0], p[1] - off[1], p[2] - off[2]]).collect();
 				}
@@ -265,7 +279,9 @@ pub fn mesh(b: &[u8], low: bool) -> Result<Mesh, String> {
 			let mut m = odol_lod(b, &o, i)?;
 			m.offset = o.bounding_center;
 			let lod = |r: f32| o.resolutions.iter().position(|&x| near(x, r)).and_then(|k| odol_lod(b, &o, k).ok());
-			if lod(1e13).is_some_and(|g| slope_land_contact(&g.properties)) {
+			let place = lod(1e13).map(|g| placement(g.properties.iter())).unwrap_or_default();
+			m.slope = place == "slope";
+			if !place.is_empty() && !m.slope {
 				m.land_contact = lod(2e15).map(|l| l.positions).unwrap_or_default();
 			}
 			Ok(m)
@@ -331,6 +347,8 @@ impl MlodLod {
 	pub fn mesh(&self) -> Mesh {
 		let mut m = Mesh::default();
 		let mut seen = std::collections::HashMap::new();
+		// The point of each vertex.
+		let mut from = Vec::new();
 		let mut corner = 0;
 		for (fi, f) in self.faces.iter().enumerate() {
 			if self.proxy.get(fi) == Some(&true) {
@@ -347,6 +365,7 @@ impl MlodLod {
 					let key = (p, n, u.to_bits(), v.to_bits(), w.map(|w| (w[0].to_bits(), w[1].to_bits())));
 					*seen.entry(key).or_insert_with(|| {
 						m.positions.push(self.points[p as usize]);
+						from.push(p);
 						// The same meaning as the ODOL clip flags: 0x100 is "On surface".
 						m.clip.push(if self.point_flags.get(p as usize).is_some_and(|f| f & 0xF == 1) { CLIP_LAND_ON } else { 0 });
 						m.normals.push(self.normals.get(n as usize).copied().unwrap_or([0.0, 1.0, 0.0]));
@@ -360,6 +379,10 @@ impl MlodLod {
 				.collect();
 			let tris: &[usize] = if ids.len() == 4 { &[0, 1, 2, 0, 2, 3] } else { &[0, 1, 2] };
 			m.groups[gi].indices.extend(tris.iter().map(|&k| ids[k]));
+		}
+		for (name, points) in &self.components {
+			let has: std::collections::HashSet<u32> = points.iter().copied().collect();
+			m.selections.push((name.clone(), (0..from.len() as u32).filter(|&v| has.contains(&from[v as usize])).collect()));
 		}
 		m.bounds();
 		m
