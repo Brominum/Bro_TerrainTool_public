@@ -67,8 +67,9 @@ pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, m
 	let px = mask.width;
 	let size = heights.ncols as f64 * heights.cellsize;
 	let mpp = size / px as f64;
-	let cell_px = s.layer_size / mpp;
-	if cell_px.fract().abs() > 1e-9 {
+	// The division can give 31.9999999999 for 32.
+	let cell_px = (s.layer_size / mpp).round();
+	if (s.layer_size / mpp - cell_px).abs() > 1e-6 {
 		return Err(format!("the texture layer size {} m is not a whole number of mask pixels ({mpp} m for each pixel)", s.layer_size));
 	}
 	let l = Layout::new(px, s.tile_px, s.overlap_px, mpp)?;

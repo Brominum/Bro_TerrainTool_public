@@ -1,4 +1,4 @@
-// Objects and Populate tabs: the ribbons, the object layers (browser), and the settings of the fence tool and the road decal tool.
+// Objects tab: the ribbon, the object layers (browser), and the settings of the fence tool and the road decal tool.
 import { useMemo, useState } from "react";
 import { useToolState } from "./toolstate";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -12,7 +12,6 @@ import type { CompositionTool } from "./compositiontool";
 import { openComposition } from "./CompositionPanel";
 import { DEFAULT_FENCE, type FenceTool } from "./fencetool";
 import type { ScatterBrush } from "./scatter";
-import type { EraseArea } from "./area";
 import type { Say } from "./messages";
 import type { RoadDecalTool } from "./roaddecaltool";
 import { DECAL_SETS } from "./roaddecals";
@@ -20,24 +19,27 @@ import { Group, Icon, inTauri, num, RBtn, SBtn, Stack, Tool } from "./ui";
 import { keyText } from "./keys";
 import { SetNum } from "./SettingsTab";
 
-type Switch = { enabled: boolean; setEnabled: (on: boolean) => void } | null;
+export type Switch = { enabled: boolean; setEnabled: (on: boolean) => void } | null;
 
-// Objects tab: import, export, select, transform, snap, imprint, replace, show and lock, compositions, and check. The tools with settings (random,
-// sink, clear around, and so on) are in the property panel (ObjectTools.tsx).
-// The page of the property panel of the Objects tab (null: the selected objects).
-export type ObjectPage = "check" | "export" | "imprint" | "replace" | "composition" | null;
+// The page of the property panel of the Objects tab while no tool with its own settings is active (null: the selected objects).
+export type ObjectPage = "fill" | "delete" | "check" | "imprint" | "replace" | "composition" | null;
 
-export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, importText, importMission, page, setPage, onMessage }: {
+// Objects tab. The groups on the left are the tools, one at a time: select, place a model, fill, scatter, fence, and so on. The property
+// panel shows the settings of the active tool. Then the groups that work on the selection.
+export function ObjectsRibbon({ ed, ct, sb, ft, stl, cl, rg, rd, toolOn, toolsOff, busy, terrain, page, setPage, onMessage }: {
 	ed: Editor;
+	sb: ScatterBrush | null;
+	ft: FenceTool | null;
+	stl: SettleTool | null;
+	cl: CliffTool | null;
+	rg: CliffTool | null;
+	rd: RoadDecalTool | null;
+	toolOn: (t: Switch) => void;
+	toolsOff: () => void;
 	busy: string;
 	terrain?: Terrain;
-	relative: boolean;
-	setRelative: (v: boolean) => void;
-	importText: () => void;
-	importMission: () => void;
 	// The placement of compositions (Compositions > Place).
 	ct: CompositionTool | null;
-	// The page of the property panel: the map check, the object export, the imprint, the replacement of buildings, the composition, or (null) the selected objects.
 	page: ObjectPage;
 	setPage: (p: ObjectPage) => void;
 	onMessage: Say;
@@ -45,22 +47,51 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 	const busyOrNo = !inTauri || !!busy;
 	const [same, setSame] = useToolState<"view" | "layer" | "map">("objects.same", "layer");
 	const none = !ed.selection.size;
+	const anyOn = !ed.enabled;
+	// A page button: a second click shows the selected objects again. The active tool stops.
+	const show = (p: ObjectPage) => {
+		const off = page === p && !anyOn;
+		toolsOff();
+		setPage(off ? null : p);
+	};
+	const pageOn = (p: ObjectPage) => page === p && !anyOn;
 	return (
 		<>
-			<Group label="Import">
-				<RBtn icon="file-upload-line" label="Object text" disabled={busyOrNo || !terrain} onClick={importText} title="Read object text (the layer export of TB) into a new layer. When the Z values show clearly that they are relative or absolute, the import uses that and changes the choice here." />
-				<RBtn icon="file-code-line" label="Mission" disabled={busyOrNo || !terrain} onClick={importMission} title="Read an Eden mission (mission.sqm): its objects, its Hide Terrain Objects modules, and its Deformer heights. A dialog shows the choices." />
-			</Group>
-			<Group label="Export">
-				<RBtn icon="file-download-line" label="Object text" on={page === "export"} disabled={!inTauri} onClick={() => setPage(page === "export" ? null : "export")} title="Show the object export in the property panel: all objects on the map, or the layers that you check, as object text (one file, or one file for each layer). Click again to hide it." />
-			</Group>
-			<Group label="Z">
+			<Group label="Select and place">
+				<RBtn icon="cursor-line" label="Select" on={!anyOn && !ed.placing && page === null} onClick={() => (toolsOff(), ed.startPlace(null), setPage(null))} title="Select, move, and change objects. This stops the active tool. The property panel shows the selected objects." />
+				<RBtn icon="add-box-line" label="Place" on={!!ed.placing && page !== "composition"} disabled={!terrain} onClick={() => (ed.placing ? ed.startPlace(null) : (toolsOff(), ed.placeAgain() || onMessage("Click a model in the model list to place it.", "warning")))} title="Place the last model again. To place another model, click it in the model list. Shift+click in the view places more. Click again to stop." />
 				<Stack>
-					<label title="Z is the height above the terrain: in the property panel, and in the object text import and export"><input type="radio" checked={relative} onChange={() => setRelative(true)} />Relative z</label>
-					<label title="Z is the height above sea level: in the property panel, and in the object text import and export"><input type="radio" checked={!relative} onChange={() => setRelative(false)} />Absolute z</label>
+					<SBtn icon="stack-line" label="Composition" on={pageOn("composition")} disabled={busyOrNo || !terrain || !ct} onClick={async () => {
+						const m = await openComposition(ct!);
+						if (m === null) return;
+						toolsOff();
+						onMessage(m);
+						setPage("composition");
+					}} title={`Place a composition file: it follows the mouse; click to place it (Shift+click: more), ${keyText("tool.turn")} or Alt+wheel turns it. The property panel shows the options (mirror, terrain fit, delete the objects in it) and the compounds of the file.`} />
+					<SBtn icon="save-3-line" label="Save selection" disabled={busyOrNo || none} onClick={async () => {
+						const path = await save({ title: "Save the selection as a composition", filters: [{ name: "Terrain Tool composition", extensions: ["ttcomp"] }] });
+						if (!path) return;
+						const items = ed.composition();
+						await writeText(path, JSON.stringify({ format: "terrain-tool-composition", version: 1, objects: items }, null, "\t"));
+						onMessage(`Composition saved: ${items.length} object(s) in ${path.split(/[\\/]/).pop()}.`);
+					}} title="Save the selected objects as a composition file (.ttcomp), relative to their center, z above the terrain" />
 				</Stack>
 			</Group>
-			<Group label="Select">
+			<Group label="Fill and paint">
+				<RBtn icon="plant-line" label="Object fill" on={pageOn("fill")} onClick={() => show("fill")} title="Fill mask layers with objects, with the settings in the property panel. The scatter brush uses the same recipe." />
+				<RBtn icon="brush-line" label="Scatter" on={!!sb?.enabled} disabled={!terrain} onClick={() => toolOn(sb)} title="Paint objects with the recipe of the object fill (property panel). Shift+paint removes them. Click again to stop." />
+			</Group>
+			<Group label="Generate">
+				<RBtn icon="layout-grid-line" label="Fence" on={!!ft?.enabled} disabled={!terrain} onClick={() => toolOn(ft)} title="Drag a rectangle (or a line, see the property panel) on the terrain: it fills with whole fence pieces (the model that you picked in the model list, or the vanilla wire fence). R: turn by 15 degrees. Click again to stop." />
+				<RBtn icon="road-map-line" label="Road decals" on={!!rd?.enabled} disabled={!terrain} onClick={() => toolOn(rd)} title="Click near a road: the full road gets decals (cracks, crack seal, patches, oil stains, dirt road sets) along it, at random places inside the road width. Click the road again for new decals. Settings in the property panel. Click again to stop." />
+				<RBtn icon="community-line" label="Settlement" on={!!stl?.enabled && !stl.foot} disabled={!terrain} onClick={() => toolOn(stl)} title="Generate a settlement: buildings along the roads near a point, compounds with fences, and props. For buildings in footprint polygons (for example OSM buildings), use Footprints in the Shapes tab. Settings in the property panel. Click again to stop." />
+				<RBtn icon="landscape-fill" label="Cliffs" on={!!cl?.enabled} disabled={!terrain} onClick={() => toolOn(cl)} title="Put cliff rocks of one rock type on steep ground: click the steep ground. Scree stones go below it, and the mask can be painted. Settings in the property panel. Click again to stop." />
+				<RBtn icon="triangle-line" label="Ridges" on={!!rg?.enabled} disabled={!terrain} onClick={() => toolOn(rg)} title="Put rocks of one rock type along the crest of steep ridges: click near a ridge. Scree stones go on the two sides, and the mask can be painted. Settings in the property panel. Click again to stop." />
+			</Group>
+			<Group label="Delete">
+				<RBtn icon="delete-bin-line" label="Delete" on={page === "delete" && (!anyOn || !(sb?.enabled || ft?.enabled || stl?.enabled || cl?.enabled || rg?.enabled || rd?.enabled))} disabled={!terrain} onClick={() => show("delete")} title={`Show all the ways to delete objects in the property panel: the selected objects (${keyText("tool.delete")}), an area that you draw, around the selected objects, and at the selected shapes. Click again to hide it.`} />
+			</Group>
+			<Group label="Selection">
 				<RBtn icon="checkbox-multiple-line" label="Same model" disabled={none} onClick={() => onMessage(`${ed.selectSame(same).toLocaleString()} object(s) selected.`)} title="Select all objects of the models of the selection: in the view, in the same layers, or on the full map" />
 				<Stack>
 					<label title="Where 'Same model' looks">In <select value={same} onChange={(e) => setSame(e.target.value as typeof same)}>
@@ -69,10 +100,7 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 						<option value="map">Map</option>
 					</select></label>
 					<SBtn icon="stack-line" label="Layer only" on={ed.layerOnly} onClick={() => ed.setLayerOnly(!ed.layerOnly)} title="Click and box select pick only the objects of the selected layer (Layers page). For example, select the buildings in a forest with the buildings layer selected." />
-				</Stack>
-				<Stack>
 					<SBtn icon="focus-2-line" label="Go to" disabled={none} onClick={() => ed.focus()} title={`Move the camera to the selected objects (${keyText("view.focus")}). Next or previous object: ${keyText("view.focusNext")}, ${keyText("view.focusPrev")}`} />
-					<SBtn icon="delete-bin-line" label="Delete" disabled={none} onClick={() => ed.deleteSelection()} title={`Delete the selected objects (${keyText("tool.delete")})`} />
 				</Stack>
 			</Group>
 			<Group label="Transform">
@@ -96,83 +124,11 @@ export function ObjectsRibbon({ ed, ct, busy, terrain, relative, setRelative, im
 					<label title="Modular pieces: a snap_N point snaps to a snap_N point of a placed piece of the same kit (the model name up to its second _) within 1 m"><input type="checkbox" checked={ed.snapPoints} onChange={() => ((ed.snapPoints = !ed.snapPoints), ed.setSnap(ed.gridSnap, ed.rotateSnap, ed.snapGround))} />Snap points</label>
 				</Stack>
 			</Group>
-			<Group label="Imprint">
-				<RBtn icon="footprint-line" label="Imprint" on={page === "imprint"} onClick={() => setPage(page === "imprint" ? null : "imprint")} title="Show the imprint in the property panel: paint the top view of the selected objects on the satellite image (colors, contact darkening) or their outline in a mask layer, or make the ground flat under them. Click again to hide it." />
-			</Group>
-			<Group label="Replace">
-				<RBtn icon="home-gear-line" label="Buildings" on={page === "replace"} onClick={() => setPage(page === "replace" ? null : "replace")} title="Show the replacement of buildings in the property panel: a random part of the selected buildings gets other models from a list, spread evenly, where they fit. Click again to hide it." />
-			</Group>
-			<Group label="Hide and lock">
-				<Stack>
-					<SBtn icon="eye-off-line" label="Hide" disabled={none} onClick={() => ed.hideSelection()} title={`Hide the selected objects (${keyText("obj.hide")}). They stay in the project and the export.`} />
-					<SBtn icon="eye-line" label={`Show all${ed.store.hidden.size ? ` (${ed.store.hidden.size})` : ""}`} disabled={!ed.store.hidden.size} onClick={() => ed.unhideAll()} title={`Show all hidden objects again (${keyText("obj.showAll")})`} />
-				</Stack>
-				<Stack>
-					<SBtn icon="lock-line" label="Lock" disabled={none} onClick={() => ed.lockSelection()} title="Lock the selected objects: they cannot be selected or changed. The project file keeps the lock." />
-					<SBtn icon="lock-unlock-line" label={`Unlock all${ed.store.locked.size ? ` (${ed.store.locked.size})` : ""}`} disabled={!ed.store.locked.size} onClick={() => ed.unlockAll()} title="Unlock all locked objects" />
-				</Stack>
-			</Group>
-			<Group label="Compositions">
-				<Stack>
-					<SBtn icon="save-3-line" label="Save" disabled={busyOrNo || none} onClick={async () => {
-						const path = await save({ title: "Save the selection as a composition", filters: [{ name: "Terrain Tool composition", extensions: ["ttcomp"] }] });
-						if (!path) return;
-						const items = ed.composition();
-						await writeText(path, JSON.stringify({ format: "terrain-tool-composition", version: 1, objects: items }, null, "\t"));
-						onMessage(`Composition saved: ${items.length} object(s) in ${path.split(/[\\/]/).pop()}.`);
-					}} title="Save the selected objects as a composition file (.ttcomp), relative to their center, z above the terrain" />
-					<SBtn icon="stack-line" label="Place" on={page === "composition"} disabled={busyOrNo || !terrain || !ct} onClick={async () => {
-						const m = await openComposition(ct!);
-						if (m === null) return;
-						onMessage(m);
-						setPage("composition");
-					}} title={`Place a composition file: it follows the mouse; click to place it (Shift+click: more), ${keyText("tool.turn")} or Alt+wheel turns it. The property panel shows the options (mirror, terrain fit, delete the objects in it) and the compounds of the file.`} />
-				</Stack>
-			</Group>
-			<Group label="Check">
-				<RBtn icon="ruler-2-line" label="Measure" on={ed.measuring} disabled={!terrain} onClick={() => ed.setMeasure(!ed.measuring)} title={`Click two points: the distance, the 3D distance, the height difference, and the slope show in the status line. ${keyText("tool.cancel")} or a click here ends it.`} />
-				<RBtn icon="search-eye-line" label="Map check" on={page === "check"} onClick={() => setPage(page === "check" ? null : "check")} title="Show the map check in the property panel: objects outside the map, models that did not load, duplicates (with Delete duplicates), and stacked, floating, sunk, and sea objects. Do this before the export. Click again to hide it." />
-			</Group>
-		</>
-	);
-}
-
-// Populate tab: the tools that add objects in areas or along roads and lines, and the tools that delete objects in an area that you draw.
-// Without an active tool, the property panel shows the object fill.
-export function PopulateRibbon({ terrain, sb, ft, stl, cl, rg, rd, erase, toolOn, toolsOff, focus }: {
-	terrain?: Terrain;
-	sb: ScatterBrush | null;
-	ft: FenceTool | null;
-	stl: SettleTool | null;
-	cl: CliffTool | null;
-	rg: CliffTool | null;
-	rd: RoadDecalTool | null;
-	// The polygon and the lasso erase tools.
-	erase: (EraseArea | null)[];
-	toolOn: (t: Switch) => void;
-	toolsOff: () => void;
-	focus: () => void;
-}) {
-	const anyOn = [sb, ft, stl, cl, rg, rd, ...erase].some((x) => x?.enabled);
-	return (
-		<>
-			<Group label="Fill">
-				<RBtn icon="plant-line" label="Object fill" on={!anyOn} onClick={toolsOff} title="Fill mask layers with objects, with the settings in the property panel. The scatter brush uses the same recipe. This stops the active tool." />
-				<RBtn icon="brush-line" label="Scatter brush" on={!!sb?.enabled} disabled={!terrain} onClick={() => toolOn(sb)} title="Paint objects with the recipe of the object fill (property panel). Shift+paint removes them. Click again to stop." />
-			</Group>
-			<Group label="Place">
-				<RBtn icon="road-map-line" label="Road decals" on={!!rd?.enabled} disabled={!terrain} onClick={() => toolOn(rd)} title="Click near a road: the full road gets decals (cracks, crack seal, patches, oil stains, dirt road sets) along it, at random places inside the road width. Click the road again for new decals. Settings in the property panel. Click again to stop." />
-				<RBtn icon="layout-grid-line" label="Fence tool" on={!!ft?.enabled} disabled={!terrain} onClick={() => toolOn(ft)} title="Drag a rectangle (or a line, see the property panel) on the terrain: it fills with whole fence pieces (the model that you picked in the model list, or the vanilla wire fence). R: turn by 15 degrees. Click again to stop." />
-			</Group>
-			<Group label="Generate">
-				<RBtn icon="community-line" label="Settlement" on={!!stl?.enabled && !stl.foot} disabled={!terrain} onClick={() => toolOn(stl)} title="Generate a settlement: buildings along the roads near a point, compounds with fences, and props. For buildings in footprint polygons (for example OSM buildings), use Footprints in the Shapes tab. Settings in the property panel. Click again to stop." />
-				<RBtn icon="landscape-fill" label="Cliffs" on={!!cl?.enabled} disabled={!terrain} onClick={() => toolOn(cl)} title="Put cliff rocks of one rock type on steep ground: click the steep ground. Scree stones go below it, and the mask can be painted. Settings in the property panel. Click again to stop." />
-				<RBtn icon="triangle-line" label="Ridges" on={!!rg?.enabled} disabled={!terrain} onClick={() => toolOn(rg)} title="Put rocks of one rock type along the crest of steep ridges: click near a ridge. Scree stones go on the two sides, and the mask can be painted. Settings in the property panel. Click again to stop." />
-			</Group>
-			<Group label="Delete objects">
-				{erase.map((x, i) => (
-					<RBtn key={i} icon={i === 0 ? "shape-line" : "pen-nib-line"} label={i === 0 ? "Polygon" : "Lasso"} on={!!x?.enabled} disabled={!terrain} onClick={() => (toolOn(x), focus())} title={`Delete the objects inside an area that you draw (visible layers that are not locked; one undo step). ${i === 0 ? `Click the points; ${keyText("tool.finish")} or double-click ends the area. ${keyText("tool.backPoint")} removes the last point.` : "Drag on the terrain."} ${keyText("tool.cancel")} cancels the area. Click again to stop.`} />
-				))}
+			<Group label="Change and check">
+				<RBtn icon="footprint-line" label="Imprint" on={pageOn("imprint")} onClick={() => show("imprint")} title="Show the imprint in the property panel: paint the top view of the selected objects on the satellite image (colors, contact darkening) or their outline in a mask layer, or make the ground flat under them. Click again to hide it." />
+				<RBtn icon="home-gear-line" label="Replace" on={pageOn("replace")} onClick={() => show("replace")} title="Show the replacement of buildings in the property panel: a random part of the selected buildings gets other models from a list, spread evenly, where they fit. Click again to hide it." />
+				<RBtn icon="search-eye-line" label="Map check" on={pageOn("check")} onClick={() => show("check")} title="Show the map check in the property panel: objects outside the map, models that did not load, duplicates (with Delete duplicates), and stacked, floating, sunk, and sea objects. Do this before the export. Click again to hide it." />
+				<RBtn icon="ruler-2-line" label="Measure" on={ed.measuring} disabled={!terrain} onClick={() => (toolsOff(), ed.setMeasure(!ed.measuring))} title={`Click two points: the distance, the 3D distance, the height difference, and the slope show in the status line. ${keyText("tool.cancel")} or a click here ends it.`} />
 			</Group>
 		</>
 	);
@@ -360,9 +316,20 @@ export function FencePanel({ ft, redraw }: { ft: FenceTool; redraw: () => void }
 	);
 }
 
+// Z is the height above the terrain, or above sea level: in the property panel, and in the object text import and export.
+export const ZMode = ({ relative, setRelative }: { relative: boolean; setRelative: (v: boolean) => void }) => (
+	<div className="field-row">
+		<span>Z above</span>
+		<span>
+			<label title="Z is the height above the terrain: in the property panel, and in the object text import and export"><input type="radio" checked={relative} onChange={() => setRelative(true)} />Terrain</label>{" "}
+			<label title="Z is the height above sea level: in the property panel, and in the object text import and export"><input type="radio" checked={!relative} onChange={() => setRelative(false)} />Sea level</label>
+		</span>
+	</div>
+);
+
 // The selected objects: TB text values (x and y with the TB offset). With more than one object, a field with different values shows
 // "(mixed)" and changes nothing until a value is typed. Enter or a click away applies the value to all objects (one undo step).
-export function ObjectProps({ ed, relative }: { ed: Editor; relative: boolean }) {
+export function ObjectProps({ ed, relative, setRelative }: { ed: Editor; relative: boolean; setRelative: (v: boolean) => void }) {
 	// The selection changes only with a new key (the app draws again often, for example for the FPS).
 	const key = `${[...ed.selection].slice(0, 50).join(",")}|${ed.selection.size}|${ed.version}|${relative}`;
 	const vals = useMemo(() => ed.values(relative), [key]);
@@ -380,12 +347,17 @@ export function ObjectProps({ ed, relative }: { ed: Editor; relative: boolean })
 			</label>
 		);
 	};
+	const model = vals.length === 1 ? ed.store.models[ed.store.model[[...ed.selection][0]]] : undefined;
+	// The reason of a red box.
+	const error = model && ed.loadError(model);
 	return (
 		<>
-			<b>{vals.length === 1 ? ed.store.models[ed.store.model[[...ed.selection][0]]] : `${vals.length.toLocaleString()} objects selected`}</b>
+			<b>{model ?? `${vals.length.toLocaleString()} objects selected`}</b>
+			{error && <div className="error">The model did not load. {error}</div>}
 			{field("X", "x", 3, "Easting in TB coordinates (with the map offset)")}
 			{field("Y", "y", 3, "Northing in TB coordinates (with the map offset)")}
-			{field(relative ? "Z (above terrain)" : "Z (above sea)", "z", 3, "The height of the model origin, as in the object text. Relative or absolute: see Z in the ribbon.")}
+			{field("Z", "z", 3, "The height of the model origin, as in the object text")}
+			<ZMode relative={relative} setRelative={setRelative} />
 			{field("Yaw °", "yaw", 2, "Compass direction, clockwise from north")}
 			{field("Pitch °", "pitch", 2, "Positive lifts the front")}
 			{field("Roll °", "roll", 2, "Positive lowers the right side")}
@@ -423,7 +395,7 @@ export interface MissionOptions {
 	single: boolean;
 }
 
-// The choices of a mission import (Objects > Import > Mission). The last choices stay (project file).
+// The choices of a mission import (Map tab, Mission). The last choices stay (project file).
 export function MissionDialog({ m, name, onImport, onCancel }: { m: Mission; name: string; onImport: (o: MissionOptions) => void; onCancel: () => void }) {
 	const [o, setO] = useToolState<MissionOptions>("objects.mission", { deformer: true, hide: true, objects: true, single: false });
 	const set = (v: Partial<MissionOptions>) => setO({ ...o, ...v });

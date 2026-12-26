@@ -23,6 +23,8 @@ export interface ObstacleOptions {
 	lines: number[][];
 	rings: number[][][];
 	shapeGap: number;
+	// Only these objects (default: all objects of the visible layers).
+	ids?: number[];
 }
 
 export class Obstacles {
@@ -55,7 +57,7 @@ export class Obstacles {
 		});
 		if (!o.objects) return ob;
 		const st = ed.store;
-		const ids = [...st.ids()].filter((id) => !o.skip.has(st.model[id]) && st.inShownLayer(id));
+		const ids = [...(o.ids ?? st.ids())].filter((id) => !o.skip.has(st.model[id]) && st.inShownLayer(id));
 		const models = [...new Set(ids.map((id) => st.model[id]))];
 		for (const m of models) if (["tree", "bush"].includes(ed.kindOf(m) ?? "")) ob.plants.add(m);
 		const solid = models.filter((m) => !ob.plants.has(m));

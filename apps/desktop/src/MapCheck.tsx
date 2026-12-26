@@ -97,6 +97,7 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 				ground: (x, y) => ed.ground(x, y),
 				offset: (m) => offsets.get(m) ?? [0, 0, 0],
 				failed: new Set(viewer.failed.map((m) => m.name)),
+				reasons: new Map(viewer.failed.map((m) => [m.name, m.error ?? ""])),
 				otherPath: new Map(names.flatMap((n, i) => (other[i] ? [[n, other[i]!] as const] : []))),
 				tolerance,
 				contact: (m) => !!skews.get(m),

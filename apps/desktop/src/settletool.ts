@@ -1,4 +1,4 @@
-// Settlement tool in the 3D view (Populate tab): a click on the terrain makes a settlement plan around that point (see settlement.ts),
+// Settlement tool in the 3D view (Objects tab): a click on the terrain makes a settlement plan around that point (see settlement.ts),
 // and the outlines show it. "Generate again" uses a new seed, "Commit" changes the map as one undo step: the objects that are there go
 // (within the clear distance), the ground under the buildings is flat, the buildings, fences and props go into a new layer as one
 // settlement (a fill entry: the Layers panel can edit or delete it), the connector road becomes a road shape with cut and fill, and the
@@ -41,7 +41,7 @@ export class SettleTool {
 	settings: SettleSettings = { ...DEFAULT_SETTLE, seed: newSeed() };
 	houses: SettleModel[] = [];
 	// The settings and the building list of the other mode (settlement or footprints).
-	private other: { settings: SettleSettings; houses: SettleModel[] } = { settings: { ...DEFAULT_SETTLE, source: "footprints", seed: newSeed() }, houses: [] };
+	other: { settings: SettleSettings; houses: SettleModel[] } = { settings: { ...DEFAULT_SETTLE, source: "footprints", seed: newSeed() }, houses: [] };
 	props: SettleModel[] = [];
 	// The tier of each road ID (RoadsLib.cfg). The project file keeps it. Without an entry: from the road width (see tierOf).
 	tiers: Record<number, Tier> = {};
@@ -102,11 +102,10 @@ export class SettleTool {
 		const foot = this.foot;
 		this.enabled = on;
 		if (!foot || on) this.ed.enabled = !on;
-		// The Settlement button of the Populate tab starts the settlement mode.
+		// The Settlement button of the Objects tab starts the settlement mode.
 		if (on && foot) this.setFoot(false);
 		if (on) {
 			this.ed.startPlace(null);
-			this.ed.select([]);
 		} else {
 			this.point = this.result = this.editing = undefined;
 			this.draw();
@@ -247,8 +246,12 @@ export class SettleTool {
 		try {
 			if (this.editing !== undefined && st.fills[this.editing] && !st.fills[this.editing].deleted) {
 				const last = this.steps.get(this.editing);
-				if (last && ed.topStep() === last) ed.undo();
-				else {
+				if (last && ed.topStep() === last) {
+					ed.undo();
+					// The core undo of the heights and the mask runs after the jobs before it. The new pads must come after it.
+					await this.hb.idle();
+					await this.mv.idle();
+				} else {
 					ed.deleteFill(this.editing);
 					note = ` The old buildings are gone; its terrain and mask changes stay (use ${keyText("edit.undo")} on them if you do not want them).`;
 				}

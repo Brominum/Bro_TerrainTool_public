@@ -57,9 +57,12 @@ impl Class {
 	}
 }
 
+/// The most levels of classes and arrays in a file. Real files have less than 20. More levels fill the stack, and that stops the program.
+const LEVELS: usize = 100;
+
 /// Parse a config text. The result is a root class with an empty name.
 pub fn parse(text: &str) -> Result<Class, String> {
-	let mut p = P { s: text.as_bytes(), i: 0 };
+	let mut p = P { s: text.as_bytes(), i: 0, level: 0 };
 	let entries = p.body(false)?;
 	Ok(Class { entries, ..Default::default() })
 }
@@ -67,7 +70,7 @@ pub fn parse(text: &str) -> Result<Class, String> {
 /// Parse a config file that is text or binarized (`\0raP`, for example an RVMAT from a PBO).
 pub fn parse_bytes(b: &[u8]) -> Result<Class, String> {
 	if b.starts_with(b"\0raP") {
-		let mut r = Rap { b, i: 16 };
+		let mut r = Rap { b, i: 16, level: 0, left: b.len() };
 		return Ok(Class { entries: r.body()?, ..Default::default() });
 	}
 	parse(&String::from_utf8_lossy(b))
@@ -81,6 +84,9 @@ pub fn parse_bytes(b: &[u8]) -> Result<Class, String> {
 struct Rap<'a> {
 	b: &'a [u8],
 	i: usize,
+	level: usize,
+	/// The items that the file can still hold (an item has 1 byte or more). A bad class offset can point back to a class that contains it.
+	left: usize,
 }
 
 impl Rap<'_> {
@@ -93,6 +99,16 @@ impl Rap<'_> {
 		let v = self.b.get(self.i..self.i + 4).ok_or("config.bin: file ends too early")?;
 		self.i += 4;
 		Ok(u32::from_le_bytes(v.try_into().unwrap()))
+	}
+	/// Count of items, and one level more. A bad count or a bad offset in a file gives an error, not a memory request that stops the program.
+	fn items(&mut self) -> Result<usize, String> {
+		let n = self.count()?;
+		if n > self.left || self.level == LEVELS {
+			return Err("config.bin: bad item count or class offset".into());
+		}
+		self.left -= n;
+		self.level += 1;
+		Ok(n)
 	}
 	/// Compressed integer: 7 bits in each byte, bit 7 tells that more bytes follow.
 	fn count(&mut self) -> Result<usize, String> {
@@ -122,18 +138,19 @@ impl Rap<'_> {
 		})
 	}
 	fn array(&mut self) -> Result<Value, String> {
-		let n = self.count()?;
-		let mut items = Vec::with_capacity(n);
+		let n = self.items()?;
+		let mut items = Vec::new();
 		for _ in 0..n {
 			let k = self.byte()?;
 			items.push(self.scalar(k)?);
 		}
+		self.level -= 1;
 		Ok(Value::Array(items))
 	}
 	fn body(&mut self) -> Result<Vec<(String, Entry)>, String> {
 		self.asciiz()?;
-		let n = self.count()?;
-		let mut out = Vec::with_capacity(n);
+		let n = self.items()?;
+		let mut out = Vec::new();
 		for _ in 0..n {
 			match self.byte()? {
 				0 => {
@@ -166,6 +183,7 @@ impl Rap<'_> {
 				t => return Err(format!("config.bin: entry type {t} is not known")),
 			}
 		}
+		self.level -= 1;
 		Ok(out)
 	}
 }
@@ -173,6 +191,7 @@ impl Rap<'_> {
 struct P<'a> {
 	s: &'a [u8],
 	i: usize,
+	level: usize,
 }
 
 impl P<'_> {
@@ -217,6 +236,14 @@ impl P<'_> {
 			return self.err("expected a name");
 		}
 		Ok(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+	}
+	/// Go one level into a class or an array. Go out with `level -= 1`.
+	fn enter(&mut self) -> Result<(), String> {
+		if self.level == LEVELS {
+			return self.err("too many levels of '{'");
+		}
+		self.level += 1;
+		Ok(())
 	}
 	fn expect(&mut self, c: u8) -> Result<(), String> {
 		self.ws();
@@ -279,7 +306,9 @@ impl P<'_> {
 					continue;
 				}
 				self.expect(b'{')?;
+				self.enter()?;
 				let entries = self.body(true)?;
+				self.level -= 1;
 				out.push((name.clone(), Entry::Class(Class { name, parent, entries })));
 				continue;
 			}
@@ -352,16 +381,19 @@ impl P<'_> {
 			}
 			Some(b'{') => {
 				self.i += 1;
+				self.enter()?;
 				let mut items = Vec::new();
 				loop {
 					self.ws();
 					match self.peek() {
 						Some(b'}') => {
 							self.i += 1;
+							self.level -= 1;
 							return Ok(Value::Array(items));
 						}
 						Some(b',') => self.i += 1,
-						None => return self.err("missing '}' in array"),
+						// A ';' is not a value. Without this check the loop adds empty values and does not end.
+						None | Some(b';') => return self.err("missing '}' in array"),
 						_ => items.push(self.value()?),
 					}
 				}
@@ -457,6 +489,18 @@ mod tests {
 		assert_eq!(a.str("condition"), Some("(this animationPhase 'D') < 0.5"));
 		assert_eq!(a.str("statement"), Some("([this, 'D'] call f)"));
 		assert_eq!(a.value("arr"), Some(&Value::Array(vec![Value::Num(1.0), Value::Str("x".into())])));
+	}
+	#[test]
+	fn bad_files_give_an_error() {
+		// A ';' in an array.
+		assert!(parse("a[] = {1, 2; 3};").unwrap_err().contains("missing '}' in array"));
+		// Too many levels.
+		assert!(parse(&format!("a[] = {};", "{".repeat(100_000))).unwrap_err().contains("too many levels"));
+		assert!(parse(&"class A {".repeat(100_000)).unwrap_err().contains("too many levels"));
+		// Binarized: a class with an offset that points to the root class, and an array with a bad count.
+		let head = [b"\0raP".as_slice(), &[0; 12]].concat();
+		assert!(parse_bytes(&[head.as_slice(), &[0, 2, 0, b'A', 0, 16, 0, 0, 0, 0, b'B', 0, 16, 0, 0, 0]].concat()).is_err());
+		assert!(parse_bytes(&[head.as_slice(), &[0, 1, 2, b'a', 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]].concat()).is_err());
 	}
 	#[test]
 	fn reports_line_of_error() {

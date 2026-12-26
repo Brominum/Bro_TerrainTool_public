@@ -1,18 +1,19 @@
 // Shapes panel (property panel of the Shapes tab): the shape list, the selected shape (name, group, properties, spline), the shape actions,
 // and the SHP file actions of the ribbon (shapeFiles). Positions are local meters; the SHP files use TB coordinates (local meters plus the map offset).
-import { Icon } from "./ui";
+import { Icon, num } from "./ui";
+import { Field } from "./fields";
 import { keyText } from "./keys";
 import { useState } from "react";
 import { useToolState } from "./toolstate";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { heightFlattenPolygon, heightRoad, maskBand, maskPolygon, shpRead, shpWrite, textureMean, type MaskInfo, type ShpKind, type ShpShape, type Terrain } from "./data";
 import type { Editor } from "./editor";
-import { runFill, type Recipe } from "./FillPanel";
+import { missedText, runFill, type Recipe } from "./FillPanel";
 import type { HeightBrush } from "./heightbrush";
 import type { MaskView } from "./maskview";
 import type { ShapeEditor } from "./shapeview";
 import { newPower, polePlaces, POWER_SETS, spans } from "./powerline";
-import { curve, newSpline, PRESETS, prop, roadId, shpPoints, type Shape, type ShapeKind } from "./shapes";
+import { curve, newSpline, PRESETS, prop, roadId, shpPoints, toPixel, type Shape, type ShapeKind } from "./shapes";
 import type { Say } from "./messages";
 
 const KIND_SHP: Record<ShapeKind, ShpKind> = { line: "line", polygon: "polygon", point: "point" };
@@ -54,17 +55,11 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 	const change = (f: (s: Shape) => void, objects = true) => {
 		if (!s) return;
 		se.edit((all) => {
-			f(all.find((x) => x.id === s.id)!);
+			const x = all.find((x) => x.id === s.id);
+			if (!x) return [];
+			f(x);
 			return objects ? [s.id] : [];
 		});
-	};
-	// A text change (name, group, properties) without an undo step, so that each key is not a step. It counts as a change of the project.
-	const text = (f: (s: Shape) => void) => {
-		if (!s) return;
-		f(s);
-		ed.version++;
-		se.draw();
-		redraw();
 	};
 	// Bulk edit (more than one shape selected): the selected shapes, the property keys of all of them (first spelling, the case does not
 	// count), and the new property row.
@@ -106,29 +101,25 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 		}
 	};
 	const pts = (x: Shape) => curve(x, 2);
-	// Local meters to mask pixels (row 0 is the north row).
-	const toPx = (p: number[]) => {
-		const [sx, sy] = [terrain!.ncols * terrain!.cell, terrain!.nrows * terrain!.cell];
-		return [p[0] / (sx / mask!.width), (sy - p[1]) / (sy / mask!.height)];
-	};
+	// The size of the map in meters.
+	const mapSize = (): [number, number] => [terrain!.ncols * terrain!.cell, terrain!.nrows * terrain!.cell];
 	// Paint the satellite image inside the selected polygon with the ground textures of the mask layers (Paint tab, texture size).
 	const satInside = () =>
 		job("Painting the satellite image", async () => {
 			const z = mv.sat;
 			if (!z || !terrain || !mask) throw "open a heightmap, a mask, and a satellite image first";
-			const [sx, sy] = [terrain.ncols * terrain.cell, terrain.nrows * terrain.cell];
-			await mv.satFromMask([pts(s!).map((p) => [(p[0] / sx) * z.width, ((sy - p[1]) / sy) * z.height])]);
+			await mv.satFromMask([pts(s!).map((p) => toPixel(p, mapSize(), z))]);
 			await mv.idle();
 		});
-	const pxPerMeter = () => mask!.width / (terrain!.ncols * terrain!.cell);
 	// Lines: all selected lines (list selection and the selected shape), as one undo step with the satellite paint.
 	const paintMask = () =>
 		job("Painting the mask", async () => {
 			if (!mask || !terrain) throw "open a mask and a heightmap first";
-			const k = pxPerMeter();
+			const size = mapSize();
+			const k = mask.width / size[0];
 			const shapes = s!.kind === "polygon" ? [s!] : se.selectedShapes().filter((x) => x.kind === "line" && x.points.length > 1);
 			// The satellite color of each line, before any paint (a line without a road type stops the action).
-			const sat = act.sat && s!.kind === "line" && !!mv.sat;
+			const sat = act.sat && s!.kind === "line" ? mv.sat : undefined;
 			const fixed = [1, 3, 5].map((i) => parseInt(act.satColor.slice(i, i + 2), 16));
 			const means = new Map<string, number[]>();
 			const colors: number[][] = [];
@@ -143,12 +134,14 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 				colors.push(means.get(road.texture)!);
 			}
 			const depth = ed.depth;
-			const [half, feather] = [(act.maskWidth / 2) * k, act.maskFeather * k];
+			// In meters. The mask and the satellite image can have different sizes, so each image has its own pixel positions and scale.
+			const [half, feather] = [act.maskWidth / 2, act.maskFeather];
 			for (const [i, x] of shapes.entries()) {
-				const p = pts(x).map(toPx);
-				const r = x.kind === "polygon" ? await maskPolygon(p, mv.color) : await maskBand(p, half, feather, mv.color, (Math.random() * 2 ** 32) >>> 0);
+				const line = pts(x);
+				const p = line.map((q) => toPixel(q, size, mask));
+				const r = x.kind === "polygon" ? await maskPolygon(p, mv.color) : await maskBand(p, half * k, feather * k, mv.color, (Math.random() * 2 ** 32) >>> 0);
 				if (r) mv.maskChanged(r);
-				if (sat) await mv.satBand(p, half + feather, half + feather > 0 ? half / (half + feather) : 1, colors[i], false);
+				if (sat) await mv.satBand(line.map((q) => toPixel(q, size, sat)), ((half + feather) * sat.width) / size[0], half + feather > 0 ? half / (half + feather) : 1, colors[i], false);
 			}
 			await mv.idle();
 			ed.merge(depth);
@@ -169,6 +162,8 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 			if (!r) return;
 			if (!ed.store.layers[ed.activeLayer] || ed.store.layers[ed.activeLayer].deleted) throw "select a layer first";
 			await ed.applyFill(r, { name: `scatter: ${s!.name}`, layer: ed.activeLayer, settings: rc.settings, models: rc.models, avoid: rc.avoid, avoidShapes: rc.avoidShapes });
+			const missed = missedText(r);
+			if (missed) onError(`${r.count.toLocaleString()} objects placed. ${missed}`, "warning");
 		});
 	const moveOffMap = () => {
 		const offMap = se.offMap;
@@ -220,13 +215,14 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 			se.picked.clear();
 			se.picked.add(x.id);
 		}
-		se.selected = x.id;
+		// Ctrl+click on a selected shape removes it from the selection.
+		if (se.picked.has(x.id)) se.selected = x.id;
+		else if (se.selected === x.id) se.selected = [...se.picked].pop() ?? null;
 		se.point = null;
 		setLastPick(x.id);
 		se.draw();
 		redraw();
 	};
-	const num = (v: number, set: (v: number) => void, step = 1, title = "") => <input type="number" step={step} value={v} title={title} onChange={(e) => set(Number(e.target.value) || 0)} />;
 	return (
 		<div className="shapes">
 			{part === "list" && <>
@@ -312,15 +308,15 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 						</>
 					) : (
 						<>
-					<label className="field-row">Name <input value={s.name} onChange={(e) => text((x) => (x.name = e.target.value))} /></label>
-					<label className="field-row" title="The layer of the shape. The SHP export writes one file for each layer.">Layer <input value={s.group} onChange={(e) => text((x) => (x.group = e.target.value))} /></label>
+					<label className="field-row">Name <Field key={s.id} value={s.name} onCommit={(v) => change((x) => (x.name = v), false)} /></label>
+					<label className="field-row" title="The layer of the shape. The SHP export writes one file for each layer.">Layer <Field key={s.id} value={s.group} onCommit={(v) => v.trim() && change((x) => (x.group = v.trim()), false)} /></label>
 					{s.kind !== "point" && <label title="A smooth curve through the points"><input type="checkbox" checked={s.smooth} onChange={(e) => change((x) => (x.smooth = e.target.checked))} />Smooth curve</label>}
 					{s.kind === "line" && <label><input type="checkbox" checked={s.closed} onChange={(e) => change((x) => (x.closed = e.target.checked))} />Closed loop</label>}
 					<div className="muted">Properties (DBF fields, for example ID for roads):</div>
 					{s.props.map(([k, v], i) => (
-						<div key={i} className="row">
-							<input className="key" value={k} onChange={(e) => text((x) => (x.props[i] = [e.target.value, x.props[i][1]]))} />
-							<input className="name" value={v} onChange={(e) => text((x) => (x.props[i] = [x.props[i][0], e.target.value]))} />
+						<div key={`${s.id} ${i}`} className="row">
+							<Field className="key" value={k} onCommit={(t) => change((x) => (x.props[i] = [t, x.props[i][1]]), false)} />
+							<Field className="name" value={v} onCommit={(t) => change((x) => (x.props[i] = [x.props[i][0], t]), false)} />
 							<button onClick={() => change((x) => x.props.splice(i, 1), false)}>✕</button>
 						</div>
 					))}
@@ -380,7 +376,7 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 					{s.kind !== "point" && (
 						<>
 							<b className="sub">Actions</b>
-							{s.kind === "polygon" && <button onClick={scatter} title="Fill the polygon with objects: the recipe and the rules of the object fill (Populate tab, property panel). The objects go into the active layer.">Fill with objects</button>}
+							{s.kind === "polygon" && <button onClick={scatter} title="Fill the polygon with objects: the recipe and the rules of the object fill (Objects tab, Object fill). The objects go into the active layer.">Fill with objects</button>}
 							{s.kind === "line" && (
 								<div className="row">
 									<label className="field-row">Width m {num(act.maskWidth, (v) => setAct({ ...act, maskWidth: Math.max(0.5, v) }), 0.5)}</label>
@@ -389,7 +385,7 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 							)}
 							{s.kind === "line" && (
 								<>
-									<label title={mv.sat ? "Paint the same band on the satellite image too, with one color. One undo step with the mask change." : "Open a satellite image first"}><input type="checkbox" checked={act.sat} disabled={!mv.sat} onChange={(e) => setAct({ ...act, sat: e.target.checked })} />Paint the satellite image too</label>
+									<label title={mv.sat ? "Paint the same band on the satellite image too, with one color. One undo step with the mask change. Near the camera, the 3D view shows the colors of the ground textures: to see this color there, set Satellite color to on in the viewport panel (Ground detail)." : "Open a satellite image first"}><input type="checkbox" checked={act.sat} disabled={!mv.sat} onChange={(e) => setAct({ ...act, sat: e.target.checked })} />Paint the satellite image too</label>
 									{act.sat && (
 										<div className="row">
 											<label title="The mean color of the road texture (mainStrTex in RoadsLib.cfg) of the road type of the line"><input type="radio" checked={act.satRoad} onChange={() => setAct({ ...act, satRoad: true })} />Road color</label>
@@ -431,7 +427,7 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 	);
 }
 
-// The SHP files and RoadsLib.cfg of the Shapes tab (the buttons are in the ribbon). `done` makes the panels draw again.
+// The SHP files and RoadsLib.cfg (the buttons are in the Map tab and the Export tab). `done` makes the panels draw again.
 export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onError: Say, onBusy: (label: string) => void, done: () => void) {
 	const job = async (label: string, f: () => Promise<void>) => {
 		onBusy(label);
@@ -466,7 +462,8 @@ export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onErro
 			}
 			onError(written.length ? `Written: ${written.join(", ")}` : "No shapes to write.", written.length ? "result" : "warning");
 		});
-	const importShp = () =>
+	// `then` runs after an import (not after a cancel).
+	const importShp = (then: () => void) =>
 		job("Reading SHP", async () => {
 			const files = await open({ title: "Select SHP files", multiple: true, directory: false, filters: [{ name: "Shapefile", extensions: ["shp"] }] });
 			const list = Array.isArray(files) ? files : typeof files === "string" ? [files] : [];
@@ -474,6 +471,7 @@ export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onErro
 			const { notes, first } = await importShpFiles(se, terrain, list);
 			onError(`Imported: ${notes.join(", ")}`);
 			checkOffMap(se.shapes.filter((x) => x.id >= first && !x.deleted));
+			then();
 		});
 	// When most points of the imported shapes are outside the map, propose a move: the center of their box to the map center, rounded
 	// to whole kilometers (so that a grid of the source data stays on whole numbers).
@@ -488,7 +486,19 @@ export function shapeFiles(se: ShapeEditor, terrain: Terrain | undefined, onErro
 		const round = (v: number) => Math.round(v / 1000) * 1000;
 		se.offMap = { ids: list.map((x) => x.id), box, dx: round(w / 2 - (box[0] + box[2]) / 2), dy: round(h / 2 - (box[1] + box[3]) / 2) };
 	};
-	return { exportShp, importShp };
+	// Building footprints (polygons; a new import of the same file replaces its shapes). `onFoot` shows the building preview of the group.
+	const importFootprints = (onFoot: (group: string) => void) =>
+		job("Reading the footprints", async () => {
+			const f = await open({ title: "Select the building footprints (SHP with polygons)", multiple: false, directory: false, filters: [{ name: "Shapefile", extensions: ["shp"] }] });
+			if (typeof f !== "string") return;
+			const { notes } = await importShpFiles(se, terrain, [f], true);
+			const group = f.split(/[\\/]/).pop()!.replace(/\.shp$/i, "");
+			const n = se.shapes.filter((x) => !x.deleted && x.group === group && x.kind === "polygon").length;
+			if (!n) return onError(`${group}.shp has no polygons.`, "warning");
+			onFoot(group);
+			onError(`${n} footprints imported into the group "${group}" (${notes.join("; ")}). The preview shows the buildings: set the models and the fit in the property panel, then Commit.`);
+		});
+	return { exportShp, importShp, importFootprints };
 }
 
 // Read SHP files into shapes (one undo step). The group of each shape is the file name. `replace`: the shapes of the same group go

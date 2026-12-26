@@ -14,12 +14,12 @@ import * as THREE from "three";
 import { ROAD_DEPTH_LIFT, SURFACE_ORDER, withFog, withSurfaceBias } from "./env";
 import { roadsRead, type FillSettings, type RoadType } from "./data";
 import type { Editor } from "./editor";
-import { along, curve, joinPoints, joinProps, junctions, prop, propConflicts, roadId, simplifyAngle, simplifyRing, snapEnds, splinePlaces, splitPieces, type Junction, type Shape, type ShapeKind } from "./shapes";
+import { along, curve, hasInside, joinPoints, joinProps, junctions, prop, propConflicts, roadId, simplifyAngle, simplifyRing, snapEnds, splinePlaces, splitPieces, type Junction, type Shape, type ShapeKind } from "./shapes";
 import { polePlaces, POWER_SETS, wirePlaces } from "./powerline";
 import { NEW, type Change } from "./store";
 import { fromText } from "./transform";
 import type { Viewer } from "./viewer";
-import { is } from "./keys";
+import { is, keyText } from "./keys";
 import type { Say } from "./messages";
 
 // Pick distance in CSS pixels. The point markers have a fixed screen size (device pixels times the pixel ratio).
@@ -179,8 +179,10 @@ export class ShapeEditor {
 	setEnabled(on: boolean) {
 		this.enabled = on;
 		this.ed.enabled = !on;
-		if (on) this.ed.select([]);
-		else this.finish();
+		if (!on) {
+			this.maskPicking = false;
+			this.finish();
+		}
 		this.draw();
 	}
 
@@ -199,20 +201,40 @@ export class ShapeEditor {
 		return n;
 	}
 
+	// The edit in progress (see edit).
+	private busy?: Promise<void>;
+	// True while a shape has a change without an undo step: an edit reads its models, or the mouse moves points (see Editor.hold).
+	painting(): boolean {
+		return !!this.busy || !!this.drag?.moved;
+	}
+
+	// One edit at a time: an edit can wait for the models of its objects. The next edits wait for it in their order. Without a wait, `f`
+	// runs before edit() returns.
 	async edit(f: (shapes: Shape[]) => number[]) {
+		while (this.busy) await this.busy;
+		let done = () => {};
+		this.busy = new Promise((r) => (done = r));
+		try {
+			await this.editNow(f);
+		} finally {
+			this.busy = undefined;
+			done();
+		}
+	}
+
+	private async editNow(f: (shapes: Shape[]) => number[]) {
 		const st = this.ed.store;
 		const list = st.shapes.slice();
 		const old = copy(list);
 		const ids = f(st.shapes);
-		const changes: Change[] = [];
-		for (const id of ids) {
-			const s = st.shapes.find((x) => x.id === id);
-			if (s) for (const c of await this.regenerate(s)) changes.push(c);
-		}
+		const again = st.shapes.filter((s) => ids.includes(s.id));
+		for (const s of again) this.fillEntry(s);
 		// The step keeps only the shapes that changed, and the list when shapes were added or removed.
 		const now = st.shapes.slice();
 		const pairs = list.flatMap((s, i) => (same(s, old[i]) ? [] : [{ s, before: old[i], after: copy(s) }]));
 		const moved = now.length !== list.length || now.some((s, i) => s !== list[i]);
+		const changes: Change[] = [];
+		for (const s of again) for (const c of await this.regenerate(s)) changes.push(c);
 		st.apply(changes, true);
 		const put = (undo: boolean) => {
 			for (const { s, before, after } of pairs) {
@@ -223,6 +245,8 @@ export class ShapeEditor {
 			// A shape that is not in the list (a new shape that has no points in an earlier step) comes back.
 			const has = new Set(st.shapes);
 			for (const { s } of pairs) if (!has.has(s)) st.shapes.push(s);
+			// A shape without points goes out of the list (the undo of its first point), but not the shape that is drawn now.
+			st.shapes = st.shapes.filter((s) => s.points.length || s.id === this.drawing);
 			this.draw();
 			this.onChange?.();
 		};
@@ -233,23 +257,31 @@ export class ShapeEditor {
 		this.onChange?.();
 	}
 
-	// The object changes that make the generated objects of a shape new (or remove them when the shape has none or is deleted).
-	// All rows (splines) and power lines (see powerline.ts) of the shape go into the one fill entry of the shape.
-	private async regenerate(s: Shape): Promise<Change[]> {
-		const st = this.ed.store;
+	// The rows (splines), the power lines (see powerline.ts), and the name of the objects of a shape.
+	private rows(s: Shape) {
 		const sps = (s.splines ?? []).filter((sp) => sp.model);
 		const pws = (s.powers ?? []).filter((pw) => POWER_SETS[pw.set]);
+		return { sps, pws, name: `${pws.length && sps.length ? "objects and power line" : pws.length ? "power line" : "spline"}: ${s.name}` };
+	}
+
+	// All rows and power lines of a shape go into the one fill entry of the shape. Make it when the shape gets its first row.
+	private fillEntry(s: Shape) {
+		const { sps, pws, name } = this.rows(s);
+		if (s.fill !== undefined || (!sps.length && !pws.length)) return;
+		s.fill = this.ed.store.fills.push({ name, layer: this.ed.activeLayer, settings: {} as FillSettings, models: [], avoid: false, shape: s.id }) - 1;
+	}
+
+	// The object changes that make the generated objects of a shape new (or remove them when the shape has none or is deleted).
+	private async regenerate(s: Shape): Promise<Change[]> {
+		const st = this.ed.store;
+		const { sps, pws, name } = this.rows(s);
 		const changes: Change[] = [];
-		const label = pws.length && sps.length ? "objects and power line" : pws.length ? "power line" : "spline";
-		if (s.fill === undefined) {
-			if (!sps.length && !pws.length) return changes;
-			s.fill = st.fills.push({ name: `${label}: ${s.name}`, layer: this.ed.activeLayer, settings: {} as FillSettings, models: [], avoid: false, shape: s.id }) - 1;
-		}
+		if (s.fill === undefined) return changes;
 		const k = s.fill;
 		for (const id of st.ids()) if (st.fill[id] === k) changes.push({ id, before: st.snapshot(id), after: null });
 		if (s.deleted || s.kind === "point" || s.points.length < 2) return changes;
 		const fill = st.fills[k];
-		fill.name = `${label}: ${s.name}`;
+		fill.name = name;
 		const ground = (x: number, y: number) => this.ed.ground(x, y);
 		const add = (model: number, t: Float32Array) => changes.push({ id: NEW, before: null, after: { model, t, layer: fill.layer, fill: k } });
 		for (const pw of pws) {
@@ -357,6 +389,13 @@ export class ShapeEditor {
 			const road = s.kind === "line" ? this.roads.get(roadId(s) ?? -1) : undefined;
 			return { points: s.kind === "point" ? s.points : curve(s, 2), dist: dist + (road ? road.width / 2 : 0), ring: s.kind === "polygon" };
 		});
+		return items.length ? this.ed.deleteNear(items) : 0;
+	}
+
+	// Delete the objects inside the selected polygons and closed lines (one undo step), without a distance around the edge. Returns the
+	// number of deleted objects.
+	clearInside(): number {
+		const items = this.selectedShapes().filter(hasInside).map((s) => ({ points: curve(s, 2), dist: -1, ring: true }));
 		return items.length ? this.ed.deleteNear(items) : 0;
 	}
 
@@ -483,7 +522,8 @@ export class ShapeEditor {
 			if (v && v.id === open.id && (v.i === last || (open.kind === "polygon" && v.i === 0 && last >= 2))) return this.finish();
 			if (!g) return;
 			this.edit((all) => {
-				const s = all.find((x) => x.id === open.id)!;
+				const s = all.find((x) => x.id === open.id);
+				if (!s) return [];
 				s.points.push([g.x, g.y]);
 				this.point = s.points.length - 1;
 				return [s.id];
@@ -642,7 +682,15 @@ export class ShapeEditor {
 			this.deletePoints();
 		} else if (is(e, "tool.delete")) {
 			const s = this.shape(this.selected);
-			if (!s || this.point === null || !this.usable(s)) return;
+			// No point is selected: delete the selected shapes.
+			if (this.point === null) {
+				const ids = this.selectedShapes().filter((x) => this.usable(x)).map((x) => x.id);
+				if (!ids.length || open) return;
+				e.preventDefault();
+				this.removeMany(ids);
+				return this.onError?.(`${ids.length} shape(s) deleted (${keyText("edit.undo")} gives them back).`);
+			}
+			if (!s || !this.usable(s)) return;
 			e.stopPropagation();
 			if (s.points.length <= MIN_POINTS[s.kind]) {
 				this.onError?.(`A ${s.kind} needs ${MIN_POINTS[s.kind]} points at least. Use "Delete shape" to remove it.`, "warning");

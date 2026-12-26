@@ -336,8 +336,13 @@ export function fmtNum(n: number, d = 2): string {
 // A string in quotes. A quote in the string becomes two quotes.
 export const fmtStr = (s: string) => `"${s.replace(/"/g, '""')}"`;
 
-// The line end of the text: CR LF when the text has one, else LF.
-export const eolOf = (text: string) => (text.includes("\r\n") ? "\r\n" : "\n");
+// The line end at position i: CR LF or LF, as the line before it (or the next line). The text can have both: config.cpp and its #include
+// files (see cfginclude.ts) can have different line ends.
+export function eolAt(text: string, i = text.length): string {
+	let k = text.lastIndexOf("\n", i - 1);
+	if (k < 0) k = text.indexOf("\n", i);
+	return k > 0 && text[k - 1] === "\r" ? "\r\n" : "\n";
+}
 
 // The start of the line of position i.
 export function lineStart(text: string, i: number): number {
@@ -351,13 +356,16 @@ export function indentAt(text: string, i: number): string {
 	return /^[ \t]*/.exec(text.slice(a, i + 1))![0];
 }
 
-// The indent for the entries of a class: the indent of its first entry that starts a line, else the class indent and one tab.
+// The indent for the entries of a class: the indent of its first entry that starts a line, else the class indent and one tab. An entry that
+// has no more indent than the class does not count (the text of an #include file).
 export function childIndent(text: string, c: CfgNode): string {
+	if (c.name === "") return "";
+	const outer = indentAt(text, c.start);
 	for (const x of c.children ?? []) {
-		const a = lineStart(text, x.start);
-		if (/^[ \t]*$/.test(text.slice(a, x.start))) return text.slice(a, x.start);
+		const ind = text.slice(lineStart(text, x.start), x.start);
+		if (/^[ \t]*$/.test(ind) && ind.length > outer.length) return ind;
 	}
-	return c === undefined || c.name === "" ? "" : indentAt(text, c.start) + "\t";
+	return outer + "\t";
 }
 
 // Put the indent before each line after the first one, and the line end of the text.
@@ -371,7 +379,7 @@ function block(lines: string, indent: string, eol: string): string {
 // Insert a statement (one or more lines with "\n" and the indent from the statement level) as the last entry of a class.
 // The root (name "") gets it at the end of the text.
 export function insert(text: string, c: CfgNode, stmt: string): string {
-	const eol = eolOf(text);
+	const eol = eolAt(text, c.close!);
 	const ind = childIndent(text, c);
 	const body = ind + block(stmt, ind, eol);
 	const kids = c.children ?? [];
@@ -385,7 +393,9 @@ export function insert(text: string, c: CfgNode, stmt: string): string {
 	const nl = text.indexOf("\n", from);
 	// The rest of the line after the last entry (or after "{") has only spaces or a comment, and the "}" is on a later line.
 	if (nl >= 0 && nl < close && /^[ \t]*(\/\/.*|\/\*.*\*\/[ \t]*)?\r?$/.test(text.slice(from, nl))) {
-		const at = nl + 1;
+		let at = nl + 1;
+		// The last entry is in an #include file (see cfginclude.ts): the new entry goes after it, into the file of the class.
+		for (let m; (m = /^\n?[ \t]*\/\*tt-end\*\/[ \t]*\r?\n/.exec(text.slice(at, close))); ) at += m[0].length;
 		return text.slice(0, at) + body + eol + text.slice(at);
 	}
 	// "}" is on the same line: put the entries on their own lines.
@@ -395,7 +405,7 @@ export function insert(text: string, c: CfgNode, stmt: string): string {
 
 // Replace a value text (the part after "=").
 export function replaceValue(text: string, v: CfgNode, value: string): string {
-	return text.slice(0, v.vStart!) + block(value, indentAt(text, v.start), eolOf(text)) + text.slice(v.vEnd!);
+	return text.slice(0, v.vStart!) + block(value, indentAt(text, v.start), eolAt(text, v.start)) + text.slice(v.vEnd!);
 }
 
 // Remove a statement. When it has its own lines, the lines go too.
@@ -445,6 +455,20 @@ export function classText(name: string, parent: string, body: string[], own: boo
 	const head = `class ${name}${parent ? `: ${parent}` : ""}`;
 	const inner = body.flatMap((l) => l.split("\n")).map((l) => (l ? `\t${l}` : l));
 	return `${head}${own ? "\n{" : " {"}\n${inner.join("\n")}${inner.length ? "\n" : ""}};`;
+}
+
+// A class text of a vanilla config ("{" on its own line) in the format of a text with "{" on the line of the class (see allman).
+export const restyle = (src: string, own: boolean) => (own ? src : src.replace(/^([ \t]*class[^\n{;]*?)[ \t]*\r?\n[ \t]*\{/gm, "$1 {"));
+
+// Remove the indent of the first line from all lines (a class copied from another file).
+export function dedent(src: string): string {
+	const lines = src.split(/\r?\n/);
+	const ind = lines.slice(1).reduce((m, l) => {
+		if (!l.trim()) return m;
+		const n = /^[ \t]*/.exec(l)![0];
+		return m === null || n.length < m.length ? n : m;
+	}, null as string | null);
+	return lines.map((l, i) => (i && ind && l.startsWith(ind) ? l.slice(ind.length) : l)).join("\n");
 }
 
 // Line diff of two texts (Myers), for the save preview. Returns the hunks with `context` lines before and after each change.

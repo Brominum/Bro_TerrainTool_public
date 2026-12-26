@@ -1,9 +1,9 @@
-// Map and Terrain tabs: the ribbons, the project panel (map folder, new map), the brush settings, and the heightmap panel (height offset, ASC export).
+// Map and Terrain tabs: the ribbons, the project panel (map folder, new map), the brush settings, and the heightmap panel (height offset).
 import { useMemo, useState } from "react";
 import type { MaskInfo, Terrain } from "./data";
 import type { HeightBrush, TerrainTool } from "./heightbrush";
 import type { ObjectStore } from "./store";
-import { Btn, Group, Icon, inTauri, num, RBtn } from "./ui";
+import { Btn, Fold, Group, Icon, inTauri, num, RBtn } from "./ui";
 
 const TERRAIN_HELP: Record<TerrainTool, string> = {
 	raise: "Raise the terrain. Strength: meters for each brush step at the center.",
@@ -18,68 +18,57 @@ const TERRAIN_HELP: Record<TerrainTool, string> = {
 const TERRAIN_ICON: Record<TerrainTool, string> = { raise: "arrow-up-line", lower: "arrow-down-line", smooth: "blur-off-line", flatten: "subtract-line", plane: "contrast-2-line", noise: "pulse-line", stamp: "hammer-line", blend: "contrast-drop-2-line" };
 type Job = () => void;
 
-// Map tab: a new map, the files that make a map (DEM, TB project, WRP, satellite image, mask). The map files are in the property panel.
-export function MapRibbon({
-	busy,
-	startOver,
-	openAsc,
-	openTv4p,
-	openWrp,
-	openSat,
-	openMaskImage,
-}: {
+// Map tab: all the files that come into the tool: a new map or a full map, the rasters, and the parts that go on the open map. The map files
+// are in the property panel.
+export function MapRibbon({ busy, terrain, startOver, openAsc, openTv4p, openWrp, openSat, openMaskImage, importText, importMission, importDeformer, importShp, importFootprints }: {
 	busy: string;
+	terrain?: Terrain;
 	startOver: Job;
 	openAsc: Job;
 	openTv4p: Job;
 	openWrp: Job;
 	openSat: Job;
 	openMaskImage: Job;
+	importText: Job;
+	importMission: Job;
+	importDeformer: Job;
+	importShp: Job;
+	importFootprints: Job;
 }) {
 	const busyOrNo = !inTauri || !!busy;
+	const noMap = busyOrNo || !terrain;
 	return (
 		<>
-			<Group label="Map">
+			<Group label="Start a map">
 				<RBtn icon="file-add-line" label="New map" disabled={busyOrNo} onClick={startOver} title="Close the open map and start again (the tool asks first when a map is open). Then set the grid, the cell size, and the corner in the property panel, and click 'Make the map'." />
-			</Group>
-			<Group label="Open">
-				<RBtn icon="landscape-line" label="DEM" disabled={busyOrNo} onClick={openAsc} title="Read a heightmap: ESRI ASCII grid (.asc) or Terragen (.ter, corner 200000, 0). Then open the satellite image and the mask." />
 				<RBtn icon="folder-open-line" label="TB project" disabled={busyOrNo} onClick={openTv4p} title="Read a TB project (TV4P): its heightmap, satellite image, mask, and the objects of its exported WRP. A message then tells what loaded." />
 				<RBtn icon="map-2-line" label="WRP" disabled={busyOrNo} onClick={openWrp} title="Read a WRP: the heights and the objects. To write a WRP, use the Export tab." />
+			</Group>
+			<Group label="Rasters">
+				<RBtn icon="landscape-line" label="DEM" disabled={busyOrNo} onClick={openAsc} title="Read a heightmap: ESRI ASCII grid (.asc) or Terragen (.ter, corner 200000, 0). Then open the satellite image and the mask." />
 				<RBtn icon="image-add-line" label="Satellite" disabled={busyOrNo} onClick={openSat} title="Read the satellite image (PNG or BMP)" />
 				<RBtn icon="stack-line" label="Mask" disabled={busyOrNo} onClick={openMaskImage} title="Read the source mask image (PNG or BMP). With layers.cfg (Map files), the tool then compares the colors." />
+			</Group>
+			<Group label="Add to the map">
+				<RBtn icon="file-upload-line" label="Object text" disabled={noMap} onClick={importText} title="Read object text (the layer export of TB) into a new layer. When the Z values show clearly that they are above the terrain or above sea level, the import uses that and changes the choice in the Objects tab." />
+				<RBtn icon="file-code-line" label="Mission" disabled={noMap} onClick={importMission} title="Read an Eden mission (mission.sqm): its objects, its Hide Terrain Objects modules, and its Deformer heights. A dialog shows the choices." />
+				<RBtn icon="mist-line" label="Deformer" disabled={noMap} onClick={importDeformer} title="Read only the terrain edits of the Deformer mod from a mission.sqm (text or binarized). Only the points that Deformer changed get new heights. One undo step." />
+				<RBtn icon="road-map-line" label="SHP" disabled={noMap} onClick={importShp} title="Read SHP files (TB coordinates): roads, lines, polygons, and points. Each file becomes a shape layer. Without road types, the tool reads the RoadsLib.cfg next to the SHP files. Then the Shapes tab opens." />
+				<RBtn icon="building-2-line" label="Footprints" disabled={noMap} onClick={importFootprints} title="Import building footprints (a SHP file with polygons, for example from the GTT plugin). The Shapes tab opens with a preview of a building in each footprint. A new import of the same file replaces its footprints." />
 			</Group>
 		</>
 	);
 }
 
-// Terrain tab: the heightmap brushes, the Deformer import, and the ASC export.
-export function TerrainRibbon({ busy, terrain, hb, hasAsc, pickBrush, importDeformer, exportAsc, exportTer }: {
-	busy: string;
-	terrain?: Terrain;
-	hb: HeightBrush | null;
-	hasAsc: boolean;
-	pickBrush: (t: TerrainTool | null) => void;
-	importDeformer: Job;
-	exportAsc: Job;
-	exportTer: Job;
-}) {
-	const busyOrNo = !inTauri || !!busy;
+// Terrain tab: the heightmap brushes.
+export function TerrainRibbon({ terrain, hb, pickBrush }: { terrain?: Terrain; hb: HeightBrush | null; pickBrush: (t: TerrainTool | null) => void }) {
+	if (!hb) return null;
 	return (
-		<>
-			<Group label="Import">
-				<RBtn icon="file-upload-line" label="Deformer" disabled={busyOrNo || !terrain} onClick={importDeformer} title="Read the terrain edits of the Deformer mod from a mission.sqm (text or binarized). Only the points that Deformer changed get new heights. One undo step." />
-			</Group>
-			{hb && <Group label="Sculpt">
-				{(["raise", "lower", "smooth", "flatten", "plane", "noise", "stamp", "blend"] as TerrainTool[]).map((t) => (
-					<RBtn key={t} icon={TERRAIN_ICON[t]} label={t[0].toUpperCase() + t.slice(1)} on={hb.tool === t} disabled={!terrain} onClick={() => pickBrush(hb.tool === t ? null : t)} title={`${TERRAIN_HELP[t]} Click again to stop.`} />
-				))}
-			</Group>}
-			<Group label="Export">
-				<RBtn icon="file-download-line" label="ASC" disabled={busyOrNo || !hasAsc} onClick={exportAsc} title="Write the heightmap as an ASC with the header of the source. The decimals are in the property panel." />
-				<RBtn icon="file-download-line" label="Terragen" disabled={busyOrNo || !hasAsc} onClick={exportTer} title="Write the heightmap as a Terragen file (.ter) for terrain programs, for example Terragen or World Machine. The heights are 16-bit numbers (a map with a height range of 800 m has steps of about 1 cm), and the file has no map corner." />
-			</Group>
-		</>
+		<Group label="Sculpt">
+			{(["raise", "lower", "smooth", "flatten", "plane", "noise", "stamp", "blend"] as TerrainTool[]).map((t) => (
+				<RBtn key={t} icon={TERRAIN_ICON[t]} label={t[0].toUpperCase() + t.slice(1)} on={hb.tool === t} disabled={!terrain} onClick={() => pickBrush(hb.tool === t ? null : t)} title={`${TERRAIN_HELP[t]} Click again to stop.`} />
+			))}
+		</Group>
 	);
 }
 
@@ -151,15 +140,16 @@ export function ProjectPanel(p: {
 	const m = newMap;
 	return (
 		<>
-			<b className="sub">New map</b>
-			<div className="muted">A flat terrain. TB needs the map corner at 200000, 0.</div>
-			<label className="field-row" title="Cells on each side (the map is square)">Grid cells {num(m.cells, (v) => setNewMap({ ...m, cells: Math.max(2, Math.round(v)) }), 256, 2)}</label>
-			<label className="field-row" title="Size of one cell in meters">Cell size m {num(m.cell, (v) => setNewMap({ ...m, cell: Math.max(0.01, v) }), 0.5)}</label>
-			<label className="field-row" title="Easting of the south-west corner (TB: 200000)">Corner X {num(m.x, (v) => setNewMap({ ...m, x: v }), 1000)}</label>
-			<label className="field-row" title="Northing of the south-west corner (TB: 0)">Corner Y {num(m.y, (v) => setNewMap({ ...m, y: v }), 1000)}</label>
-			<label className="field-row" title="Height of the flat terrain in meters">Height m {num(m.height, (v) => setNewMap({ ...m, height: v }))}</label>
-			<div className="muted">Map size {(m.cells * m.cell).toLocaleString()} m</div>
-			<Btn icon="file-add-line" disabled={!inTauri || !!busy} onClick={createMap}>Make the map</Btn>
+			<Fold id="map.new" label="New map" open>
+				<div className="muted">A flat terrain. TB needs the map corner at 200000, 0.</div>
+				<label className="field-row" title="Cells on each side (the map is square)">Grid cells {num(m.cells, (v) => setNewMap({ ...m, cells: Math.max(2, Math.round(v)) }), 256, 2)}</label>
+				<label className="field-row" title="Size of one cell in meters">Cell size m {num(m.cell, (v) => setNewMap({ ...m, cell: Math.max(0.01, v) }), 0.5)}</label>
+				<label className="field-row" title="Easting of the south-west corner (TB: 200000)">Corner X {num(m.x, (v) => setNewMap({ ...m, x: v }), 1000)}</label>
+				<label className="field-row" title="Northing of the south-west corner (TB: 0)">Corner Y {num(m.y, (v) => setNewMap({ ...m, y: v }), 1000)}</label>
+				<label className="field-row" title="Height of the flat terrain in meters">Height m {num(m.height, (v) => setNewMap({ ...m, height: v }))}</label>
+				<div className="muted">Map size {(m.cells * m.cell).toLocaleString()} m</div>
+				<Btn icon="file-add-line" disabled={!inTauri || !!busy} onClick={createMap}>Make the map</Btn>
+			</Fold>
 			<b className="sub">This map</b>
 			<div className="muted">{st?.count ? `${st.count.toLocaleString()} objects in ${st.shown().length} layers` : "No objects"}. The Rasters page (left panel) shows the heightmap, the satellite image, and the mask.</div>
 			<label className="field-row" title="The ground outside the map in the 3D view when config.cpp has no class OutsideTerrain: the texture of this mask layer (no satellite image, no clutter). With class OutsideTerrain, the Config tab (Outside) sets the ground. Only for the view, the export does not use it.">Outside Terrain
@@ -211,6 +201,23 @@ function GridField({ terrain, set, busy }: { terrain: Terrain; set: (n: number) 
 // The Rasters page of the Map tab (left panel), as the raster list of TB: the heightmap, the satellite image, and the mask, with their
 // files and sizes. The eyes set the ground of the 3D view, as Ground in the viewport panel. The heightmap always shows. One raster
 // always shows (without a satellite image, Satellite shows the height colors).
+// The question for a new heightmap under the open objects.
+export function GroundDialog({ count, onSelect }: { count: number; onSelect: (how: "move" | "keep" | null) => void }) {
+	return (
+		<div className="dialog-back" onClick={() => onSelect(null)}>
+			<div className="dialog" role="dialog" aria-label="Objects on the new heightmap" onClick={(e) => e.stopPropagation()}>
+				<b>The map has {count.toLocaleString()} objects. What do they do on the new heightmap?</b>
+				<div className="muted">Move with the ground: each object keeps its height above the ground. Keep the heights: each object keeps its height above the sea, so it can float or be in the ground.</div>
+				<div className="row">
+					<button autoFocus onClick={() => onSelect("move")}>Move with the ground</button>
+					<button onClick={() => onSelect("keep")}>Keep the heights</button>
+					<button onClick={() => onSelect(null)}>Cancel</button>
+				</div>
+			</div>
+		</div>
+	);
+}
+
 export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, layersCfg, ground, setGround, busy, resize, resizeHeights }: {
 	terrain?: Terrain;
 	heightSrc: string;
@@ -281,14 +288,12 @@ export function RasterPanel({ terrain, heightSrc, sat, satSrc, mask, maskSrc, la
 }
 
 // The heightmap panel (Terrain tab, below the brush settings): the height offset and the ASC export settings.
-export function HeightPanel({ busy, terrain, version, offsetDh, setOffsetDh, decimals, setDecimals, applyOffset }: {
+export function HeightPanel({ busy, terrain, version, offsetDh, setOffsetDh, applyOffset }: {
 	busy: string;
 	terrain?: Terrain;
 	version?: number;
 	offsetDh: number;
 	setOffsetDh: (v: number) => void;
-	decimals: string;
-	setDecimals: (v: string) => void;
 	applyOffset: Job;
 }) {
 	// Lowest and highest height (NODATA -9999 is not counted).
@@ -304,12 +309,11 @@ export function HeightPanel({ busy, terrain, version, offsetDh, setOffsetDh, dec
 	}, [terrain, version]);
 	return (
 		<>
+			<b>Heightmap</b>
+			<div className="muted">{terrain && `Grid ${terrain.ncols} x ${terrain.nrows}, cell ${terrain.cell} m. `}{heightRange ? `Lowest ${heightRange[0].toFixed(2)} m, highest ${heightRange[1].toFixed(2)} m. Sea level is 0 m.` : "No heightmap"}</div>
 			<b className="sub">Height offset</b>
-			<div className="muted">{heightRange ? `Lowest ${heightRange[0].toFixed(2)} m, highest ${heightRange[1].toFixed(2)} m. Sea level is 0 m.` : "No heightmap"}</div>
 			<label className="field-row" title="Meters to add to all heights. A negative value lowers the terrain.">Offset m {num(offsetDh, setOffsetDh, 1)}</label>
 			<Btn icon="arrow-up-down-line" disabled={!inTauri || !!busy || !terrain || !offsetDh} onClick={applyOffset} title="Raise or lower the whole heightmap. This is one undo step. The objects follow when 'Objects follow the terrain' is on (brush settings).">Apply offset</Btn>
-			<b className="sub">ASC export</b>
-			<label className="field-row" title="Decimal places of the changed rows. Empty: as in the source ASC, and 2 or more. Rows without a change keep their original text. Export ASC is in the ribbon.">Decimals <input type="number" min={0} max={9} placeholder="auto" value={decimals} onChange={(e) => setDecimals(e.target.value)} /></label>
 		</>
 	);
 }

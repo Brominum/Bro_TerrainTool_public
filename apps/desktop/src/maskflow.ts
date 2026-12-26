@@ -2,10 +2,11 @@
 // The app gives its state and its functions (MaskFlowApp).
 import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { pathsExist, maskExport, maskBuild, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, readText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Project } from "./data";
+import { pathsExist, maskExport, maskBuild, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskSetPalette, readText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Project } from "./data";
 import type { ShapeEditor } from "./shapeview";
 import { expandIncludes } from "./cfginclude";
 import { resolveMapFiles, samePath, type MapFiles, type Resolved } from "./mapfiles";
+import { paletteMap } from "./ground";
 import type { MaskView } from "./maskview";
 import type { Say } from "./messages";
 import type { ConfigDoc } from "./configdoc";
@@ -45,10 +46,12 @@ export interface MaskFlowApp {
 	mapReady: boolean;
 	mapRoadsLib: string;
 	setCfgRev: Dispatch<SetStateAction<number>>;
+	// The palette changed: the new index of each old index, null when the layer is gone.
+	onPalette: (map: (number | null)[]) => void;
 }
 
 export function useMaskFlow(app: MaskFlowApp) {
-	const { busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev } = app;
+	const { busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev, onPalette } = app;
 	// Mask import in two parts: the source mask image and layers.cfg. Both stay in the core until the next load (see mask_src.rs).
 	const [maskSrc, setMaskSrc] = useState<{ path: string; width: number; height: number }>();
 	const [cfgInfo, setCfgInfo] = useState<CfgInfo>();
@@ -59,12 +62,18 @@ export function useMaskFlow(app: MaskFlowApp) {
 	const [cleanOpen, setCleanOpen] = useState(false);
 	const [newCfgOpen, setNewCfgOpen] = useState(false);
 	const [layerRemapOpen, setLayerRemapOpen] = useState(false);
+	// The layers of a new palette can have other indices: the settings of the tools follow them.
+	const paletteChanged = (now: MaskInfo) => {
+		const map = mask ? paletteMap(mask, now) : [];
+		if (map.some((m, i) => m !== i)) onPalette(map);
+	};
 	// Make the mask of the painter from the source image and layers.cfg. Paint changes of the open mask go away, so the user agrees first.
 	const buildMask = async () => {
 		if (await maskEdited()) {
 			if (!(await ask("The open mask has paint changes. Make the mask again from the mask image? The paint changes go away.", { title: "Terrain Tool", kind: "warning" }))) return;
 		}
 		const info = await maskBuild();
+		paletteChanged(info);
 		setMask(info);
 		maskView.current!.setMask(info);
 		opened.current++;
@@ -141,7 +150,7 @@ export function useMaskFlow(app: MaskFlowApp) {
 			// The ground detail uses the config text of the Config tab. Read it again too, when it has no changes of the tool.
 			const doc = configDoc.current;
 			if (doc?.path && !doc.dirty) await doc.load(doc.path);
-			else if (doc?.dirty) notes.push("config.cpp has changes of the Config tab that are not saved: the 3D view uses them, not the file.");
+			else if (doc?.dirty) notes.push("The Config tab has changes that are not saved: the 3D view uses them, not the files.");
 			setCfgRev((r) => r + 1);
 			if (notes.length) say(notes.join(" "), "warning");
 		});
@@ -174,13 +183,36 @@ export function useMaskFlow(app: MaskFlowApp) {
 			setLayerRemapOpen(false);
 			if (r) maskView.current!.maskChanged(r);
 		});
+	// After a save of the Config tab: the open mask gets the palette of the saved layers.cfg. Each pixel keeps its layer. A color check of
+	// the mask image is not necessary. Returns a note for the user, or "".
+	const cfgSaved = async (): Promise<string> => {
+		const path = cfgPath.current;
+		if (!path || !configDoc.current?.layersPath || !samePath(path, configDoc.current.layersPath)) return "";
+		const info = await maskLoadCfg(path);
+		setCfgInfo(info);
+		const mv = maskView.current!;
+		const old = mask ?? { names: [], colors: [] };
+		const map = paletteMap(old, info);
+		const keep = map.length === info.colors.length && map.every((m, i) => m === i);
+		if (!mask || (keep && info.colors.every((c, i) => c.join() === old.colors[i].join() && info.names[i] === old.names[i]))) return "";
+		const next = await maskSetPalette(map);
+		const name = mask.names[mv.color];
+		mv.info = next;
+		mv.color = Math.max(0, next.names.indexOf(next.names[map[mv.color] ?? 0] ?? name));
+		paletteChanged(next);
+		// The core made the mask again when an index changed. Its undo steps are gone.
+		if (map.some((m, i) => m !== i)) mv.setMaskSize(next);
+		setMask(next);
+		opened.current++;
+		return "The mask has the new layers and colors: save the project too.";
+	};
 	// After the save of a new layers.cfg: change the image colors to the group colors, then read layers.cfg (it makes the mask).
 	const newCfgSaved = (path: string, moves: ColorMove[]) =>
 		job("Reading the new layers.cfg", async () => {
 			setNewCfgOpen(false);
 			await maskRemap(moves);
 			const notes = await readCfg(path);
-			if (notes.length) say(notes.join(" "), "warning");
+			say([...notes, "Select a texture for each layer (Config tab, Ground)."].join(" "), notes.length ? "warning" : "result");
 		});
 	const applyClean = (moves: ColorMove[]) =>
 		job("Cleaning the mask", async () => {
@@ -201,5 +233,5 @@ export function useMaskFlow(app: MaskFlowApp) {
 			setBusy("");
 		}
 	};
-	return { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, applyClean, exportMask };
+	return { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask };
 }

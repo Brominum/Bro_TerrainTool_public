@@ -3,11 +3,11 @@
 import { useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { ask, message, open, save } from "@tauri-apps/plugin-dialog";
 import { pathsExist, newTerrain, heightDeformer, missionRead, heightExport, heightExportTer, heightOffset, heightStampLoad, loadAsc, loadProject, loadTbLayers, loadWrp, maskOpen, readText, satOpen, type MaskInfo, type Mission, type Objects, type Project, type Terrain } from "./data";
-import type { HeightBrush } from "./heightbrush";
+import { groundChanges, type HeightBrush } from "./heightbrush";
 import type { Editor } from "./editor";
 import { storeFromWrp } from "./store";
 import type { ModelLibrary } from "./models";
-import { missionName } from "./mission";
+import { missionName, type ClassFinder } from "./mission";
 import { savedRoots } from "./ModelPanel";
 import type { ShapeEditor } from "./shapeview";
 import { addShapeFiles } from "./ShapesPanel";
@@ -15,6 +15,8 @@ import { configCandidates, diskPath, dirOf, joinPath, modelChains, modFolders, n
 import type { Viewer } from "./viewer";
 import type { MissionOptions } from "./ObjectsTab";
 import type { Say } from "./messages";
+import type { Stage } from "./ui";
+import { keyText } from "./keys";
 import { mapPathOf, pickFile } from "./maskflow";
 
 export interface MapImportsApp {
@@ -29,7 +31,7 @@ export interface MapImportsApp {
 	heights: RefObject<HeightBrush | null>;
 	shapeEd: RefObject<ShapeEditor | null>;
 	tbProject: RefObject<Project | null>;
-	classMap: RefObject<Map<string, string>>;
+	findClass: RefObject<ClassFinder>;
 	scanEnd: RefObject<(() => void)[]>;
 	lastLibrary: RefObject<ModelLibrary | undefined>;
 	opened: RefObject<number>;
@@ -46,15 +48,18 @@ export interface MapImportsApp {
 	setMapSet: Dispatch<SetStateAction<Partial<MapFiles>>>;
 	mapMods: string[];
 	useTerrain: (t: Terrain, src: string) => void;
+	// Asks what happens to the objects on a new heightmap. Null: cancel.
+	askGround: () => Promise<"move" | "keep" | null>;
 	loadSat: (path: string, open?: typeof satOpen) => Promise<void>;
 	useMask: (path: string, cfg: string, info: MaskInfo) => void;
 	mapOpen: () => boolean;
 	mayReplace: (what: string) => Promise<boolean>;
 	setTick: Dispatch<SetStateAction<number>>;
+	goStage: (s: Stage) => void;
 }
 
 export function useMapImports(app: MapImportsApp) {
-	const { setBusy, say, fail, note, checkIpc, run, viewer, editor, heights, shapeEd, tbProject, classMap, scanEnd, lastLibrary, opened, terrain, relative, setRelative, decimals, newMap, mission, setMission, projectRoots, setProjectRoots, mapSet, setMapSet, mapMods, useTerrain, loadSat, useMask, mapOpen, mayReplace, setTick } = app;
+	const { setBusy, say, fail, note, checkIpc, run, viewer, editor, heights, shapeEd, tbProject, findClass, scanEnd, lastLibrary, opened, terrain, relative, setRelative, decimals, newMap, mission, setMission, projectRoots, setProjectRoots, mapSet, setMapSet, mapMods, useTerrain, askGround, loadSat, useMask, mapOpen, mayReplace, setTick, goStage } = app;
 	// Add the mod folders of imported models (the nearest folder with a config.cpp above each model, and P:\a3 for vanilla models) to
 	// the folders of this project, when the asset folders do not have them yet. Returns a line for the import message.
 	// With new folders and `load` (the objects load next), it waits for their scan and gives its library to the editor. So call it before
@@ -104,16 +109,31 @@ export function useMapImports(app: MapImportsApp) {
 			if (t && (corner[0] !== t.xll || corner[1] !== t.yll)) parts.push(`The text has TB coordinates: the import subtracted ${corner[0]}, ${corner[1]} (the map has no TB corner). The export of the layer adds it again.`);
 			if (errors.length) parts.push(`${errors.length} lines not read. First: ${errors[0]}`);
 			if (parts.length) say(parts.join(" "), errors.length ? "warning" : "result");
+			goStage("objects");
 		});
 	// A Terragen file (.ter) has no map position. It gets the TB corner 200000, 0.
-	const openAsc = async () => (!terrain || (await mayReplace("the open heightmap"))) && run("Loading heightmap", [{ name: "Heightmap (ASC, Terragen)", extensions: ["asc", "ter"] }], async (p) => useTerrain(await loadAsc(p), p));
+	// A new heightmap under the open objects. The move of the objects is an undo step.
+	const newGround = async (load: () => Promise<Terrain>, src: string) => {
+		const [ed, old] = [editor.current!, viewer.current!.terrain];
+		const how = old && ed.store.count ? await askGround() : "keep";
+		if (!how) return;
+		const t = await load();
+		useTerrain(t, src);
+		if (!old || how === "keep") return;
+		const changes = groundChanges(ed.store, old, t);
+		if (!changes.length) return;
+		ed.store.apply(changes, true);
+		ed.pushStep({ label: "Objects to the new ground", changes });
+		say(`${changes.length.toLocaleString()} object(s) moved with the ground (${keyText("edit.undo")} gives back their heights).`);
+	};
+	const openAsc = async () => (!terrain || (await mayReplace("the open heightmap"))) && run("Loading heightmap", [{ name: "Heightmap (ASC, Terragen)", extensions: ["asc", "ter"] }], async (p) => newGround(() => loadAsc(p), p));
 	const createMap = async () => {
 		if (terrain && !(await ask("Replace the open heightmap with a new flat map?", { title: "New map", kind: "warning" }))) return;
 		setBusy("Making the map");
 		say("");
 		try {
 			const m = newMap;
-			useTerrain(await newTerrain(m.cells, m.cells, m.cell, m.x, m.y, m.height), "New flat map");
+			await newGround(() => newTerrain(m.cells, m.cells, m.cell, m.x, m.y, m.height), "New flat map");
 		} catch (e) {
 			fail(e);
 		} finally {
@@ -183,12 +203,17 @@ export function useMapImports(app: MapImportsApp) {
 			const parts: string[] = [];
 			let warn = false;
 			if (o.deformer) parts.push(await applyDeformer(path));
-			const r = await editor.current!.importMission(m, missionName(path), o, classMap.current);
+			const r = await editor.current!.importMission(m, missionName(path), o, findClass.current);
 			if (o.hide) parts.push(`Hide Terrain Objects modules: ${r.hidden.toLocaleString()} map objects deleted`);
 			if (r.untyped) parts.push(`${r.untyped.toLocaleString()} map objects in the module areas stay: their model is not in the asset folders or has no map type`);
 			if (o.objects) parts.push(`${r.added.toLocaleString()} objects in ${r.layers} layers`);
+			if (r.byName) parts.push(`${r.byName.toLocaleString()} classes are not in a config: their model is from the class name`);
 			if ((warn = !!r.unknown.length)) parts.push(`${r.unknown.length} classes are not in the model list (${r.unknown.slice(0, 5).join(", ")}${r.unknown.length > 5 ? ", ..." : ""}). Their objects get the model after a model scan of their mod folder`);
+			const bad = await editor.current!.modelErrors(r.models);
+			if (bad.length) parts.push(`${bad.length} models did not load (red boxes). First: ${bad[0].name}: ${bad[0].error}`);
+			warn ||= !!bad.length;
 			say(`${parts.join(". ")}.`, warn ? "warning" : "result");
+			if (o.objects) goStage("objects");
 		} catch (e) {
 			fail(e);
 		} finally {

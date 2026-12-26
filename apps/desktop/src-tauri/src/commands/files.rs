@@ -7,6 +7,12 @@ pub(crate) fn paths_exist(paths: Vec<String>) -> Vec<bool> {
 	paths.iter().map(|p| Path::new(p).exists()).collect()
 }
 
+/// Make a folder and the folders above it. No error when it is there already.
+#[tauri::command(async)]
+pub(crate) fn make_folder(path: String) -> Result<(), String> {
+	std::fs::create_dir_all(&path).map_err(|e| format!("{path}: {e}"))
+}
+
 /// For each path: the time of the last change in ms, or null when there is no such file.
 #[tauri::command(async)]
 pub(crate) fn file_times(paths: Vec<String>) -> Vec<Option<u64>> {
@@ -117,6 +123,12 @@ pub(crate) async fn write_text(path: String, text: String) -> Result<(), String>
 #[tauri::command]
 pub(crate) fn set_gltf(binarize: String, folder: String) {
 	gltf::set(&binarize, &folder);
+}
+
+/// An error when the binarize of the settings cannot export models (for example an old version of the Arma 3 Tools).
+#[tauri::command(async)]
+pub(crate) fn check_gltf() -> Result<(), String> {
+	gltf::check()
 }
 
 /// The work drive root (Settings tab, Paths): textures and materials that no model folder has come from their game path on it.

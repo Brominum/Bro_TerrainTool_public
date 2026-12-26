@@ -68,6 +68,12 @@ export function upgradeShape(s: Shape): Shape {
 	return s;
 }
 
+// A point (local meters) as a pixel position of an image of the full map (row 0 is the north row). `map`: the map size in meters.
+// The mask and the satellite image can have different sizes: use the size of the image that gets the paint.
+export function toPixel(p: number[], map: [number, number], image: { width: number; height: number }): number[] {
+	return [(p[0] / map[0]) * image.width, ((map[1] - p[1]) / map[1]) * image.height];
+}
+
 // The line through the points of a shape. Smooth: centripetal Catmull-Rom with about `step` meters between the samples. Closed: back to
 // the start. The centripetal form does not make loops or spikes where long and short segments meet (imported roads have both).
 // `seg` (optional) gets the number of the point segment of each sample (the last sample is in the last segment).
@@ -184,6 +190,13 @@ export function inside(ring: number[][], x: number, y: number): boolean {
 		if (a[1] > y !== b[1] > y && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c;
 	}
 	return c;
+}
+
+// The shape has an inside: a polygon, a closed line, or a line that ends at its first point (for example from an SHP file).
+export function hasInside(s: Pick<Shape, "kind" | "closed" | "points">): boolean {
+	const p = s.points;
+	if (s.kind === "point" || p.length < 3) return false;
+	return s.kind === "polygon" || s.closed || (p.length > 3 && Math.hypot(p[0][0] - p[p.length - 1][0], p[0][1] - p[p.length - 1][1]) < 0.01);
 }
 
 // Distance from a point to the segment a-b.

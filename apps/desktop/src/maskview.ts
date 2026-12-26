@@ -1,7 +1,7 @@
 // The paint tools of the mask and the satellite image. The image data stays in the Rust core. The paint target selects the image that
 // the tools change. The 3D view and the map from above (paint3d.ts) give the image points of the mouse.
-// Satellite: Ctrl+click picks the color (color tool), Alt+click sets the clone source.
-import { maskEndStroke, maskFill, maskPaint, maskPolygon, maskUndo, satEndStroke, satPaint, satAdjust, satPick, satUndo, type MaskInfo, type SatAdjust, type Rect, type SatTool } from "./data";
+// Ctrl+click picks the mask layer or the color of the satellite image. Mask: Shift+paint erases. Satellite: Alt+click sets the clone source.
+import { maskEndStroke, maskFill, maskPaint, maskPolygon, maskRegion, maskUndo, satEndStroke, satPaint, satAdjust, satPick, satUndo, type MaskInfo, type SatAdjust, type Rect, type SatTool } from "./data";
 import { setting } from "./settings";
 import type { Say } from "./messages";
 
@@ -184,7 +184,10 @@ export class MaskView {
 	// A mask change is one undo step; then the satellite image follows it (an option).
 	private maskStep() {
 		this.onStep?.("mask");
-		if (this.follow && this.sat) this.job(this.follow, "sat", true, true);
+		if (!this.follow || !this.sat) return;
+		// The step is open until the satellite image has its part, so that an undo cannot come between the two.
+		this.open++;
+		this.job(this.follow, "sat", true, true).finally(() => this.open--);
 	}
 
 	// Undo or redo one step of the core undo list of an image. Only the editor undo list calls this (see onStep).
@@ -266,11 +269,11 @@ export class MaskView {
 	}
 
 	// A new stroke with the settings of now.
-	private newStroke(p: number[]): Stroke {
+	private newStroke(p: number[], erase: boolean): Stroke {
 		const b = [this.radius / this.metersPerPx(), this.hardness, this.opacity] as const;
 		const base = { pending: [p], busy: false, done: false, close: () => {} };
 		if (this.target === "mask") {
-			const [color, seed] = [this.tool === "erase" ? -1 : this.color, (Math.random() * 2 ** 32) >>> 0];
+			const [color, seed] = [erase || this.tool === "erase" ? -1 : this.color, (Math.random() * 2 ** 32) >>> 0];
 			return { ...base, target: "mask", send: (pts) => maskPaint(pts, ...b, color, seed), end: maskEndStroke };
 		}
 		const [tool, rgb, off] = [this.satTool, [...this.rgb], this.cloneOff ?? [0, 0]];
@@ -282,20 +285,26 @@ export class MaskView {
 		return this.isBrush() || (this.target === "mask" && this.tool === "fill");
 	}
 
+	// Pick the mask layer or the satellite color at an image point (pixels). Then the brush paints with it.
+	pick(p: number[]) {
+		const [x, y] = [Math.floor(p[0]), Math.floor(p[1])];
+		const z = this.size();
+		if (!z || x < 0 || y < 0 || x >= z.width || y >= z.height) return;
+		const target = this.target;
+		(target === "sat" ? satPick(x, y) : maskRegion(0, x, y, 1, 1)).then((c) => {
+			if (target === "sat") [this.rgb, this.satTool] = [[...c], "color"];
+			else if (c[0] < (this.info?.colors.length ?? 0)) [this.color, this.tool] = [c[0], this.tool === "erase" ? "brush" : this.tool];
+			this.onKey?.();
+		}, (err) => this.onError?.(String(err), "error"));
+	}
+
 	// Start the tool at an image point (pixels).
-	begin(p: number[], e: { ctrlKey: boolean; altKey: boolean }) {
+	begin(p: number[], e: { ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }) {
 		const z = this.size();
 		if (!z || !this.metersPerPx()) return;
 		const inside = p[0] >= 0 && p[1] >= 0 && p[0] < z.width && p[1] < z.height;
+		if (e.ctrlKey) return this.pick(p);
 		if (this.target === "sat") {
-			if (this.satTool === "color" && e.ctrlKey) {
-				if (inside)
-					satPick(Math.floor(p[0]), Math.floor(p[1])).then((c) => {
-						this.rgb = c;
-						this.onKey?.();
-					}, (err) => this.onError?.(String(err), "error"));
-				return;
-			}
 			if (this.satTool === "clone") {
 				if (e.altKey) {
 					this.cloneSrc = p;
@@ -313,7 +322,7 @@ export class MaskView {
 		}
 		if (this.isBrush()) {
 			this.endStroke();
-			this.stroke = this.newStroke(p);
+			this.stroke = this.newStroke(p, !!e.shiftKey);
 			this.start(this.stroke);
 		} else if (this.tool === "fill") {
 			const color = this.color;

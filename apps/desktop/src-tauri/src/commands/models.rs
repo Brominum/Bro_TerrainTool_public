@@ -27,7 +27,7 @@ pub(crate) async fn fill_estimate(settings: fill::Settings, polygon: Option<Vec<
 	with_fill(&mask, &terrain, polygon, move |m, t| Ok(fill::estimate(m, t, &settings))).await
 }
 
-/// Binary result: object count u32, truncated u32 (1 when the fill stopped at the limit),
+/// Binary result: object count u32, truncated u32 (1 when the fill stopped at the limit), objects without a free place u32,
 /// then for each object x, y, yaw, pitch, roll, scale (f32) and the recipe entry (u32).
 #[tauri::command]
 pub(crate) async fn fill_run(app: tauri::AppHandle, settings: fill::Settings, limit: usize, polygon: Option<Vec<[f64; 2]>>, mask: State<'_, MaskState>, terrain: State<'_, TerrainState>) -> Result<Response, String> {
@@ -35,12 +35,15 @@ pub(crate) async fn fill_run(app: tauri::AppHandle, settings: fill::Settings, li
 	if polygon.is_some() {
 		settings.colors = vec![1];
 	}
-	let mut p = reporter(&app);
+	// The live preview (a window) is short: it has no progress bar, and it does not touch the cancel state of another job.
+	let live = settings.window.is_some();
+	let mut p: Box<dyn FnMut(f64) -> bool + Send> = if live { Box::new(|_| true) } else { Box::new(reporter(&app)) };
 	let r = with_fill(&mask, &terrain, polygon, move |m, t| {
-		let r = fill::run_with(m, t, &settings, limit, &mut p)?;
-		let mut b = Vec::with_capacity(8 + r.objects.len() * 28);
+		let r = fill::run_with(m, t, &settings, limit, &mut *p)?;
+		let mut b = Vec::with_capacity(12 + r.objects.len() * 28);
 		b.extend((r.objects.len() as u32).to_le_bytes());
 		b.extend((r.truncated as u32).to_le_bytes());
+		b.extend((r.missed as u32).to_le_bytes());
 		for o in &r.objects {
 			for v in [o.x, o.y, o.yaw, o.pitch, o.roll, o.scale] {
 				b.extend(v.to_le_bytes());
@@ -50,8 +53,16 @@ pub(crate) async fn fill_run(app: tauri::AppHandle, settings: fill::Settings, li
 		Ok(Response::new(b))
 	})
 	.await;
-	job_done(&app);
+	if !live {
+		job_done(&app);
+	}
 	r
+}
+
+/// The patches of the recipe models for the scatter brush (see fill::Patches): the offset and the part of the area of each model.
+#[tauri::command]
+pub(crate) async fn fill_patches(settings: fill::Settings) -> Result<fill::Patches, String> {
+	tauri::async_runtime::spawn_blocking(move || fill::Patches::new(&settings, &[])).await.map_err(|e| e.to_string())
 }
 
 /// The `map` property of each model (see p3d::map_type), for the categories of the Hide Terrain Objects modules. None: the model is
@@ -219,6 +230,24 @@ pub(crate) async fn texture_mean(path: String, models: State<'_, Models>) -> Res
 	})
 	.await
 	.map_err(|e| e.to_string())?
+}
+
+/// Binary result: a small picture of a texture (PAA, game path): width u32, height u32, then RGBA. It is the smallest mipmap with at least
+/// `size` pixels on the longer edge.
+#[tauri::command]
+pub(crate) async fn texture_thumb(path: String, size: u32, models: State<'_, Models>) -> Result<Response, String> {
+	let file = models.0.lock().unwrap_or_else(PoisonError::into_inner).file(&path).ok_or_else(|| format!("texture {path} is not in the model folders or on the work drive"))?;
+	work(move || {
+		let err = |e: String| format!("{}: {e}", file.display());
+		let p = paa::read(&std::fs::read(&file).map_err(|e| err(e.to_string()))?).map_err(err)?;
+		let m = p.mips.iter().rev().find(|m| m.width.max(m.height) as u32 >= size).or(p.mips.first()).ok_or_else(|| err("the PAA has no mipmap".into()))?;
+		let mut b = Vec::new();
+		b.extend((m.width as u32).to_le_bytes());
+		b.extend((m.height as u32).to_le_bytes());
+		b.extend(sat::decode_dxt_rgba(p.format, m.width as usize, m.height as usize, &m.data).map_err(err)?);
+		Ok(b)
+	})
+	.await
 }
 
 /// Binary result: format u32 (1 = DXT1, 5 = DXT5, plus 0x100 when the PAA flag tells that the texture has alpha), mipmap count u32, then for each mipmap: width u16, height u16, size u32, DXT data.

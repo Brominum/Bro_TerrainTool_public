@@ -1,13 +1,14 @@
 // Export for the game (M9): the satellite and mask tiles, the tile RVMAT files, the editable WRP (heights, layer materials, the objects
 // of the shown layers), and roads.shp. The settings come from the TB project when one is open, and the project file keeps them.
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { gameExport, layersPaa, moveFiles, satoutPreview, maskTileCheck, maskTileFix, readBytes, shpWrite, writeBytes, type GameReport, type Project, type Rect, type Terrain, type TileCheck, type TileLayers } from "./data";
 import type { TileGridData } from "./tilegrid";
 import type { ObjectStore } from "./store";
 import { roadId, shpPoints, type Shape } from "./shapes";
 import { keyText } from "./keys";
 import { nameOf } from "./mapfiles";
+import { NumInput } from "./ui";
 
 // The WRP, the layers folder, and the roads folder come from the map files (Map tab, see mapfiles.ts), not from these settings.
 export interface GameSettings {
@@ -135,6 +136,8 @@ export interface ExportResult {
 }
 
 interface Props {
+	// The page buttons of the Export tab.
+	head: ReactNode;
 	settings: GameSettings;
 	paths: ExportPaths;
 	onChange: (s: GameSettings) => void;
@@ -160,7 +163,7 @@ interface Props {
 	trash: string | null;
 }
 
-export function GameExport({ settings: s, paths, onChange, store, shapes, terrain, layersCfg, searchRoots, mask, sat, frame, tileView, version, busy, onBusy, result, setResult, trash }: Props) {
+export function GameExport({ head, settings: s, paths, onChange, store, shapes, terrain, layersCfg, searchRoots, mask, sat, frame, tileView, version, busy, onBusy, result, setResult, trash }: Props) {
 	// Tile check: the layers of each tile, and for each tile with too many layers, the layers to replace (the fewest pixels first checked).
 	const [check, setCheck] = useState<TileCheck | null>(null);
 	const [drop, setDrop] = useState<Record<string, number[]>>({});
@@ -315,7 +318,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 	return (
 		<div className="export-page">
 			<div className="dialog game-export">
-				<b>Export for game</b>
+				{head}
 				{mapPath("WRP file", paths.wrp, "The editable WRP for the binarizer. An existing file is replaced")}
 				{mapPath("Layers folder", paths.layersDir, "The S_ and M_ tiles and the tile RVMAT files go here")}
 				{mapPath("Layers game path", paths.prefix, "The game path of the layers folder, in the RVMAT files and the WRP. It comes from the layers folder")}
@@ -333,7 +336,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 					</select>
 				</label>
 				<label className="field-row" title="Tile overlap in pixels. Each texture layer cell must lie fully inside one tile, so not every overlap fits.">
-					Overlap px <input type="number" disabled={s.autoOverlap} value={overlap ?? ""} onChange={(e) => set({ overlapPx: Number(e.target.value) || 0 })} />
+					Overlap px <NumInput min={0} disabled={s.autoOverlap} value={overlap ?? undefined} onChange={(v) => set({ overlapPx: v })} />
 				</label>
 				<label title="The lowest overlap (2 px or more) at which each texture layer cell lies inside its tile, for the tile size above. Less overlap gives less edge dilation in the game."><input type="checkbox" checked={s.autoOverlap} onChange={(e) => set({ autoOverlap: e.target.checked })} />Lowest overlap</label>
 				<div className="muted">
@@ -352,7 +355,7 @@ export function GameExport({ settings: s, paths, onChange, store, shapes, terrai
 				{border && (
 					<>
 						<label className="field-row" title="The distance in meters inside the map edge where the satellite image fades to the satout. The fade has round corners. 0: a hard edge at the map border.">
-							Fade m <input type="number" min={0} step={10} value={s.satoutFade} onChange={(e) => set({ satoutFade: Math.max(0, Number(e.target.value) || 0) })} />
+							Fade m <NumInput min={0} step={10} value={s.satoutFade} onChange={(v) => set({ satoutFade: v })} />
 						</label>
 						<canvas ref={preview} width={PREVIEW_PX} height={PREVIEW_PX} className="satout-preview" title="The south-east corner of the map with the fade. The view is 3 times the fade distance: 2 parts inside the map and 1 part outside." />
 						{previewError && <div className="error">{previewError}</div>}

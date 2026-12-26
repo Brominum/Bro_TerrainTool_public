@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// binarize_x64.exe and the glTF folder (Settings tab, Paths). None: the tool does not export models.
 static SETTINGS: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
@@ -20,6 +20,9 @@ static SETTINGS: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
 /// exports of one model write the same files next to the model.
 /// shortcut: two models with the same lock wait for each other; use a queue if the exports of a large project are still slow.
 static EXPORT: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
+/// The binarize argument for the glTF export.
+const EXPORT_ARG: &str = "-extractP3D";
 
 /// Set the path of binarize_x64.exe and the glTF folder. An empty binarize path uses the binarize of the Arma 3 Tools in Steam
 /// (see find_binarize). An empty folder, or no binarize, stops the export.
@@ -79,6 +82,43 @@ pub fn read_model(model: &Path) -> Result<Vec<u8>, String> {
 	export(&exe, model, &out)
 }
 
+/// Check that the binarize of the settings can export models.
+pub fn check() -> Result<(), String> {
+	match SETTINGS.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+		Some((exe, _)) => can_export(&exe),
+		None => Err("Terrain Tool cannot show binarized models: binarize_x64.exe (Arma 3 Tools) was not found. Set its path in the Settings (Paths).".into()),
+	}
+}
+
+/// Check that this binarize has the glTF export. Old versions do not have it: they stop with an error or crash. A version with the
+/// export has the name of the argument in its help text. The result stays in memory until the file changes (an update of the Arma 3
+/// Tools), because the file is large.
+fn can_export(exe: &Path) -> Result<(), String> {
+	static LAST: Mutex<Option<(PathBuf, Option<SystemTime>, bool)>> = Mutex::new(None);
+	if !exe.is_file() {
+		return Err(format!(
+			"{}: binarize is not there. Set the path of binarize_x64.exe (Arma 3 Tools, Binarize) in the Settings (Paths).",
+			exe.display()
+		));
+	}
+	let time = std::fs::metadata(exe).and_then(|m| m.modified()).ok();
+	let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+	let known = last.as_ref().filter(|l| l.0 == exe && l.1 == time).map(|l| l.2);
+	let ok = match known {
+		Some(ok) => ok,
+		None => {
+			let b = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+			let ok = b.windows(EXPORT_ARG.len()).any(|w| w == EXPORT_ARG.as_bytes());
+			*last = Some((exe.to_path_buf(), time, ok));
+			ok
+		}
+	};
+	if ok {
+		return Ok(());
+	}
+	Err("This binarize cannot export glTF files".into())
+}
+
 /// The .gltf file of a model in the glTF folder: the model path without its drive, in `folder`, with the extension .gltf. The .bin
 /// file has the same path with the extension .bin.
 pub fn gltf_path(folder: &Path, model: &Path) -> PathBuf {
@@ -108,12 +148,7 @@ fn export(exe: &Path, model: &Path, out: &Path) -> Result<Vec<u8>, String> {
 	if let Some(b) = fresh(out, model) {
 		return Ok(b);
 	}
-	if !exe.is_file() {
-		return Err(format!(
-			"{}: binarize is not there. Set the path of binarize_x64.exe (Arma 3 Tools, Binarize) in the Settings (Paths).",
-			exe.display()
-		));
-	}
+	can_export(exe)?;
 	let gltf = model.with_extension("gltf");
 	// binarize writes over files with these names. Do not remove a file that the user made. An export of this model that did not get
 	// to its end (the PC or the tool stopped) can go.
@@ -124,7 +159,7 @@ fn export(exe: &Path, model: &Path, out: &Path) -> Result<Vec<u8>, String> {
 		}
 	}
 	let mut cmd = std::process::Command::new(exe);
-	cmd.arg("-extractP3D");
+	cmd.arg(EXPORT_ARG);
 	// binarize reads the quotes itself (-inputFile="P:\a b\x.p3d"). Rust would put the quotes around all of the argument.
 	#[cfg(windows)]
 	std::os::windows::process::CommandExt::raw_arg(&mut cmd, format!("-inputFile=\"{}\"", model.display()));
@@ -507,6 +542,21 @@ mod tests {
 		};
 		assert_eq!(run(&mut sh("exit 3"), Duration::from_secs(9)).unwrap(), Some(Some(3)));
 		assert_eq!(run(&mut sh("exec sleep 60"), Duration::from_millis(100)).unwrap(), None);
+	}
+
+	#[test]
+	fn an_old_binarize_gives_an_error() {
+		let exe = std::env::temp_dir().join(format!("tt_binarize_{}.exe", std::process::id()));
+		let _ = std::fs::remove_file(&exe);
+		assert!(can_export(&exe).unwrap_err().contains("is not there"));
+		std::fs::write(&exe, b"MZ\0-texheader\0").unwrap();
+		assert!(can_export(&exe).unwrap_err().contains("cannot export glTF"));
+		// An update of the Arma 3 Tools changes the file: the tool reads it again.
+		std::fs::write(&exe, b"MZ\0-texheader\0\t-extractP3D export\0").unwrap();
+		let f = std::fs::File::options().write(true).open(&exe).unwrap();
+		f.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+		assert_eq!(can_export(&exe), Ok(()));
+		std::fs::remove_file(&exe).unwrap();
 	}
 
 	#[test]

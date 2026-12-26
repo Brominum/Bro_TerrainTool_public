@@ -14,7 +14,7 @@ import { padOf } from "./footprints";
 import { objectBytes } from "./GameExport";
 import type { HeightBrush } from "./heightbrush";
 import type { MaskView } from "./maskview";
-import { Icon, num } from "./ui";
+import { Fold, Icon, num } from "./ui";
 import { keyText } from "./keys";
 import { inside } from "./shapes";
 import type { Say } from "./messages";
@@ -163,47 +163,51 @@ export function ImprintPanel({ ed, mv, hb, mask, terrain, redraw, onError, onBus
 			<b>Imprint</b>
 			<div className="muted">Paint the top view of the selected objects ({ids.length.toLocaleString()}) on the satellite image or the mask, or make the ground flat under them. For example, trees give the ground under them the color of the crowns, so a forest shows also far away.</div>
 			<label className="field-row" title="Make the outline larger by this distance (a negative value makes it smaller). For the satellite image, the shade, the mask, and the heightmap (there, a negative value is 0).">Grow m {num(s.grow, (v) => set({ grow: v }), 0.25)}</label>
-			<b>Satellite image</b>
-			<label title="The texture colors of the top faces of each model"><input type="radio" checked={s.textured} onChange={() => set({ textured: true })} />Texture colors</label>
-			<label title="One color for each model: the mean color of its top view. Less noise at the size of a satellite pixel."><input type="radio" checked={!s.textured} onChange={() => set({ textured: false })} />Mean color</label>
-			<label className="field-row" title="The opacity of the color, in percent">Strength % {num(s.strength, (v) => set({ strength: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
-			<label className="field-row" title="Make the color darker, in percent (0: the color of the texture)">Darken % {num(s.darken, (v) => set({ darken: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
-			<button disabled={noSat} onClick={() => run("sat")} title={mv.sat ? `Paint the top view of the selected objects on the satellite image. One undo step (${keyText("edit.undo")}).` : "Open a satellite image first"}><Icon name="footprint-line" /> Imprint on satellite image</button>
-			<b>Shade layer</b>
-			<div className="muted">A staging layer: a dark halo under and around the objects. The views show it on the satellite image, but it is not in the image until you click Apply. Objects in the layer: {staged.toLocaleString()}.</div>
-			<label className="field-row" title="Objects lower than this (the model height times the scale) get no shade. For example, bushes and small rocks.">Min height m {num(s.minHeight, (v) => set({ minHeight: Math.max(0, v) }), 0.5, 0)}</label>
-			<label className="field-row" title="The darkness under the object, in percent">Darkness % {num(s.darkness, (v) => set({ darkness: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
-			<label className="field-row" title="The distance of the halo around the outline, in meters, for a model of height 0">Reach m {num(s.reach, (v) => set({ reach: Math.max(0, v) }), 0.25, 0)}</label>
-			<label className="field-row" title="The reach grows by this distance for each meter of the model height. For example 0.1: a 20 m tree gets 2 m more reach.">Reach per m height {num(s.perMeter, (v) => set({ perMeter: Math.max(0, v) }), 0.05, 0)}</label>
-			<button disabled={noSat} onClick={() => run("shade")} title={mv.sat ? "Add the shade of the selected objects to the shade layer. More imprints add up." : "Open a satellite image first"}><Icon name="contrast-drop-2-line" /> Imprint shade</button>
-			<label className="field-row" title="The blur of the full shade layer, in meters. The shades of near objects become one soft area.">Blur m {num(s.blur, (v) => set({ blur: Math.max(0, v) }), 0.5, 0)}</label>
-			<label className="field-row" title="The opacity of the shade layer, in percent">Opacity % {num(s.opacity, (v) => set({ opacity: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
-			{mask && <div className="muted">Exclude: the shade does not go on these mask layers (for example roads, concrete, and water).</div>}
-			{mask && <div className="model-scroll">
-				{mask.names.map((n, i) => (
-					<label key={i} className="row" title="The shade does not go on this mask layer"><input type="checkbox" checked={s.exclude.includes(i)} onChange={() => toggle(i)} /><span className="swatch" style={{ background: `rgb(${mask.colors[i].join(",")})` }} />{n}</label>
-				))}
-			</div>}
-			<div className="row">
-				<button disabled={!staged || !mv.sat} onClick={() => void apply().catch((e) => onError(String(e), "error"))} title="Paint the shade layer on the satellite image (one undo step), then clear the layer"><Icon name="check-line" /> Apply</button>
-				<button disabled={!staged} onClick={() => void clear().catch((e) => onError(String(e), "error"))} title="Remove all shades from the shade layer. The satellite image does not change."><Icon name="eraser-line" /> Clear</button>
-			</div>
-			<b>Mask</b>
-			<label title="The outline of the top view of the visual LOD: a tree crown gives its full area (for example a forest floor layer)"><input type="radio" checked={!s.geometry} onChange={() => set({ geometry: false })} />Top view outline</label>
-			<label title="The outline of the geometry LOD: the walls of a building without the roof overhang. A model without a geometry LOD uses its top view."><input type="radio" checked={s.geometry} onChange={() => set({ geometry: true })} />Geometry LOD outline</label>
-			{/* The mask layer is the paint color of the Paint tab: a change here changes it there too. */}
-			<div className="split-btn">
-				{mask && <span className="swatch" style={{ background: `rgb(${mask.colors[mv.color].join(",")})` }} />}
-				<select disabled={!mask} value={mask ? mv.color : ""} onChange={(e) => ((mv.color = Number(e.target.value)), redraw())} title="The mask layer to paint. It is the same as the selected layer of the Paint tab.">
-					{!mask && <option value="">No mask</option>}
-					{mask?.names.map((n, i) => <option key={i} value={i}>{n}</option>)}
-				</select>
-				<button disabled={!ids.length || !mask || !terrain} onClick={() => run("mask")} title={mask ? `Paint the outline of the selected objects in the mask layer. One undo step (${keyText("edit.undo")}).` : "Open a mask first"}><Icon name="footprint-line" /> Imprint on mask</button>
-			</div>
-			<b>Heightmap</b>
-			<div className="muted">The ground goes to the level of each object, and is flat under its outline plus Grow. The selected objects and the objects in their outlines do not move.</div>
-			<label className="field-row" title="The distance around the flat ground where the change falls smoothly to 0">Feather m {num(s.feather, (v) => set({ feather: Math.max(0, v) }), 1, 0)}</label>
-			<button disabled={!ids.length || !terrain || !hb} onClick={() => void flatten()} title={`Put the ground at the zero height of each selected object (z = 0 in Terrain Builder), so that it stands correctly. Other objects around it move with the ground when 'Objects follow the terrain' (Terrain tab) is on. One undo step (${keyText("edit.undo")}).`}><Icon name="landscape-line" /> Flatten the ground</button>
+			<Fold id="imprint.sat" label="Satellite image" open>
+				<label title="The texture colors of the top faces of each model"><input type="radio" checked={s.textured} onChange={() => set({ textured: true })} />Texture colors</label>
+				<label title="One color for each model: the mean color of its top view. Less noise at the size of a satellite pixel."><input type="radio" checked={!s.textured} onChange={() => set({ textured: false })} />Mean color</label>
+				<label className="field-row" title="The opacity of the color, in percent">Strength % {num(s.strength, (v) => set({ strength: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
+				<label className="field-row" title="Make the color darker, in percent (0: the color of the texture)">Darken % {num(s.darken, (v) => set({ darken: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
+				<button disabled={noSat} onClick={() => run("sat")} title={mv.sat ? `Paint the top view of the selected objects on the satellite image. One undo step (${keyText("edit.undo")}).` : "Open a satellite image first"}><Icon name="footprint-line" /> Imprint on satellite image</button>
+			</Fold>
+			<Fold id="imprint.shade" label="Shade layer">
+				<div className="muted">A staging layer: a dark halo under and around the objects. The views show it on the satellite image, but it is not in the image until you click Apply. Objects in the layer: {staged.toLocaleString()}.</div>
+				<label className="field-row" title="Objects lower than this (the model height times the scale) get no shade. For example, bushes and small rocks.">Min height m {num(s.minHeight, (v) => set({ minHeight: Math.max(0, v) }), 0.5, 0)}</label>
+				<label className="field-row" title="The darkness under the object, in percent">Darkness % {num(s.darkness, (v) => set({ darkness: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
+				<label className="field-row" title="The distance of the halo around the outline, in meters, for a model of height 0">Reach m {num(s.reach, (v) => set({ reach: Math.max(0, v) }), 0.25, 0)}</label>
+				<label className="field-row" title="The reach grows by this distance for each meter of the model height. For example 0.1: a 20 m tree gets 2 m more reach.">Reach per m height {num(s.perMeter, (v) => set({ perMeter: Math.max(0, v) }), 0.05, 0)}</label>
+				<button disabled={noSat} onClick={() => run("shade")} title={mv.sat ? "Add the shade of the selected objects to the shade layer. More imprints add up." : "Open a satellite image first"}><Icon name="contrast-drop-2-line" /> Imprint shade</button>
+				<label className="field-row" title="The blur of the full shade layer, in meters. The shades of near objects become one soft area.">Blur m {num(s.blur, (v) => set({ blur: Math.max(0, v) }), 0.5, 0)}</label>
+				<label className="field-row" title="The opacity of the shade layer, in percent">Opacity % {num(s.opacity, (v) => set({ opacity: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
+				{mask && <div className="muted">Exclude: the shade does not go on these mask layers (for example roads, concrete, and water).</div>}
+				{mask && <div className="model-scroll">
+					{mask.names.map((n, i) => (
+						<label key={i} className="row" title="The shade does not go on this mask layer"><input type="checkbox" checked={s.exclude.includes(i)} onChange={() => toggle(i)} /><span className="swatch" style={{ background: `rgb(${mask.colors[i].join(",")})` }} />{n}</label>
+					))}
+				</div>}
+				<div className="row">
+					<button disabled={!staged || !mv.sat} onClick={() => void apply().catch((e) => onError(String(e), "error"))} title="Paint the shade layer on the satellite image (one undo step), then clear the layer"><Icon name="check-line" /> Apply</button>
+					<button disabled={!staged} onClick={() => void clear().catch((e) => onError(String(e), "error"))} title="Remove all shades from the shade layer. The satellite image does not change."><Icon name="eraser-line" /> Clear</button>
+				</div>
+			</Fold>
+			<Fold id="imprint.mask" label="Mask">
+				<label title="The outline of the top view of the visual LOD: a tree crown gives its full area (for example a forest floor layer)"><input type="radio" checked={!s.geometry} onChange={() => set({ geometry: false })} />Top view outline</label>
+				<label title="The outline of the geometry LOD: the walls of a building without the roof overhang. A model without a geometry LOD uses its top view."><input type="radio" checked={s.geometry} onChange={() => set({ geometry: true })} />Geometry LOD outline</label>
+				{/* The mask layer is the paint color of the Paint tab: a change here changes it there too. */}
+				<div className="split-btn">
+					{mask && <span className="swatch" style={{ background: `rgb(${mask.colors[mv.color].join(",")})` }} />}
+					<select disabled={!mask} value={mask ? mv.color : ""} onChange={(e) => ((mv.color = Number(e.target.value)), redraw())} title="The mask layer to paint. It is the same as the selected layer of the Paint tab.">
+						{!mask && <option value="">No mask</option>}
+						{mask?.names.map((n, i) => <option key={i} value={i}>{n}</option>)}
+					</select>
+					<button disabled={!ids.length || !mask || !terrain} onClick={() => run("mask")} title={mask ? `Paint the outline of the selected objects in the mask layer. One undo step (${keyText("edit.undo")}).` : "Open a mask first"}><Icon name="footprint-line" /> Imprint on mask</button>
+				</div>
+			</Fold>
+			<Fold id="imprint.ground" label="Heightmap">
+				<div className="muted">The ground goes to the level of each object, and is flat under its outline plus Grow. The selected objects and the objects in their outlines do not move.</div>
+				<label className="field-row" title="The distance around the flat ground where the change falls smoothly to 0">Feather m {num(s.feather, (v) => set({ feather: Math.max(0, v) }), 1, 0)}</label>
+				<button disabled={!ids.length || !terrain || !hb} onClick={() => void flatten()} title={`Put the ground at the zero height of each selected object (z = 0 in Terrain Builder), so that it stands correctly. Other objects around it move with the ground when 'Objects follow the terrain' (Terrain tab) is on. One undo step (${keyText("edit.undo")}).`}><Icon name="landscape-line" /> Flatten the ground</button>
+			</Fold>
 		</>
 	);
 }

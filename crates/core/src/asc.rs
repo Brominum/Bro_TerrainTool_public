@@ -37,7 +37,8 @@ pub fn parse(text: &str) -> Result<Asc, String> {
 	if ncols < 2 || nrows < 2 {
 		return Err("ASC: the header has no ncols and nrows".into());
 	}
-	let mut data = Vec::with_capacity(ncols * nrows);
+	// A value has 2 bytes or more: a bad header gives an error, not a memory request that stops the program.
+	let mut data = Vec::with_capacity(ncols.saturating_mul(nrows).min(text.len()));
 	for (r, l) in lines.take(nrows).enumerate() {
 		let before = data.len();
 		for v in l.split_whitespace() {
@@ -47,7 +48,7 @@ pub fn parse(text: &str) -> Result<Asc, String> {
 			return Err(format!("ASC: row {r} has {} values, expected {ncols}", data.len() - before));
 		}
 	}
-	if data.len() != ncols * nrows {
+	if data.len() != ncols.saturating_mul(nrows) {
 		return Err(format!("ASC: expected {nrows} rows"));
 	}
 	Ok(Asc {

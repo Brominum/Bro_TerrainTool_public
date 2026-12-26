@@ -1,10 +1,12 @@
 // Height brush in the 3D view. The heights stay in the Rust core; the view gets the changed cells after each request.
-// Left mouse paints. Ctrl+click picks the height of flatten, or the two points of the plane. A stamp is one click.
+// Left mouse paints. Shift: smooth, with any brush. Ctrl: raise lowers, and lower raises. Ctrl+click picks the height of flatten, or the two
+// points of the plane. A stamp is one click.
 // A stroke is one undo step of the editor. With "objects follow", the objects in the changed area keep their height above the terrain.
 // Blend: the brush blends the terrain to a reference heightmap. In place mode, the left mouse moves, turns, and scales the reference.
 import * as THREE from "three";
-import { heightBlend, heightEndStroke, heightPaint, heightPick, heightReferenceLoad, heightReferenceOffset, heightRegion, heightStamp, heightUndo, type HeightTool, type Rect, type RefPlace, type ReferenceInfo } from "./data";
+import { heightBlend, heightEndStroke, heightPaint, heightPick, heightReferenceLoad, heightReferenceOffset, heightRegion, heightStamp, heightUndo, type HeightTool, type Rect, type RefPlace, type ReferenceInfo, type Terrain } from "./data";
 import type { Editor } from "./editor";
+import type { ObjectStore } from "./store";
 import { RefGhost } from "./refghost";
 import type { Change } from "./store";
 import type { Cursor, Viewer } from "./viewer";
@@ -27,11 +29,44 @@ function sample(h: Float32Array, ncols: number, nrows: number, cell: number, x: 
 	return (v(x0, y0) * (1 - ax) + v(x0 + 1, y0) * ax) * (1 - ay) + (v(x0, y0 + 1) * (1 - ax) + v(x0 + 1, y0 + 1) * ax) * ay;
 }
 
+// Move an object up by `d` meters.
+function lift(st: ObjectStore, id: number, d: number): Change {
+	const before = st.snapshot(id)!;
+	const after = { ...before, t: before.t.slice() };
+	after.t[10] += d;
+	// A raw line of a relative text import stays correct (the height above the terrain does not change). An absolute one does not.
+	if (st.layers[before.layer]?.textMode !== "relative") after.raw = undefined;
+	return { id, before, after };
+}
+
+// A new heightmap replaces the old one: the changes that keep the height of each object above the ground. An object outside one of the two
+// heightmaps has no ground there and stays at its height.
+export function groundChanges(st: ObjectStore, old: Terrain, now: Terrain): Change[] {
+	const on = (t: Terrain, x: number, y: number) => x >= 0 && y >= 0 && x <= t.ncols * t.cell && y <= t.nrows * t.cell;
+	const h = (t: Terrain, x: number, y: number) => sample(t.heights, t.ncols, t.nrows, t.cell, x, y);
+	const out: Change[] = [];
+	for (const id of st.ids()) {
+		const [x, y] = [st.t[id * 12 + 9], st.t[id * 12 + 11]];
+		const d = on(old, x, y) && on(now, x, y) ? h(now, x, y) - h(old, x, y) : 0;
+		if (Math.abs(d) >= 1e-4) out.push(lift(st, id, d));
+	}
+	return out;
+}
+
 export class HeightBrush {
 	tool: TerrainTool | null = null;
 	// Radius in meters. Strength: meters for each dab (raise, lower, noise) or 0 to 1 (smooth, flatten, plane).
 	radius = 40;
-	strength = 0.5;
+	// Each brush keeps its own strength, because the meters of raise are not the part (0 to 1) of smooth.
+	strengths: Partial<Record<TerrainTool, number>> = {};
+	// The brush of `strength`: the active brush, else the last one.
+	private last: TerrainTool = "raise";
+	get strength(): number {
+		return this.strengths[this.last] ?? 0.5;
+	}
+	set strength(v: number) {
+		this.strengths[this.last] = v;
+	}
 	hardness = 0.3;
 	// Height of flatten. Size of the noise in meters.
 	flatten = 0;
@@ -74,13 +109,9 @@ export class HeightBrush {
 
 	setTool(t: TerrainTool | null) {
 		this.tool = t;
+		if (t) this.last = t;
+		// The editor keeps its selection and the model that it places, for the way back.
 		this.ed.enabled = t === null;
-		if (t) {
-			this.ed.startPlace(null);
-			// The gizmo of a selection would take the clicks of the brush.
-			this.ed.select([]);
-		}
-		this.plane = [];
 		this.ghost.group.visible = t === "blend" && !!this.ref;
 		this.canvas.style.cursor = "";
 		// A project keeps the reference path: load it again when the core does not have it.
@@ -196,6 +227,11 @@ export class HeightBrush {
 		return this.open > 0;
 	}
 
+	// Resolves when all strokes and jobs that are queued now are done.
+	idle(): Promise<unknown> {
+		return this.strokes.then(() => this.queue);
+	}
+
 	private job<T>(f: () => Promise<T>): Promise<T> {
 		const p = this.queue.then(f);
 		this.queue = p.catch((e) => this.onError?.(String(e), "error"));
@@ -238,7 +274,7 @@ export class HeightBrush {
 			});
 			return;
 		}
-		if (this.tool === "plane" && this.plane.length < 6) {
+		if (this.tool === "plane" && this.plane.length < 6 && !e.shiftKey) {
 			this.onError?.("Ctrl+click two points to set the plane first.", "warning");
 			return;
 		}
@@ -255,8 +291,8 @@ export class HeightBrush {
 			});
 			return;
 		}
-		const tool = this.tool;
-		const [rad, hard, str] = [this.radius, this.hardness, this.strength];
+		const tool = e.shiftKey ? "smooth" : e.ctrlKey && this.tool === "raise" ? "lower" : e.ctrlKey && this.tool === "lower" ? "raise" : this.tool;
+		const [rad, hard, str] = [this.radius, this.hardness, tool === "smooth" ? (this.strengths.smooth ?? 0.5) : this.strength];
 		const value = tool === "flatten" ? this.flatten : this.noiseSize;
 		const plane = this.plane.length === 6 ? [...this.plane] : [0, 0, 0, 0, 0, 0];
 		const seed = (Math.random() * 2 ** 32) >>> 0;
@@ -361,12 +397,7 @@ export class HeightBrush {
 				if (x < x0 - t.cell || x > x1 + t.cell || y < y0 - t.cell || y > y1 + t.cell) continue;
 				const d = sample(t.heights, t.ncols, t.nrows, t.cell, x, y) - sample(old, w, h, t.cell, x - c0 * t.cell, y - (t.nrows - r1) * t.cell);
 				if (Math.abs(d) < 1e-4 || stay?.(id, x, y)) continue;
-				const before = st.snapshot(id)!;
-				const after = { ...before, t: before.t.slice() };
-				after.t[10] += d;
-				// A raw line of a relative text import stays correct (the height above the terrain does not change). An absolute one does not.
-				if (st.layers[before.layer]?.textMode !== "relative") after.raw = undefined;
-				changes.push({ id, before, after });
+				changes.push(lift(st, id, d));
 			}
 			st.apply(changes, true);
 		}

@@ -192,10 +192,30 @@ pub(crate) fn layers_cfg_write(path: String, layers: Vec<layers_cfg::NewLayer>) 
 	write_atomic(Path::new(&path), layers_cfg::write(&layers)?.as_bytes())
 }
 
-/// The vanilla ground materials in the model folders, for a new layers.cfg (see Db::vanilla_layer_materials).
+/// The ground textures in the model folders, for the mask layers (see Db::ground_textures).
 #[tauri::command(async)]
-pub(crate) fn vanilla_layer_materials(models: State<'_, Models>) -> Vec<String> {
-	models.0.lock().unwrap_or_else(PoisonError::into_inner).vanilla_layer_materials()
+pub(crate) fn ground_textures(models: State<'_, Models>) -> Vec<objdb::GroundTexture> {
+	models.0.lock().unwrap_or_else(PoisonError::into_inner).ground_textures()
+}
+
+/// Give the open mask the palette of the open layers.cfg (see Mask::set_palette). `map`: the new index of each old index, or null.
+#[tauri::command]
+pub(crate) async fn mask_set_palette(map: Vec<Option<u8>>, input: State<'_, MaskInput>, state: State<'_, MaskState>) -> Result<MaskInfo, String> {
+	let (i, m) = (input.0.clone(), state.0.clone());
+	tauri::async_runtime::spawn_blocking(move || {
+		let mut i = i.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut m = m.lock().unwrap_or_else(PoisonError::into_inner);
+		let m = m.as_mut().ok_or("no mask is open")?;
+		let cfg = i.1.as_ref().ok_or("no layers.cfg is open")?;
+		m.set_palette(&map, cfg.palette.iter().map(|p| p.0).collect())?;
+		let info = mask_info(m, cfg, 0);
+		// The source mask image has the old colors: it comes from the mask when a tool needs it (see `mask_source`).
+		i.0 = None;
+		i.2 = true;
+		Ok(info)
+	})
+	.await
+	.map_err(|e| e.to_string())?
 }
 
 /// True when the open mask has changes (undo steps). `mask_build` replaces them.
@@ -250,6 +270,9 @@ pub(crate) struct LayerDetail {
 	water: Option<[f64; 3]>,
 	/// The clutter of each layer (CfgSurfaces in the map config.cpp), none without a config.cpp.
 	clutter: Option<terrain_core::clutter::LayerClutter>,
+	/// The `_co` texture of each layer as the game finds it (game path). It is different from `co` for a layer whose texture is a copy that
+	/// is not saved yet.
+	target: Vec<String>,
 	/// The name and the RVMAT (game path) of each layer, in the order of `co`.
 	names: Vec<String>,
 	materials: Vec<String>,
@@ -272,16 +295,24 @@ pub(crate) fn vanilla_configs(db: &objdb::Db) -> Arc<Vec<clutter::Vanilla>> {
 }
 
 /// The ground detail textures of layers.cfg for the 3D view. The layer RVMAT files are found in the model folders.
-/// `config`: the text of the map config.cpp to use (the Config tab before a save). Without it, the tool reads config.cpp from the disk.
+/// `config`, `text`: the text of the map config.cpp and of layers.cfg to use (the Config tab before a save). Without them, the tool reads
+/// the files from the disk. `copies`: the RVMAT files that the next save makes (game path in lower case), and the `_co` texture that each
+/// one gets a copy of.
 #[tauri::command]
-pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, models: State<'_, Models>) -> Result<LayerDetail, String> {
-	let cfg = layers_cfg::parse(&std::fs::read_to_string(&layers_cfg).map_err(|e| format!("{layers_cfg}: {e}"))?).map_err(|e| format!("{layers_cfg}: {e}"))?;
+pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, text: Option<String>, copies: Option<HashMap<String, String>>, models: State<'_, Models>) -> Result<LayerDetail, String> {
+	let text_of = |p: &str| std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{p}: {e}"));
+	let cfg = layers_cfg::parse(&text.map_or_else(|| text_of(&layers_cfg), Ok)?).map_err(|e| format!("{layers_cfg}: {e}"))?;
+	let copies = copies.unwrap_or_default();
+	let copy = |m: &str| copies.get(&m.trim_start_matches('\\').to_ascii_lowercase());
 	let db = models.0.lock().unwrap_or_else(PoisonError::into_inner);
 	let mut missing = Vec::new();
 	let mats: Vec<Option<rvmat::LayerMat>> = cfg
 		.layers
 		.iter()
 		.map(|l| {
+			if copy(&l.material).is_some() {
+				return None;
+			}
 			let r = db
 				.file(&l.material)
 				.ok_or("not in the model folders".to_string())
@@ -290,7 +321,8 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, mod
 			r.map_err(|e| missing.push(format!("{}: {} ({e})", l.name, l.material))).ok()
 		})
 		.collect();
-	let first = mats.first().cloned().flatten();
+	// The first layer whose RVMAT is on the disk. A map with only new layers gets the values of a new RVMAT (see ground.ts).
+	let first = if copies.is_empty() { mats.first().cloned().flatten() } else { mats.iter().flatten().next().cloned() };
 	// The map config.cpp is in the folder of layers.cfg or in a parent folder (bro_laguna: data\Layers.cfg and config.cpp).
 	let text = config.or_else(|| Path::new(&layers_cfg).ancestors().skip(1).take(3).map(|d| d.join("config.cpp")).find(|p| p.is_file()).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()));
 	let root = text.as_deref().and_then(|t| terrain_core::cfg::parse(t).ok());
@@ -300,24 +332,23 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, mod
 	let num = |k: &str| root.as_ref().and_then(|c| c.class("CfgWorlds")).and_then(|w| w.classes().filter_map(|w| w.nums(k).and_then(|n| n.first().copied())).filter(|n| n.is_finite()).last());
 	let blend = [num("terrainBlendMaxDarkenCoef").unwrap_or(0.35), num("terrainBlendMaxBrightenCoef").unwrap_or(0.35)];
 	let water = world("waterTexture").and_then(|t| rvmat::proc_color(&t));
-	let co: Vec<String> = mats.iter().map(|m| m.as_ref().map_or(String::new(), |m| m.co.clone())).collect();
+	let co: Vec<String> = mats.iter().zip(&cfg.layers).map(|(m, l)| m.as_ref().map(|m| m.co.clone()).or_else(|| copy(&l.material).cloned()).unwrap_or_default()).collect();
+	let target: Vec<String> = co.iter().zip(&cfg.layers).map(|(c, l)| if copy(&l.material).is_some() { format!("{}_co.paa", l.material.trim_end_matches(".rvmat")) } else { c.clone() }).collect();
 	// A surface matches the _co texture or the RVMAT file name of a layer.
-	let files: Vec<Vec<String>> = co.iter().zip(&cfg.layers).map(|(c, l)| vec![c.clone(), l.material.clone()]).collect();
+	let files: Vec<Vec<String>> = target.iter().zip(&cfg.layers).map(|(c, l)| vec![c.clone(), l.material.clone()]).collect();
 	if root.is_none() {
 		if let Some(Err(e)) = text.as_deref().map(terrain_core::cfg::parse) {
 			missing.push(format!("clutter: config.cpp ({e})"));
 		}
 	}
-	let (mut layers, grid) = root.as_ref().map_or_else(|| (vec![None; files.len()], None), |r| clutter::layer_surfaces(r, &files));
+	let v = vanilla_configs(&db);
+	let (mut layers, grid) = root.as_ref().map_or_else(|| (vec![None; files.len()], None), |r| clutter::layer_surfaces(r, &files, &v));
 	// A layer that has no surface in the map config (or no map config), with a vanilla ground texture (a3\map_*): the clutter of the
 	// vanilla map configs.
 	let vanilla = |f: &Vec<String>| f.iter().any(|p| clutter::vanilla_folder(p).is_some());
-	if layers.iter().zip(&files).any(|(l, f)| l.is_none() && vanilla(f)) {
-		let v = vanilla_configs(&db);
-		for (l, f) in layers.iter_mut().zip(&files) {
-			if l.is_none() && vanilla(f) {
-				*l = clutter::vanilla_clutter(&v, f);
-			}
+	for (l, f) in layers.iter_mut().zip(&files) {
+		if l.is_none() && vanilla(f) {
+			*l = clutter::vanilla_clutter(&v, f);
 		}
 	}
 	let clutter = (root.is_some() || layers.iter().any(Option::is_some)).then(|| clutter::LayerClutter { layers: layers.into_iter().map(Option::unwrap_or_default).collect(), grid });
@@ -327,11 +358,12 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, mod
 		water,
 		clutter,
 		co,
+		target,
 		names: cfg.layers.iter().map(|l| l.name.clone()).collect(),
 		materials: cfg.layers.iter().map(|l| l.material.clone()).collect(),
 		palette: cfg.palette.iter().map(|p| p.1).collect(),
 		diffuse: first.as_ref().map_or(1.0, |m| m.diffuse),
-		repeat: first.as_ref().map_or(5.0, |m| m.repeat),
+		repeat: first.as_ref().map_or(if copies.is_empty() { 5.0 } else { 10.0 }, |m| m.repeat),
 		missing,
 	})
 }

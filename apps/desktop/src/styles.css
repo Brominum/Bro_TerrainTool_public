@@ -67,7 +67,19 @@ html, body, #root {
 .status .help {
 	white-space: nowrap;
 	overflow: hidden;
-	text-overflow: ellipsis;
+}
+.hint {
+	margin-right: 14px;
+}
+.hint kbd {
+	margin-right: 5px;
+	padding: 0 5px;
+	border: 1px solid var(--border);
+	border-radius: 3px;
+	background: var(--raised);
+	color: var(--text);
+	font: inherit;
+	font-size: 12px;
 }
 button {
 	background: var(--raised);
@@ -262,9 +274,6 @@ button.on {
 	display: flex;
 	flex-direction: column;
 	gap: 4px;
-	margin-top: 8px;
-	padding-top: 8px;
-	border-top: 1px solid var(--border);
 }
 .fill .field-row {
 	display: flex;
@@ -277,6 +286,85 @@ button.on {
 }
 .fill .row button {
 	padding: 2px 6px;
+}
+.field-row.slide {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+}
+.field-row.slide > span {
+	width: 108px;
+	flex: none;
+}
+.field-row.slide input[type="range"] {
+	flex: 1;
+	min-width: 0;
+}
+.fold > summary {
+	cursor: pointer;
+	padding: 4px 0;
+	font-weight: 600;
+	user-select: none;
+}
+.fill select {
+	flex: 1;
+	min-width: 0;
+}
+/* The weight and the scale of a recipe model are short numbers. */
+.fill .fill-model input[type="number"] {
+	width: 44px;
+}
+.fill-head > span:nth-child(2), .fill-head > span:nth-child(3) {
+	width: 57px;
+}
+.fill-head > span:last-child {
+	width: 21px;
+}
+.fold-body, .fill-foot {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.fold-body {
+	padding: 2px 0 6px;
+}
+.fold {
+	border-top: 1px solid var(--border);
+}
+/* The numbers and the actions of a tool stay in view below its settings. */
+.panel .foot {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	position: sticky;
+	bottom: -8px;
+	margin: auto -8px -8px;
+	padding: 8px;
+	background: var(--bg);
+	border-top: 1px solid var(--border);
+}
+.panel .blend-layers input[type="number"] {
+	width: 48px;
+}
+.mask-list kbd {
+	color: var(--muted);
+	font: inherit;
+	font-size: 11px;
+}
+.mask-list .row.active kbd {
+	color: inherit;
+}
+.fold > summary:hover {
+	color: var(--accent);
+}
+/* The preview and Place stay in view below the long list of settings. */
+.fill-foot {
+	position: sticky;
+	bottom: -8px;
+	margin: 0 -8px -8px;
+	padding: 8px;
+	background: var(--bg);
+	border-top: 1px solid var(--border);
 }
 .layers .fill-row {
 	padding-left: 44px;
@@ -638,7 +726,8 @@ button i {
 	display: flex;
 	justify-content: center;
 	align-items: flex-start;
-	padding: 24px 16px;
+	/* Below the message bar. */
+	padding: 44px 16px 24px;
 	box-sizing: border-box;
 }
 .export-page .dialog {
@@ -680,7 +769,8 @@ button i {
 	flex-wrap: wrap;
 	row-gap: 4px;
 	overflow-x: auto;
-	min-height: 78px;
+	/* The same height in all tabs, so that the view does not move when the tab changes. */
+	min-height: 80px;
 }
 .ribbon .error {
 	align-self: center;
@@ -747,8 +837,10 @@ button.rb.on {
 .rstack input[type="number"], .rstack input.short {
 	width: 48px;
 }
-.rstack select {
+.ribbon .rstack select {
 	max-width: 110px;
+	height: 22px;
+	padding-block: 0;
 }
 button.sb {
 	display: flex;
@@ -1116,7 +1208,7 @@ input, textarea, select, .selectable, .report {
 }
 /* Compact steps of the ribbon (see Ribbon in ui.tsx). Each step adds to the steps before it. */
 .ribbon.fit1 {
-	padding: 3px 2px 2px;
+	padding: 4px 2px 2px;
 }
 .ribbon.fit1 .rgroup {
 	padding: 0 3px;
@@ -1145,6 +1237,9 @@ input, textarea, select, .selectable, .report {
 .ribbon.fit3 .rstack > button.sb {
 	align-self: flex-start;
 }
+.ribbon.fit4 {
+	min-height: 60px;
+}
 .ribbon.fit4 .rcap {
 	display: none;
 }
@@ -1165,6 +1260,21 @@ input, textarea, select, .selectable, .report {
 }
 .warn-text {
 	color: var(--warn);
+}
+.dialog.new-folder {
+	width: min(620px, calc(100vw - 32px));
+	max-height: calc(100vh - 48px);
+	overflow: auto;
+}
+.new-folder pre {
+	tab-size: 4;
+	max-height: 260px;
+	overflow: auto;
+	margin: 0;
+}
+.new-folder .field-row input:not([type="number"]), .new-folder .field-row select {
+	flex: 0 1 380px;
+	min-width: 0;
 }
 .dialog.config-diff {
 	width: min(1100px, calc(100vw - 32px));
@@ -1210,10 +1320,97 @@ input, textarea, select, .selectable, .report {
 .side.props .selectable, .side.props .muted, .side.props div {
 	overflow-wrap: anywhere;
 }
+/* Ground page: the layer list, the texture of the layer, and the gallery of the ground textures. */
+.ground-list li {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.ground-list li.active .muted {
+	color: #fff;
+}
+.ground-list .name {
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.thumb {
+	flex: none;
+	border-radius: 4px;
+	object-fit: cover;
+	background: var(--input);
+}
+.thumb.none {
+	width: 28px;
+	height: 28px;
+	border: 1px dashed var(--border);
+}
+.ground-texture {
+	align-items: flex-start;
+}
+.gallery {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+	gap: 4px;
+	max-height: 340px;
+	overflow: auto;
+	flex: none;
+}
+.gallery button {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 2px;
+	padding: 3px;
+	min-width: 0;
+}
+.gallery button.on {
+	outline: 2px solid var(--accent);
+}
+.gallery span {
+	width: 100%;
+	font-size: 11px;
+	line-height: 1.2;
+	text-align: center;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.patch {
+	width: 100%;
+	height: 190px;
+	flex: none;
+	border-radius: 4px;
+	background: #3a4048;
+	cursor: grab;
+	touch-action: none;
+}
+.panel .clutter-row {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+}
+/* The clutter pictures are dark: a light ground makes the thin blades visible. */
+.clutter-row .thumb, .gallery .model {
+	background: #7d8894;
+}
+.clutter-item {
+	flex: 1 1 0;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
 .panel .clutter-row select {
 	flex: 1 1 0;
 	width: 0;
 	text-overflow: ellipsis;
+}
+.panel .clutter-row input[type="range"] {
+	flex: 1 1 0;
+	width: 0;
+	min-width: 0;
+	margin: 0;
 }
 .panel .clutter-row input[type="number"] {
 	width: 64px;

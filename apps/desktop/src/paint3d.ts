@@ -2,7 +2,6 @@
 // the brushes and the flood fill. The polygon and the lasso are drawn on the terrain (see area.ts).
 import * as THREE from "three";
 import { AreaDraw } from "./area";
-import { actionFor } from "./keys";
 import type { MaskView } from "./maskview";
 import type { Viewer } from "./viewer";
 
@@ -24,10 +23,6 @@ export class Paint3D {
 		canvas.addEventListener("pointerdown", (e) => this.down(e));
 		canvas.addEventListener("pointermove", (e) => this.move(e));
 		window.addEventListener("pointerup", () => this.up());
-		canvas.addEventListener("keydown", (e) => {
-			const id = this.enabled && actionFor(e, ["paint"]);
-			if (id) this.mv.resize(id === "paint.larger");
-		});
 		new AreaDraw(viewer, canvas, 0x40e0ff, () => (this.enabled ? mv.areaTool() : null), (pts) => {
 			const t = this.viewer.terrain;
 			const z = this.mv.size();
@@ -50,12 +45,24 @@ export class Paint3D {
 
 	// Image pixel (row 0 is the north row) of the terrain under the mouse.
 	private image(e: PointerEvent): number[] | null {
-		const t = this.viewer.terrain;
-		const z = this.mv.size();
 		const r = this.canvas.getBoundingClientRect();
 		const c = this.viewer.pick(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1));
-		if (!c || !t || !z) return null;
+		return c && this.pixel(c);
+	}
+
+	// Image pixel of a point on the terrain (local meters).
+	private pixel(c: { x: number; y: number }): number[] | null {
+		const t = this.viewer.terrain;
+		const z = this.mv.size();
+		if (!t || !z) return null;
 		return [(c.x / (t.ncols * t.cell)) * z.width, ((t.nrows * t.cell - c.y) / (t.nrows * t.cell)) * z.height];
+	}
+
+	// Pick the mask layer or the color under the mouse (see MaskView.pick).
+	pick() {
+		const c = this.viewer.lastCursor;
+		const p = c && this.pixel(c);
+		if (p) this.mv.pick(p);
 	}
 
 	private updateRing() {

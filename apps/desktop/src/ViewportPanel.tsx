@@ -44,7 +44,7 @@ export function ViewportGroups({ env, setEnv, terrain, viewer, redraw, drawDist,
 			<Group label="Ground">
 				<Stack>
 					{([["sat", "image-line", "Satellite", "The satellite image (or the height colors without one)"], ["mask", "stack-line", "Mask", "The mask colors"], ["both", "contrast-drop-2-line", "Both", "The mask over the satellite image, with the mask overlay opacity of the Paint tab"]] as const).map(([k, icon, label, help]) => (
-						<SBtn key={k} icon={icon} label={label} on={ground === k} disabled={!groundOn || (k !== "sat" && !hasMask)} onClick={() => setGround(k)} title={k === "sat" || hasMask ? help : "Open a mask first"} />
+						<SBtn key={k} icon={icon} label={label} on={ground === k} disabled={!groundOn || (k !== "sat" && !hasMask)} onClick={() => setGround(k)} title={k === "sat" || hasMask ? `${help}. ${keyText("view.ground")} changes to the next one.` : "Open a mask first"} />
 					))}
 				</Stack>
 			</Group>

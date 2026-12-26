@@ -1,6 +1,6 @@
 // Import of an Eden mission (mission.sqm, see mission.rs in the core): the pure parts.
 import type { MissionHide, MissionObject } from "./data";
-import { stem, type Catalog } from "./modeltree";
+import { keyFinder, stem, type Catalog } from "./modeltree";
 import { tbAxes } from "./transform";
 
 // The categories of the Hide Terrain Objects module: the bit of the `#filter` attribute and the `map` types of the models
@@ -32,11 +32,55 @@ export function inHide(h: MissionHide, x: number, y: number): boolean {
 // gives the model center (getPosWorld), the same position as the store, thus no model offset is necessary.
 export const missionTransform = (o: MissionObject) => Float32Array.from([...tbAxes(o.yaw, o.pitch, o.roll, o.scale), ...o.pos]);
 
-// The model key of each class name (lower case), from the catalogs. The first catalog with the class gives the model.
+// The models of the vanilla base classes (House_F and so on) that are not a real object.
+const NO_MODEL = new Set(["empty", "placeholder"]);
+
+// The model game path of each class name (lower case), from the catalogs. The first catalog with the class gives the model. A class
+// without a model in its catalog (a mod class) gets the model of its base class, which can be in a different catalog.
 export function classModels(catalogs: Catalog[]): Map<string, string> {
 	const out = new Map<string, string>();
-	for (const c of catalogs) for (const [cls, , , , model] of c.entries) if (model && !out.has(cls.toLowerCase())) out.set(cls.toLowerCase(), stem(model));
+	const bases = new Map<string, string>();
+	const add = (cls: string, model: string) => {
+		const k = cls.toLowerCase();
+		if (model && !out.has(k)) out.set(k, model);
+	};
+	for (const c of catalogs) {
+		for (const [cls, , , , model] of c.entries) add(cls, model);
+		for (const [cls, model, base] of c.classes ?? []) {
+			add(cls, model);
+			if (!model) bases.set(cls.toLowerCase(), base);
+		}
+	}
+	for (const [cls, base] of bases) {
+		const model = out.get(base);
+		if (model && !NO_MODEL.has(stem(model))) add(cls, model);
+	}
 	return out;
+}
+
+// The model key of a mission class. `byName`: from the class name, not from a config.
+export interface ClassHit {
+	model: string;
+	byName: boolean;
+}
+export type ClassFinder = (cls: string) => ClassHit | null;
+
+// The function that gives the model of a mission class (null: not known). `keys` are the model keys of the model list.
+// 1. The model of the class in a config. It is first: the color variants of an object have one model, thus the names are different.
+// 2. The model with the class name (the names of some models start with "land_").
+// 3. The class name without "Land_": the game uses "Land_" and the model name for the class of a terrain object. When more than one
+//    folder has a file with that name, the result is null: the files can be different models.
+export function classFinder(models: Map<string, string>, keys: string[]): ClassFinder {
+	const keyOf = keyFinder(keys);
+	const byName = new Map<string, string | null>();
+	for (const k of keys) byName.set(stem(k), byName.has(stem(k)) ? null : k);
+	return (cls) => {
+		const k = cls.trim().toLowerCase();
+		const path = models.get(k);
+		if (path) return { model: keyOf(path) ?? stem(path), byName: false };
+		const model = byName.get(byName.has(k) ? k : k.replace(/^land_/, ""));
+		return model ? { model, byName: true } : null;
+	};
 }
 
 // The layer name for the objects of a mission: the mission folder without the map name ("Base.Altis" becomes "Base"), else the file name.

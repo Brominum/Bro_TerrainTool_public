@@ -1,6 +1,7 @@
 // Read the binary results of the Tauri commands. See src-tauri/src/main.rs for the layouts.
 import { invoke } from "@tauri-apps/api/core";
 import type { ClutterItem } from "./clutter";
+import type { GroundTexture } from "./ground";
 
 export interface Terrain {
 	ncols: number;
@@ -68,6 +69,8 @@ async function resultRange(offset: number, len: number): Promise<ArrayBuffer> {
 
 // binarize_x64.exe and the glTF folder for the glTF export of ODOL models (see gltf.rs).
 export const setGltf = (binarize: string, folder: string) => invoke<void>("set_gltf", { binarize, folder });
+// Fails when this binarize cannot export models (for example an old version of the Arma 3 Tools).
+export const checkGltf = () => invoke<void>("check_gltf");
 // binarize_x64.exe of the Arma 3 Tools in Steam, for an empty binarize setting. Empty when it is not there.
 export const defaultBinarize = () => invoke<string>("default_binarize");
 // The work drive root: textures and materials that no model folder has come from their game path on it (see objdb.rs).
@@ -291,12 +294,22 @@ export const maskRemapLayers = (map: number[]) => invoke<Rect | null>("mask_rema
 export const maskCounts = () => invoke<number[]>("mask_counts");
 // Write a new layers.cfg (see layers_cfg::write): the class name, the material (RVMAT game path), and the legend colors of each layer.
 export const layersCfgWrite = (path: string, layers: { name: string; material: string; colors: RGB[] }[]) => invoke<void>("layers_cfg_write", { path, layers });
-// Game paths of the vanilla ground materials (a3\...\gdt_*.rvmat) in the model folders.
-export const vanillaLayerMaterials = () => invoke<string[]>("vanilla_layer_materials");
+// The ground textures in the model folders, for the mask layers (see ground.ts).
+export const groundTextures = () => invoke<GroundTexture[]>("ground_textures");
+// Give the open mask the palette of the open layers.cfg. `map`: the new index of each old index, or null.
+export const maskSetPalette = (map: (number | null)[]) => invoke<MaskInfo>("mask_set_palette", { map });
+// A small picture of a texture (game path), with `size` pixels or more on the longer edge.
+export const textureThumb = async (path: string, size: number) => {
+	const b = await invoke<ArrayBuffer>("texture_thumb", { path, size });
+	const [w, h] = new Uint32Array(b, 0, 2);
+	return new ImageData(new Uint8ClampedArray(b, 8, w * h * 4), w, h);
+};
 export const maskBuild = () => invoke<MaskInfo>("mask_build");
 // Ground detail textures of layers.cfg (see layer_detail in main.rs): the _co texture of each layer, the layer of each palette color.
 // Close the open map in the core (see reset_state in main.rs).
 export const pathsExist = (paths: string[]) => invoke<boolean[]>("paths_exist", { paths });
+// Make a folder (and the folders above it). No error when it is there already.
+export const makeFolder = (path: string) => invoke<void>("make_folder", { path });
 export const dirExists = async (path: string) => (await pathsExist([path]))[0];
 // The count of the undo steps that the core removed from each image (memory limit). See Editor.trimImages.
 // The undo memory limits in MB of the satellite image, the mask, and the heights (Settings tab).
@@ -304,7 +317,9 @@ export const setUndoLimits = (satMb: number, maskMb: number, heightsMb: number) 
 export const undoDropped = () => invoke<{ mask: number | null; sat: number | null; heights: number | null }>("undo_dropped");
 export const resetState = () => invoke<void>("reset_state");
 // config: the text of the map config.cpp (the Config tab before a save). Without it, the core reads config.cpp from the disk.
-export const layerDetail = (layersCfg: string, config?: string) => invoke<{ co: string[]; names: string[]; materials: string[]; palette: number[]; diffuse: number; repeat: number; missing: string[]; mid: string; blend: [number, number]; water: number[] | null; clutter: { layers: ClutterItem[][]; grid: number | null } | null }>("layer_detail", { layersCfg, config });
+// ground: the text of layers.cfg, and the new ground textures that are not saved yet (Config tab, Ground page).
+// `target`: the _co texture of each layer after the save. `co`: the file that has the picture now.
+export const layerDetail = (layersCfg: string, config?: string, ground?: { text: string; copies: Record<string, string> }) => invoke<{ co: string[]; target: string[]; names: string[]; materials: string[]; palette: number[]; diffuse: number; repeat: number; missing: string[]; mid: string; blend: [number, number]; water: number[] | null; clutter: { layers: ClutterItem[][]; grid: number | null } | null }>("layer_detail", { layersCfg, config, text: ground?.text, copies: ground?.copies });
 export const maskRegion = async (level: number, x: number, y: number, w: number, h: number) => new Uint8Array(await invoke<ArrayBuffer>("mask_region", { level, x, y, w, h }));
 // Color -1 is erase (back to the imported mask).
 // Lines through the points. One point paints one dab.
@@ -323,6 +338,8 @@ export interface FillSettings {
 	spacing: number;
 	randomYaw: boolean;
 	scale: [number, number];
+	// The scale of each recipe model: it multiplies the random scale (the core gets `sizes` and `crowns` with it).
+	scales: number[];
 	tilt: boolean;
 	// Largest random lean in degrees. 0 is off.
 	lean: number;
@@ -346,23 +363,47 @@ export interface FillSettings {
 	// Add the size of the new object to the distances (crown radius and the tilt of its top). Sizes: crown radius and height of each recipe model.
 	ownSize: boolean;
 	sizes: number[][];
+	// The distance between two objects comes from their crowns (not from `spacing`): how much the crowns can overlap (0 to 1), and the
+	// mean crown radius and the tier (0 large tree, 1 small tree, 2 bush) of each recipe model. See fillrules.ts.
+	crownSpacing: boolean;
+	overlap: number;
+	crowns: number[];
+	tiers: number[];
+	// For each recipe model, the index of the first model of the same species: they share their patches (see speciesList).
+	species: number[];
+	// Patches: how much each species grows in areas of its own (0 to 1), and the size of the patches. Edge bushes: 2 is three times the
+	// density of the bushes at the edge of the area, across the edge width. Only with crown spacing.
+	patches: number;
+	patchSize: number;
+	edgeBushes: number;
+	edgeWidth: number;
+	// Only the objects in this rectangle (west, south, east, north in local meters), for the live preview.
+	window?: number[];
 }
 
 // Placed objects: 7 values for each object: x, y, yaw, pitch, roll, scale, and the recipe entry.
 export interface FillResult {
 	count: number;
 	truncated: boolean;
+	// Objects of the density that found no free place.
+	missed: number;
 	values: Float32Array;
 	entries: Uint32Array;
 }
 
 // polygon: the fill area in local meters instead of the mask colors.
 export const fillEstimate = (settings: FillSettings, polygon?: number[][]) => invoke<number>("fill_estimate", { settings, polygon });
+// The patches of the recipe models for the scatter brush: see patchShare in fillrules.ts.
+export interface PatchMix {
+	offsets: number[];
+	parts: number[];
+}
+export const fillPatches = (settings: FillSettings) => invoke<PatchMix>("fill_patches", { settings });
 export async function fillRun(settings: FillSettings, limit: number, polygon?: number[][]): Promise<FillResult> {
 	const b = await invoke<ArrayBuffer>("fill_run", { settings, limit, polygon });
 	const d = new DataView(b);
 	const count = d.getUint32(0, true);
-	return { count, truncated: d.getUint32(4, true) === 1, values: new Float32Array(b, 8, count * 7), entries: new Uint32Array(b, 8, count * 7) };
+	return { count, truncated: d.getUint32(4, true) === 1, missed: d.getUint32(8, true), values: new Float32Array(b, 12, count * 7), entries: new Uint32Array(b, 12, count * 7) };
 }
 
 // Satellite painter. The image stays in the Rust core. Region pixels are RGBA, alpha 0 is outside the image.

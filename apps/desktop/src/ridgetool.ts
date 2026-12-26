@@ -1,4 +1,4 @@
-// Ridge tool in the 3D view (Populate tab): the cliff tool (clifftool.ts) with a ridge zone (ridge.ts). A click near a steep ridge
+// Ridge tool in the 3D view (Objects tab): the cliff tool (clifftool.ts) with a ridge zone (ridge.ts). A click near a steep ridge
 // makes a plan for the ridge: rocks along the crest line, and scree on the two sides. The outlines show the crest line in cyan.
 // "Commit" puts the rocks into a new layer "Ridges <n>" (one undo step).
 import type { CliffKind, CliffPlan, RockModel } from "./cliff";

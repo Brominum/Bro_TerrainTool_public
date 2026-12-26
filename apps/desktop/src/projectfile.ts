@@ -6,6 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { pathsExist, resetState, maskOpen, PROJECT_NEW, fileTimes, projectCommit, projectFinish, projectHeights, projectSave, projectSaved, readBytes, writeBytes, type MaskInfo, type Terrain } from "./data";
 import { autosaveOf, dataDir, join, storeFromBytes, storeToBytes, type ProjectFile } from "./project";
 import type { Editor } from "./editor";
+import type { ClassFinder } from "./mission";
 import type { ModelLibrary } from "./models";
 import { savedRoots } from "./ModelPanel";
 import type { SettleTool } from "./settletool";
@@ -22,6 +23,7 @@ import type { ConfigView } from "./configview";
 import type { OutsideTool } from "./outsidetool";
 import { NO_TINT, type Tint } from "./outside";
 import type { AirportDims } from "./airport";
+import { upgradeTools } from "./fillrules";
 import { loadToolStates, toolStates } from "./toolstate";
 import { is } from "./keys";
 import { setting } from "./settings";
@@ -48,7 +50,7 @@ export interface ProjectFileApp {
 	configView: RefObject<ConfigView | null>;
 	outside: RefObject<OutsideTool | null>;
 	coreHeights: RefObject<boolean>;
-	classMap: RefObject<Map<string, string>>;
+	findClass: RefObject<ClassFinder>;
 	modelKeys: RefObject<Set<string>>;
 	scanning: RefObject<boolean>;
 	scanEnd: RefObject<(() => void)[]>;
@@ -79,8 +81,13 @@ export interface ProjectFileApp {
 	goStage: (s: Stage) => void;
 }
 
+// Saves a copy of the open map after an error that stopped the window (see main.tsx). It gives the path of the copy, or null when there is
+// nothing to save. The copy has its own file: the project and its autosave stay as they are, because the map can have the damage of the error.
+export const rescue: { run?: () => Promise<string | null> } = {};
+const rescueOf = (path: string) => `${path.replace(/(\.crash)?(\.autosave)?\.ttproj$/i, "")}.crash.autosave.ttproj`;
+
 export function useProjectFile(app: ProjectFileApp) {
-	const { busy, setBusy, say, fail, note, checkIpc, changes, viewer, editor, maskView, shapeEd, settle, configDoc, configView, outside, coreHeights, classMap, modelKeys, scanning, scanEnd, lastLibrary, triedCfg, triedRoads, terrain, mask, sat, relative, setRelative, ground, setGround, decimals, setDecimals, offMap, setOffMap, projectRoots, setProjectRoots, mapSet, setMapSet, game, setGame, setStepProgress, useTerrain, loadSat, useMask, goStage } = app;
+	const { busy, setBusy, say, fail, note, checkIpc, changes, viewer, editor, maskView, shapeEd, settle, configDoc, configView, outside, coreHeights, findClass, modelKeys, scanning, scanEnd, lastLibrary, triedCfg, triedRoads, terrain, mask, sat, relative, setRelative, ground, setGround, decimals, setDecimals, offMap, setOffMap, projectRoots, setProjectRoots, mapSet, setMapSet, game, setGame, setStepProgress, useTerrain, loadSat, useMask, goStage } = app;
 	// Project file: path, the change count at the last save and autosave, and no save during another save.
 	const projectPath = useRef<string>(null);
 	const [projectName, setProjectName] = useState<string>();
@@ -106,6 +113,7 @@ export function useProjectFile(app: ProjectFileApp) {
 			layers: st.layers,
 			order: st.order,
 			fills: st.fills,
+			missionClasses: st.missionClasses.size ? [...st.missionClasses] : undefined,
 			shapes: st.shapes,
 			shapeGroups: { hidden: [...shapeEd.current!.hidden], locked: [...shapeEd.current!.locked], active: shapeEd.current!.activeGroup },
 			mapFiles: setPaths(mapSet),
@@ -166,7 +174,7 @@ export function useProjectFile(app: ProjectFileApp) {
 	const mayReplace = async (what: string) => changes() === savedAt.current || (await ask(`The new file will replace ${what}. There are changes that are not saved. Continue without saving?`, { title: "Terrain Tool", kind: "warning" }));
 	const mayDiscard = async () =>
 		(changes() === savedAt.current || (await ask("There are changes that are not saved. Continue without saving?", { title: "Terrain Tool", kind: "warning" }))) &&
-		(!configDoc.current?.dirty || (await ask("config.cpp has changes that are not saved (Config tab). Continue without saving them?", { title: "Terrain Tool", kind: "warning" })));
+		(!configDoc.current?.dirty || (await ask("The Config tab has changes that are not saved. Continue without saving them?", { title: "Terrain Tool", kind: "warning" })));
 	// The last opened or saved project files, newest first (kept for the next start). The Settings tab sets how many.
 	const [recent, setRecent] = useState<string[]>(() => {
 		try {
@@ -188,6 +196,8 @@ export function useProjectFile(app: ProjectFileApp) {
 		if (typeof path !== "string") return;
 		setBusy("Opening project");
 		say("");
+		// True when a part of the new project can be open.
+		let started = false;
 		try {
 			const read = async (file: string) => {
 				await projectFinish(dataDir(file));
@@ -200,6 +210,7 @@ export function useProjectFile(app: ProjectFileApp) {
 			if (mapOpen()) return await restart(path);
 			// No save and no autosave into this file before all of it is open.
 			projectPath.current = null;
+			started = true;
 			// An autosave that is newer than the project (for example after a stop of the PC).
 			const auto = autosaveOf(path);
 			const isAuto = /\.autosave\.ttproj$/i.test(path);
@@ -276,7 +287,7 @@ export function useProjectFile(app: ProjectFileApp) {
 			});
 			setBusy("Opening project");
 			// Mission objects of a class that the model list did not have at the save (not an undo step).
-			ed.resolveClasses(classMap.current, modelKeys.current, false);
+			ed.resolveClasses(findClass.current, modelKeys.current, false);
 			step("object grid and models");
 			ed.used = new Map(Object.entries(p.offsets ?? {}).map(([k, v]) => [Number(k), v]));
 			// The models of the new scan can have other offsets than at the save (see Editor.setLibrary).
@@ -303,7 +314,7 @@ export function useProjectFile(app: ProjectFileApp) {
 			ot.tint = { ...NO_TINT, ...os?.tint };
 			ot.changed();
 			// The tool settings of the last save (see toolstate.ts).
-			loadToolStates(set.tools);
+			loadToolStates(upgradeTools(set.tools));
 			// The camera of the last save: the same place and view.
 			if (Array.isArray(set.camera)) viewer.current!.setCameraState(set.camera);
 			setGame(p.gameExport ? settingsOf(p.gameExport) : null);
@@ -318,8 +329,10 @@ export function useProjectFile(app: ProjectFileApp) {
 			note(`Project opened in ${((performance.now() - start) / 1000).toFixed(1)} s: ${store.count.toLocaleString()} objects, ${store.models.length.toLocaleString()} models. ${times.join(", ")}. GPU: ${viewer.current!.gpuName()}${fixed.length ? `. Repaired objects without a layer: ${fixed.map((f) => `${f.count.toLocaleString()} in the new layer ${f.name}`).join(", ")}. Save the project to keep the repair.` : ""}`);
 		} catch (e) {
 			// A part of the new project can be open now. The next save must not write it into the old project, so it asks for a file.
-			projectPath.current = null;
-			setProjectName(undefined);
+			if (started) {
+				projectPath.current = null;
+				setProjectName(undefined);
+			}
 			fail(e);
 		} finally {
 			setBusy("");
@@ -351,6 +364,18 @@ export function useProjectFile(app: ProjectFileApp) {
 			}
 		},
 	};
+	// After each render that is good. There is no cleanup: the window needs the function after the error took the app away.
+	useEffect(() => {
+		rescue.run = async () => {
+			if (!mapOpen() || changes() === savedAt.current) return null;
+			if (busy || saving.current) throw `"${busy || "Saving project"}" was not done, so the map is not complete`;
+			const path = projectPath.current ?? (await save({ defaultPath: "terrain.ttproj", filters: [{ name: "Terrain Tool project", extensions: ["ttproj"] }] }));
+			if (!path) return null;
+			const to = projectPath.current ? rescueOf(path) : path;
+			await writeProject(to);
+			return to;
+		};
+	});
 	useEffect(() => {
 		if (!inTauri) return;
 		const key = (e: KeyboardEvent) => {

@@ -164,6 +164,28 @@ impl Mask {
 		});
 		Mask::new(s, self.colors.clone())
 	}
+	/// Give the mask the palette of a changed layers.cfg. `map`: the new index of each old index (None: the color is not in the new
+	/// palette, and no pixel can have it). The undo steps stay when each index stays, else they go.
+	/// shortcut: a pixel of the imported mask (for erase) with a color that is not in the new palette gets the first color.
+	pub fn set_palette(&mut self, map: &[Option<u8>], colors: Vec<[u8; 3]>) -> Result<(), String> {
+		if map.len() != self.colors.len() || colors.is_empty() || colors.len() > OUTSIDE as usize || map.iter().flatten().any(|&v| v as usize >= colors.len()) {
+			return Err("the new palette does not agree with the palette of the mask".into());
+		}
+		if let Some(i) = self.counts().iter().zip(map).position(|(&n, m)| n > 0 && m.is_none()) {
+			return Err(format!("the mask has pixels with the color {:?}, but the new layers.cfg does not have it", self.colors[i]));
+		}
+		if map.iter().enumerate().any(|(i, m)| *m != Some(i as u8)) {
+			let cols = self.s.cols;
+			self.s = self.s.scaled(self.width, self.height, |tiles, y, out| {
+				for (x, o) in out.iter_mut().enumerate() {
+					let t = &tiles[(y / TILE * cols) as usize + x / TILE as usize];
+					*o = map[t[((y % TILE) * TILE) as usize + x % TILE as usize] as usize].unwrap_or(0);
+				}
+			});
+		}
+		self.colors = colors;
+		Ok(())
+	}
 	pub fn get(&self, x: u32, y: u32) -> u8 {
 		let (t, o) = self.s.index(x, y);
 		self.s.tiles[t][o]
@@ -770,6 +792,20 @@ mod tests {
 		assert!(!big.can_undo());
 		big.polygons(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]], Paint::Erase);
 		assert_eq!((big.get(5, 5), big.get(15, 15)), (0, 2));
+	}
+	#[test]
+	fn a_new_palette_keeps_the_layer_of_each_pixel() {
+		let mut m = mask(700, 600);
+		m.polygons(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]], Paint::Color(1));
+		// Only the colors change: the undo step stays.
+		m.set_palette(&[Some(0), Some(1), Some(2)], vec![[9, 9, 9], [8, 8, 8], [7, 7, 7], [6, 6, 6]]).unwrap();
+		assert!(m.can_undo() && m.colors.len() == 4);
+		// Color 2 has no pixels, so it can go. Color 1 has pixels.
+		assert!(m.set_palette(&[Some(0), None, Some(1), Some(2)], vec![[1, 1, 1]; 3]).is_err());
+		m.set_palette(&[Some(2), Some(0), None, Some(1)], vec![[1, 1, 1], [2, 2, 2], [3, 3, 3]]).unwrap();
+		assert_eq!((m.get(0, 0), m.get(20, 0), m.get(699, 599), m.can_undo()), (0, 2, 0, false));
+		m.polygons(&[vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]], Paint::Erase);
+		assert_eq!(m.get(5, 5), 2);
 	}
 	#[test]
 	fn tile_layers_and_fix_of_a_mask_with_another_size_than_the_tiles() {

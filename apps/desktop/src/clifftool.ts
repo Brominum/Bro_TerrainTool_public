@@ -1,4 +1,4 @@
-// Cliff tool in the 3D view (Populate tab): a click on steep ground makes a cliff plan at that point (see cliff.ts) with the rocks of
+// Cliff tool in the 3D view (Objects tab): a click on steep ground makes a cliff plan at that point (see cliff.ts) with the rocks of
 // the selected rock type, and the outlines show it. The ridge tool (ridgetool.ts) is this tool with a ridge zone. With "Whole map", "Generate" makes the plan for all the steep ground of the map. A change of a setting makes the plan again; "Generate again" uses a new seed.
 // "Commit" changes the map as one undo step: the rocks and the scree stones go into a new layer (a fill entry: the Layers panel can
 // delete it), and the mask (and the satellite image from the mask) are painted under the zone and under the scree. An undo of the
@@ -49,7 +49,6 @@ export class CliffTool {
 		this.ed.enabled = !on;
 		if (on) {
 			this.ed.startPlace(null);
-			this.ed.select([]);
 		} else {
 			this.point = this.result = undefined;
 			this.draw();

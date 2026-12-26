@@ -9,6 +9,9 @@ export interface Catalog {
 	subs: Record<string, string>;
 	// Class name, display name, category key, subcategory key, model game path.
 	entries: string[][];
+	// The classes that the model list does not show (hidden classes, units, vehicles): class name, model game path, and base class (see
+	// catalog.rs). Only the mission import uses them.
+	classes?: string[][];
 	// Model key and kind (tree, bush, rock) from the `map` property of the P3D. Only the vanilla index has it (catalog tool).
 	kinds?: Record<string, string>;
 }
@@ -73,6 +76,17 @@ const readable = (k: string) => {
 	return s ? s[0].toUpperCase() + s.slice(1) : "Other";
 };
 export const stem = (p: string) => p.split(/[\\/]/).pop()!.replace(/\.p3d$/i, "").toLowerCase();
+
+// The model keys for the file names of a recipe or a preset. When a file name is in more than one folder, its keys are game paths, and
+// the file name alone gives any of the files (t_fagus2f.p3d is in a3\vegetation_f_enoch and in the Arma 2 folder ca\plants2). Then the
+// name gets the key of the vanilla file (a3). All other names and game paths stay as they are.
+export function vanillaKeys(names: string[], keys: Set<string>): string[] {
+	const plain = names.filter((n) => !/[\\/]/.test(n) && !keys.has(n.toLowerCase())).map(stem);
+	if (!plain.length) return names;
+	const found = new Map<string, string>();
+	for (const k of keys) if (/(^|\\)a3\\/.test(k) && plain.includes(stem(k))) found.set(stem(k), k);
+	return names.map((n) => (/[\\/]/.test(n) || keys.has(n.toLowerCase()) ? n : (found.get(stem(n)) ?? n)));
+}
 
 // The function that gives the model key of the model path of a class (undefined: the model is not in the model list).
 // More than one key for a file name: the file name is in more than one folder, and the keys are game paths. Then the key is the

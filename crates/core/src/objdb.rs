@@ -15,6 +15,14 @@ pub fn set_work_root(root: &str) {
 	*WORK_ROOT.lock().unwrap_or_else(PoisonError::into_inner) = (!r.is_empty()).then(|| PathBuf::from(r));
 }
 
+/// A texture that a mask layer can use (game paths). `rvmat`: the RVMAT with the name of the texture, when the folder has one.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct GroundTexture {
+	pub co: String,
+	pub nopx: String,
+	pub rvmat: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Db {
 	pub roots: Vec<PathBuf>,
@@ -231,7 +239,9 @@ impl Db {
 		let key = stem.strip_suffix(".p3d").or_else(|| stem.strip_suffix(".P3D")).unwrap_or(stem).to_ascii_lowercase();
 		let v = self.models.get(&key)?;
 		if v.len() > 1 && stem.len() < name.len() {
-			if let Some(p) = v.iter().find(|p| at_game_path(p, name)) {
+			// A copy in a different folder (`P:\backup\ca\x.p3d`) has the same end as the file at the game path (`P:\ca\x.p3d`): the
+			// shortest path is the file at the game path.
+			if let Some(p) = v.iter().filter(|p| at_game_path(p, name)).min_by_key(|p| p.as_os_str().len()) {
 				return Some(p.as_path());
 			}
 		}
@@ -283,18 +293,26 @@ impl Db {
 			p.is_file().then_some(p)
 		})
 	}
-	/// Game paths of the vanilla ground materials (`a3\...\gdt_*.rvmat`) in the model folders, sorted. For a new layers.cfg.
-	pub fn vanilla_layer_materials(&self) -> Vec<String> {
-		let mut v: Vec<String> = self
-			.files
-			.iter()
-			.filter(|(n, _)| n.starts_with("gdt_") && n.ends_with(".rvmat"))
-			.flat_map(|(_, p)| p.iter().map(|p| file_game_path(p)))
-			.filter(|g| g.starts_with("a3\\"))
-			.collect();
-		v.sort();
-		v.dedup();
-		v
+	/// The ground textures in the model folders, sorted by game path: each `_co.paa` with a `_nopx.paa` (in the same folder, else from the
+	/// RVMAT with the name of the texture). The tiles of a map have no `_nopx.paa`, so they are not in the list.
+	pub fn ground_textures(&self) -> Vec<GroundTexture> {
+		let sibling = |p: &Path, name: &str| self.files.get(name).and_then(|f| f.iter().find(|q| q.parent() == p.parent()));
+		let mut out: Vec<GroundTexture> = Vec::new();
+		for (name, files) in &self.files {
+			let Some(stem) = name.strip_suffix("_co.paa") else { continue };
+			for p in files {
+				let rvmat = sibling(p, &format!("{stem}.rvmat"));
+				let nopx = sibling(p, &format!("{stem}_nopx.paa")).map(|q| file_game_path(q)).or_else(|| {
+					let m = crate::rvmat::parse_layer(&std::fs::read(rvmat?).ok()?).ok()?;
+					(!m.nopx.is_empty()).then(|| m.nopx.trim_start_matches('\\').to_ascii_lowercase())
+				});
+				let Some(nopx) = nopx else { continue };
+				out.push(GroundTexture { co: file_game_path(p), nopx, rvmat: rvmat.map(|q| file_game_path(q)) });
+			}
+		}
+		out.sort_by(|a, b| a.co.cmp(&b.co));
+		out.dedup_by(|a, b| a.co == b.co);
+		out
 	}
 	/// Number of texture files (PAA).
 	pub fn texture_count(&self) -> usize {
@@ -308,13 +326,26 @@ impl Db {
 #[cfg(test)]
 mod tests {
 	#[test]
-	fn lists_the_vanilla_layer_materials() {
+	fn lists_the_ground_textures() {
 		let mut db = super::Db::default();
-		for p in ["P:\\a3\\map_enoch\\data\\gdt_ensoil.rvmat", "P:\\bromine\\bro_x\\data\\gdt_dirt.rvmat", "P:\\a3\\map_data\\gdt_concrete_co.paa"] {
-			let name = p.rsplit('\\').next().unwrap().to_string();
+		for p in ["P:/a3/map_enoch/data/gdt_ensoil.rvmat", "P:/a3/map_enoch/data/gdt_ensoil_co.paa", "P:/a3/map_enoch/data/gdt_ensoil_nopx.paa", "P:/a3/map_data/gdt_dirt_co.paa", "P:/a3/map_data/gdt_dirt_nopx.paa", "P:/a3/data_f/wall_co.paa"] {
+			let name = p.rsplit('/').next().unwrap().to_string();
 			db.files.entry(name).or_default().push(p.into());
 		}
-		assert_eq!(db.vanilla_layer_materials(), vec!["a3\\map_enoch\\data\\gdt_ensoil.rvmat"]);
+		let t: Vec<_> = db.ground_textures().into_iter().map(|t| (t.co, t.rvmat.is_some())).collect();
+		assert!(t.len() == 2 && t[0].0.ends_with("gdt_dirt_co.paa") && !t[0].1 && t[1].0.ends_with("gdt_ensoil_co.paa") && t[1].1);
+	}
+	#[test]
+	fn a_game_path_gives_the_file_at_the_path_and_not_a_copy_in_a_different_folder() {
+		let mut db = super::Db::default();
+		let files = ["P:\\backup\\ca\\misc\\stall.p3d", "P:\\ca\\misc\\stall.p3d", "P:\\old\\ca\\misc\\stall.p3d"];
+		db.models.insert("stall".into(), files.iter().map(Into::into).collect());
+		let find = |n: &str| db.find(n).unwrap().to_string_lossy().into_owned();
+		assert_eq!(find("ca\\misc\\stall.p3d"), files[1]);
+		// Each key of the model list gives its own file.
+		for (key, file) in db.listed().iter().map(|k| &k.0).zip(files) {
+			assert_eq!(find(key), file);
+		}
 	}
 	#[test]
 	fn scans_keys_and_duplicates() {

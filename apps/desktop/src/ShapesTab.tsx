@@ -1,17 +1,15 @@
-// Shapes tab: the ribbon (files, draw, select, roads, footprints, delete objects, show, export), and the dialog of the line join.
+// Shapes tab: the ribbon (draw, select, roads, footprints), and the dialog of the line join.
 import { useState } from "react";
 import { useToolState } from "./toolstate";
-import { open } from "@tauri-apps/plugin-dialog";
 import type { Terrain } from "./data";
 import type { PathTool } from "./pathtool";
 import type { SettleTool } from "./settletool";
-import { importShpFiles, shapeFiles } from "./ShapesPanel";
 import type { ShapeEditor } from "./shapeview";
 import { Group, NumInput, RBtn, SBtn, Stack } from "./ui";
 import { keyText } from "./keys";
 import type { Say } from "./messages";
 
-export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist, setClearDist, setError, setBusy, redraw, focus }: {
+export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, setError, redraw, focus }: {
 	se: ShapeEditor;
 	hasMask: boolean;
 	stl: SettleTool | null;
@@ -20,14 +18,10 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 	// Start the building preview for the footprints of a shape group.
 	onFoot: (group: string) => void;
 	terrain?: Terrain;
-	clearDist: number;
-	setClearDist: (v: number) => void;
 	setError: Say;
-	setBusy: (label: string) => void;
 	redraw: () => void;
 	focus: () => void;
 }) {
-	const files = shapeFiles(se, terrain, setError, setBusy, redraw);
 	// Select by property: the key (ID by default) and the value.
 	const [by, setBy] = useToolState("shapes.selectBy", { key: "ID", value: "" });
 	// Simplify: the smallest turn (degrees) that a point needs to stay.
@@ -64,22 +58,6 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 		setJoin({ list, pick: Object.fromEntries(list.map((c) => [c.key, c.a ?? c.b])) });
 	};
 	const value = (v?: string) => (v === undefined ? "(none)" : v === "" ? "(empty)" : v);
-	// Import a building SHP (polygons; a new import of the same file replaces its shapes), then show the building preview.
-	const importBuildings = async () => {
-		const f = await open({ title: "Select the building footprints (SHP with polygons)", multiple: false, directory: false, filters: [{ name: "Shapefile", extensions: ["shp"] }] });
-		if (typeof f !== "string") return;
-		try {
-			const { notes } = await importShpFiles(se, terrain, [f], true);
-			const group = f.split(/[\\/]/).pop()!.replace(/\.shp$/i, "");
-			const n = se.shapes.filter((x) => !x.deleted && x.group === group && x.kind === "polygon").length;
-			if (!n) return setError(`${group}.shp has no polygons.`, "warning");
-			onFoot(group);
-			setError(`${n} footprints imported into the group "${group}" (${notes.join("; ")}). The preview shows the buildings: set the models and the fit in the property panel, then Commit.`);
-		} catch (e) {
-			setError(String(e), "error");
-		}
-		redraw();
-	};
 	// The group of the selected polygon, else the last footprint group.
 	const footGroup = () => {
 		const sel = se.selectedShapes().find((x) => x.kind === "polygon");
@@ -87,9 +65,6 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 	};
 	return (
 		<>
-			<Group label="Files">
-				<RBtn icon="file-upload-line" label="Import SHP" disabled={!terrain} onClick={files.importShp} title="Read SHP files (TB coordinates). Each file becomes a layer. Without road types, the tool reads the RoadsLib.cfg next to the SHP files." />
-			</Group>
 			<Group label="Draw">
 				{(["line", "polygon", "point"] as const).map((k) => (
 					<RBtn key={k} icon={{ line: "route-line", polygon: "shape-line", point: "map-pin-line" }[k]} label={`New ${k}`} on={se.drawing !== null && se.shape(se.drawing)?.kind === k} disabled={!terrain} onClick={() => (pt?.enabled && pt.setEnabled(false), se.drawing !== null && se.shape(se.drawing)?.kind === k ? se.finish() : se.start(k), redraw(), focus())} title={`Click on the terrain to add points. A click on the last point, ${keyText("tool.finish")}, a double-click, or a second click on this button ends the shape. For a power line, draw a line and set its type in the property panel.`} />
@@ -123,17 +98,7 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, clearDist,
 				</Stack>
 			</Group>
 			<Group label="Footprints">
-				<RBtn icon="building-2-line" label="Import" disabled={!terrain} onClick={importBuildings} title="Import building footprints (a SHP file with polygons, for example from the GTT plugin) and show a preview of a building in each footprint. A new import of the same file replaces its footprints." />
-				<RBtn icon="community-line" label="Preview" on={!!stl?.enabled && stl.foot} disabled={!terrain || !stl} onClick={() => (stl?.enabled && stl.foot ? stl.setEnabled(false) : onFoot(footGroup()), redraw())} title="Show the building preview for the footprints that are there (the group of the selected polygon, else the last group). Settings in the property panel. Click again to stop." />
-			</Group>
-			<Group label="Delete objects">
-				<RBtn icon="eraser-line" label="Near shapes" disabled={!se.selectedShapes().length} onClick={() => setError(`${se.clearNear(clearDist)} objects deleted near ${se.selectedShapes().length} shape(s).`)} title="Delete the objects near the selected shapes (visible layers that are not locked; one undo step): within the distance of a line, of a road edge (half the road width is added), of a point, or of a polygon edge, and inside polygons." />
-				<Stack>
-					<label title="Distance in meters from the line, the road edge, the point, or the polygon edge">Distance m <NumInput value={clearDist} onChange={(v) => setClearDist(Math.max(0, v))} step={1} min={0} /></label>
-				</Stack>
-			</Group>
-			<Group label="Export">
-				<RBtn icon="file-download-line" label="SHP" disabled={!se.shapes.some((x) => !x.deleted)} onClick={files.exportShp} title="Write one SHP set for each layer, in TB coordinates. A layer named roads gives roads.shp." />
+				<RBtn icon="community-line" label="Preview" on={!!stl?.enabled && stl.foot} disabled={!terrain || !stl} onClick={() => (stl?.enabled && stl.foot ? stl.setEnabled(false) : onFoot(footGroup()), redraw())} title="Show the building preview for the footprints that are there (the group of the selected polygon, else the last group). Settings in the property panel. Click again to stop. To import footprints, use the Map tab." />
 			</Group>
 			{join && (
 				<div className="dialog-back" onClick={() => setJoin(null)}>

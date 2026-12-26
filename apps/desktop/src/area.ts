@@ -110,7 +110,7 @@ export class AreaDraw {
 	}
 }
 
-// Populate tab: delete the objects inside a polygon or a lasso area (visible layers that are not locked; one undo step).
+// Delete page of the Objects tab: delete the objects inside a polygon or a lasso area (visible layers that are not locked; one undo step).
 export class EraseArea {
 	enabled = false;
 	private area: AreaDraw;

@@ -3,7 +3,7 @@
 // Backspace removes the last point, Enter or Commit makes a new line in the active layer, Escape stops. "Route line" puts the selected
 // line on the path through its own points (one undo step). Each part is calculated one time for the same points and settings.
 import * as THREE from "three";
-import { pathSegment, type PathResult, type PathSettings } from "./data";
+import { pathSegment, type PathResult, type PathSettings, type Terrain } from "./data";
 import { simplifyAngle, type Shape } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
 import type { Viewer } from "./viewer";
@@ -35,7 +35,10 @@ export class PathTool {
 	onChange?: () => void;
 	onError?: Say;
 	onBusy?: (label: string) => void;
+	// Goes up with each change of the heights or the mask (set by the app): the parts from before it are not correct any more.
+	version: () => string = () => "";
 	private cache = new Map<string, PathResult | string>();
+	private cacheOf?: Terrain;
 	// A new calculation (a change of the points or the settings) stops the old one after its current part.
 	private run = 0;
 	private group = new THREE.Group();
@@ -97,7 +100,10 @@ export class PathTool {
 	private async solve(points: number[][], cs: PathSettings, done?: (i: number, r: PathResult | string) => void): Promise<(PathResult | string)[] | null> {
 		const run = ++this.run;
 		const out: (PathResult | string)[] = [];
-		const key0 = JSON.stringify(cs);
+		// A change of the map (heights, mask) can give a different path.
+		if (this.cacheOf !== this.viewer.terrain) this.cache.clear();
+		this.cacheOf = this.viewer.terrain;
+		const key0 = JSON.stringify([cs, this.version()]);
 		this.busy = true;
 		try {
 			for (let i = 0; i + 1 < points.length; i++) {

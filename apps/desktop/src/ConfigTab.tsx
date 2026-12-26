@@ -1,19 +1,23 @@
-// Config tab: the map config.cpp (Map tab, map files). Pages: location names, airports (ILS), clutter (surfaces and clutter classes),
-// world values, the outside ground (OutsideTerrain and the satout, see outsidetool.ts), and the check. The tool edits the text in place (see cfgtext.ts) and keeps all other text. Save shows the changes
-// first and keeps the old file as config.cpp.bak. Until the save, the 3D clutter uses the text of the tool.
+// Config tab: the map config.cpp (Map tab, map files). Pages: location names, airports (ILS), ground (layers.cfg, surfaces, and clutter, see
+// GroundPage.tsx), world values, the outside ground (OutsideTerrain and the satout, see outsidetool.ts), and the check. The tool edits the
+// text in place (see cfgtext.ts) and keeps all other text. Save shows the changes first and keeps the old files as .bak files. Until the save,
+// the 3D view uses the text of the tool.
 import { open } from "@tauri-apps/plugin-dialog";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { fmtNum, fmtStr, lineDiff } from "./cfgtext";
-import type { ConfigDoc, ConfigPage, SaveFile } from "./configdoc";
+import { useEffect, useMemo, useState } from "react";
+import { child, fmtNum, fmtStr, lineDiff } from "./cfgtext";
+import { Field, NumField, Row } from "./fields";
+import { GroundBrowser, GroundProps, type GroundLook } from "./GroundPage";
+import type { ConfigDoc, ConfigPage, SaveCopy, SaveFile } from "./configdoc";
 import type { ConfigView } from "./configview";
 import type { MaskInfo, Terrain } from "./data";
 import {
-	addAirport, addClutter, addLocs, checkConfig, classValueText, copyVanillaClutter, editAirport, editClutter, editLoc, findHills, ilsDirection, landingHeading, LOCATION_TYPES, layerClutter, layerPattern, makeSurface, ownCharacter,
-	outsideOf, removeAirport, removeClutter, removeLocs, setCharacter, setOutsideValue, setSurfaceValue, setWorldValue, SURFACE_KEYS, uniqueClass, WORLD_KEYS, worldValueText, type Airport, type LayerFiles, type Loc,
+	addAirport, addLocs, checkConfig, editAirport, editLoc, findHills, ilsDirection, landingHeading, LOCATION_TYPES, layerClutter, outsideOf, removeAirport, removeLocs, setOutsideValue, setWorldClass, setWorldValue, uniqueClass, WORLD_KEYS, worldValueText,
+	type Airport, type LayerFiles, type Loc,
 } from "./mapconfig";
+import { AMBIENT, ambientText, gridLines } from "./newmap";
 import { analysisCells } from "./outside";
 import type { OutsideTool } from "./outsidetool";
-import { Btn, Group, Icon, RBtn, SBtn, Stack } from "./ui";
+import { Btn, Group, Icon, NumInput, RBtn, SBtn, Stack } from "./ui";
 import type { Viewer } from "./viewer";
 import { keyText } from "./keys";
 
@@ -27,56 +31,17 @@ export interface AirportPaint {
 	taxi: boolean;
 }
 
-// A text field that changes the config only on Enter or when it loses the focus (one undo step, not one step for each key).
-function Field({ value, onCommit, title, list, placeholder, wide }: { value: string; onCommit: (v: string) => void; title?: string; list?: string; placeholder?: string; wide?: boolean }) {
-	const [t, setT] = useState(value);
-	useEffect(() => setT(value), [value]);
-	return (
-		<input
-			className={wide ? "wide" : undefined}
-			value={t}
-			title={title}
-			list={list}
-			placeholder={placeholder}
-			onChange={(e) => setT(e.target.value)}
-			onBlur={() => t !== value && onCommit(t)}
-			onKeyDown={(e) => {
-				if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-				if (e.key === "Escape") setT(value);
-			}}
-		/>
-	);
-}
-
-// A number field of the same kind. A text that is not a number does not change the config.
-function NumField({ value, onCommit, step, title }: { value: number; onCommit: (v: number) => void; step?: number; title?: string }) {
-	const [t, setT] = useState(String(value));
-	useEffect(() => setT(String(value)), [value]);
-	const commit = () => {
-		const v = Number(t);
-		if (t.trim() !== "" && Number.isFinite(v) && v !== value) onCommit(v);
-		else setT(String(value));
-	};
-	return <input type="number" step={step} value={t} title={title} onChange={(e) => setT(e.target.value)} onBlur={commit} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />;
-}
-
-const Row = ({ label, title, children }: { label: string; title?: string; children: ReactNode }) => (
-	<label className="field-row" title={title}>
-		{label} {children}
-	</label>
-);
-
 export function ConfigRibbon({ doc, cv, busy, mapConfig, reload, openSave, redraw }: { doc: ConfigDoc; cv: ConfigView; busy: string; mapConfig: string; reload: () => void; openSave: () => void; redraw: () => void }) {
 	const no = !!busy || !doc.path;
 	const tool = (t: Parameters<ConfigView["setTool"]>[0]) => (cv.setTool(t), redraw());
 	const page = (p: ConfigPage) => ((doc.page = p), redraw());
 	return (
 		<>
-			<Group label="config.cpp">
-				<RBtn icon="refresh-line" label="Reload" disabled={!!busy || !mapConfig} onClick={reload} title="Read the map config.cpp again from the disk (for changes in a different editor). Changes that are not saved go away." />
-				<RBtn icon="save-3-line" label="Save" disabled={no || !doc.dirty} onClick={openSave} title="Show the changes, then write config.cpp. The old file stays as config.cpp.bak." />
+			<Group label="Files">
+				<RBtn icon="refresh-line" label="Reload" disabled={!!busy || (!mapConfig && !doc.layersPath)} onClick={reload} title="Read config.cpp and layers.cfg again from the disk (for changes in a different editor). Changes that are not saved go away." />
+				<RBtn icon="save-3-line" label="Save" disabled={!!busy || !doc.dirty} onClick={openSave} title="Show the changes, then write config.cpp, layers.cfg, and the new ground textures. The old files stay as .bak files." />
 				<div className="rcol muted" title={doc.path ?? ""}>
-					<span>{doc.path ? `${doc.cfg?.world ? `World ${doc.cfg.world.name}` : "No world class"}${doc.dirty ? " (changed)" : ""}` : mapConfig ? "No config.cpp" : "No map config.cpp (Map tab)"}</span>
+					<span>{doc.path ? doc.cfg?.world ? `World ${doc.cfg.world.name}` : "No world class" : mapConfig ? "No config.cpp" : "No map config.cpp (Map tab)"}{doc.dirty ? " (changed)" : ""}</span>
 					<span>{doc.cfg ? `${doc.cfg.names.length} names, ${doc.cfg.airports.filter((a) => a.pos).length} airports` : ""}</span>
 				</div>
 			</Group>
@@ -92,7 +57,7 @@ export function ConfigRibbon({ doc, cv, busy, mapConfig, reload, openSave, redra
 						Type <input className="short-text" list="config-location-types" value={cv.newType} onChange={(e) => ((cv.newType = e.target.value), redraw())} />
 					</label>
 					<label title="radiusA and radiusB of new names (meters)">
-						Radius <input type="number" min={0} step={50} value={cv.newRadius} onChange={(e) => ((cv.newRadius = Math.max(0, Number(e.target.value) || 0)), redraw())} />
+						Radius <NumInput min={0} step={50} value={cv.newRadius} onChange={(v) => ((cv.newRadius = v), redraw())} />
 					</label>
 					<SBtn icon="landscape-line" label="Find hills" disabled={no} onClick={() => ((doc.page = "names"), cv.select(null), redraw())} title="Find the hill tops of the terrain and add them as names (settings in the property panel)" />
 				</Stack>
@@ -104,7 +69,7 @@ export function ConfigRibbon({ doc, cv, busy, mapConfig, reload, openSave, redra
 				<Stack>
 					<SBtn icon="add-line" label="New airport" disabled={no} onClick={() => (page("airports"), cv.select(null), cv.tool !== "runway" && cv.setTool("runway"), redraw())} title="Start the runway tool for a new airport (the main airport when the world class has none, else a class in SecondaryAirports)" />
 					<label title="The glide slope of a new runway (the sine of the angle: 0.08 is about 4.6 degrees)">
-						Slope <input type="number" min={0} max={0.3} step={0.01} value={cv.slope} onChange={(e) => ((cv.slope = Number(e.target.value) || 0.08), redraw())} />
+						Slope <NumInput min={0} max={0.3} step={0.01} value={cv.slope} onChange={(v) => ((cv.slope = v || 0.08), redraw())} />
 					</label>
 				</Stack>
 			</Group>
@@ -135,7 +100,7 @@ export function ConfigRibbon({ doc, cv, busy, mapConfig, reload, openSave, redra
 const PAGES: [ConfigPage, string, string, string][] = [
 	["names", "map-pin-line", "Names", "Location names (class Names of the world)"],
 	["airports", "flight-takeoff-line", "Airports", "Airports: ILS values and taxi paths"],
-	["clutter", "plant-line", "Clutter", "Surfaces and clutter of each layer"],
+	["ground", "plant-line", "Ground", "The layers of layers.cfg: mask color, texture, surface, and clutter"],
 	["world", "global-line", "World", "Values of the world class"],
 	["outside", "landscape-line", "Outside", "The ground outside the map (class OutsideTerrain) and the satout"],
 ];
@@ -143,16 +108,16 @@ const PAGES: [ConfigPage, string, string, string][] = [
 // The size of the terrain in meters (grid size x cell size, as mapSize).
 const mapSize = (t?: Terrain) => (t ? t.ncols * t.cell : undefined);
 
-export function ConfigBrowser({ doc, cv, layers, terrain, redraw }: { doc: ConfigDoc; cv: ConfigView; layers: LayerFiles[]; terrain?: Terrain; redraw: () => void }) {
+export function ConfigBrowser({ doc, cv, layers, terrain, mask, redraw }: { doc: ConfigDoc; cv: ConfigView; layers: LayerFiles[]; terrain?: Terrain; mask?: MaskInfo; redraw: () => void }) {
 	const [filter, setFilter] = useState("");
 	const cfg = doc.cfg;
 	const lc = useMemo(() => (cfg ? layerClutter(cfg, layers, doc.vanilla) : []), [cfg, layers, doc.vanilla]);
-	const issues = useMemo(() => (cfg && doc.page === "check" ? checkConfig(cfg, mapSize(terrain), lc) : []), [cfg, terrain, lc, doc.page]);
+	const issues = useMemo(() => (cfg && doc.page === "check" ? checkConfig(cfg, mapSize(terrain), lc, doc.vanilla) : []), [cfg, terrain, lc, doc.page, doc.vanilla]);
 	const s = cv.sel;
 	return (
 		<>
 			<div className="panel layers page">
-				{!doc.path && <div className="muted">Set the map config.cpp on the Map tab (Map files). The Config tab edits it.</div>}
+				{!doc.path && <div className="muted">Set the map config.cpp on the Map tab (Map files). {doc.page === "ground" ? "Without it, the layers have no surface and no clutter." : "The Config tab edits it."}</div>}
 				{doc.path && !cfg?.world && <div className="muted">config.cpp has no world class in CfgWorlds. Add the map class to CfgWorlds (and CfgWorldList), then Reload.</div>}
 				{cfg && doc.page === "names" && (
 					<>
@@ -181,23 +146,7 @@ export function ConfigBrowser({ doc, cv, layers, terrain, redraw }: { doc: Confi
 						<div className="muted">The ID of an airport is its place in this list (main airport 0, then the classes of SecondaryAirports).</div>
 					</>
 				)}
-				{cfg && doc.page === "clutter" && (
-					<>
-						{!layers.length && <div className="muted">Set layers.cfg (Map tab, Map files) to see the clutter of each layer.</div>}
-						<ul className="list">
-							{lc.map((l, i) => {
-								const sum = l.character?.items.reduce((a, x) => a + x.p, 0) ?? 0;
-								const bad = !l.surface || l.classes.some((c) => !c) || sum > 1.0001;
-								return (
-									<li key={l.layer.name} className={doc.layer === i ? "active" : ""} onClick={() => ((doc.layer = i), redraw())} title={l.layer.files.join("\n")}>
-										{bad && <Icon name="error-warning-line" />} {l.layer.name} <span className="muted">{l.surface ? `${l.surface.cls}${l.from === "vanilla" ? " (vanilla)" : ""}, ${l.character?.items.length ?? 0} items` : "no surface"}</span>
-									</li>
-								);
-							})}
-						</ul>
-						{!doc.vanilla && <Btn icon="download-line" onClick={() => doc.loadVanilla().catch((e) => doc.onError?.(String(e), "error"))} title="Read the vanilla surfaces and clutter classes from P:\a3\map_*\config.cpp (for the vanilla textures and the templates)">Read vanilla surfaces</Btn>}
-					</>
-				)}
+				{doc.page === "ground" && <GroundBrowser doc={doc} layers={layers} mask={mask} redraw={redraw} />}
 				{cfg?.world && doc.page === "outside" && <div className="muted">The ground outside the map: class OutsideTerrain of {cfg.world.name}. The 3D view shows it around the map. The settings and the satout tint are in the property panel. The tint is a preview until "Save satout".</div>}
 				{cfg?.world && doc.page === "world" && <div className="muted">The values of the world class {cfg.world.name} are in the property panel. A value that the class does not set comes from the parent class ({cfg.world.parent || "none"}).</div>}
 				{cfg && doc.page === "check" && (
@@ -217,8 +166,9 @@ export function ConfigBrowser({ doc, cv, layers, terrain, redraw }: { doc: Confi
 	);
 }
 
-export function ConfigProps({ doc, cv, viewer, layers, terrain, shown, mask, hasSat, paint, outside, satout, paaExe, redraw }: { doc: ConfigDoc; cv: ConfigView; viewer: Viewer; layers: LayerFiles[]; terrain?: Terrain; shown?: string; mask?: MaskInfo; hasSat: boolean; paint: (a: Airport, o: AirportPaint) => Promise<void>; outside: OutsideTool; satout: string; paaExe: string; redraw: () => void }) {
+export function ConfigProps({ doc, cv, viewer, layers, terrain, shown, mask, ground, clutterModels, hasSat, paint, outside, satout, paaExe, redraw }: { doc: ConfigDoc; cv: ConfigView; viewer: Viewer; layers: LayerFiles[]; terrain?: Terrain; shown?: string; mask?: MaskInfo; ground: GroundLook; clutterModels: string[]; hasSat: boolean; paint: (a: Airport, o: AirportPaint) => Promise<void>; outside: OutsideTool; satout: string; paaExe: string; redraw: () => void }) {
 	const cfg = doc.cfg;
+	if (doc.page === "ground") return <GroundProps doc={doc} layers={layers} mask={mask} shown={shown} look={ground} models={clutterModels} redraw={redraw} />;
 	if (!cfg?.world) return <div className="muted">Set the map config.cpp on the Map tab (Map files). It must have the world class of the map.</div>;
 	const s = cv.sel;
 	const edit = (label: string, f: (t: string) => string, sel?: ConfigView["sel"]) => {
@@ -233,7 +183,6 @@ export function ConfigProps({ doc, cv, viewer, layers, terrain, shown, mask, has
 		const i = s?.kind === "airport" ? cfg.airports.findIndex((x) => x.key === s.key) : -1;
 		return i >= 0 ? <AirportProps a={cfg.airports[i]} id={i} doc={doc} cv={cv} edit={edit} mask={mask} hasSat={hasSat} paint={paint} /> : <div className="muted">Select an airport in the list, or use the Runway tool to make one. The touchdown point (yellow) is where the aircraft land and where the take-off starts. The arrow shows the landing direction, the dashed line the glide path. Drag a point to move it.</div>;
 	}
-	if (doc.page === "clutter") return <ClutterProps doc={doc} layers={layers} shown={shown} edit={edit} />;
 	if (doc.page === "world") return <WorldProps doc={doc} viewer={viewer} terrain={terrain} edit={edit} />;
 	if (doc.page === "outside") return <OutsideProps doc={doc} ot={outside} satout={satout} paaExe={paaExe} edit={edit} />;
 	return <div className="muted">The list at the left shows the problems of the config. Fix them on the other pages, or in config.cpp.</div>;
@@ -302,13 +251,13 @@ function HillPanel({ doc, terrain, edit }: { doc: ConfigDoc; terrain?: Terrain; 
 			<b className="sub">Find hills</b>
 			<div className="muted">A hill top is the highest point within the radius, and at least the prominence above the lowest point in that circle. The new names have no text: type the names, or delete the ones that you do not want.</div>
 			<Row label="Radius m" title="A hill top is the highest point within this distance">
-				<input type="number" min={50} step={50} value={o.radius} onChange={(e) => setO({ ...o, radius: Math.max(50, Number(e.target.value) || 50) })} />
+				<NumInput min={50} step={50} value={o.radius} onChange={(v) => setO({ ...o, radius: v })} />
 			</Row>
 			<Row label="Prominence m" title="The hill top is this much higher than the lowest point within the radius">
-				<input type="number" min={1} step={5} value={o.prominence} onChange={(e) => setO({ ...o, prominence: Math.max(1, Number(e.target.value) || 1) })} />
+				<NumInput min={1} step={5} value={o.prominence} onChange={(v) => setO({ ...o, prominence: v })} />
 			</Row>
 			<Row label="Lowest top m" title="Hill tops below this height (above sea level) are not used">
-				<input type="number" step={5} value={o.min} onChange={(e) => setO({ ...o, min: Number(e.target.value) || 0 })} />
+				<NumInput step={5} value={o.min} onChange={(v) => setO({ ...o, min: v })} />
 			</Row>
 			<Row label="Type" title="The location type of the new names">
 				<input list="config-location-types" value={o.type} onChange={(e) => setO({ ...o, type: e.target.value })} />
@@ -486,6 +435,7 @@ function WorldProps({ doc, viewer, terrain, edit }: { doc: ConfigDoc; viewer: Vi
 		<>
 			<b>World {cfg.world!.name}</b>
 			{WORLD_KEYS.map(([k, kind, help]) => {
+				if (!help) return <b key={k} className="sub">{k}</b>;
 				const raw = worldValueText(cfg, k);
 				const shownValue = raw === undefined ? "" : kind === "str" ? raw.replace(/^"|"$/g, "").replace(/""/g, '"') : raw;
 				return (
@@ -500,6 +450,22 @@ function WorldProps({ doc, viewer, terrain, edit }: { doc: ConfigDoc; viewer: Vi
 				<Btn icon="camera-line" onClick={center} title="Set centerPosition to the point below the camera: {x, y, 0}">Center from camera</Btn>
 				<Btn icon="ruler-line" disabled={!size} onClick={() => setV("mapSize", fmtNum(size!))} title="Set mapSize to the terrain size">mapSize {size ?? ""}</Btn>
 			</div>
+			<b className="sub">Map grid and ambient life</b>
+			<div className="muted">Class Grid: {child(cfg.world, "Grid", "class") ? "this map" : "from the parent class"}. Class AmbientA3: {child(cfg.world, "AmbientA3", "class") ? "this map" : "from the parent class"}.</div>
+			<Btn icon="grid-line" disabled={!size} onClick={() => edit("Map grid", (t) => setWorldClass(t, "Grid", gridLines(size!).join("\n")))} title="Write class Grid for the terrain size: the grid numbers of the map (100 m, 1 km, and 10 km)">Make the map grid</Btn>
+			<Row label="Ambient life of" title="Write class AmbientA3 (the animals and the insects) of a vanilla map. It replaces the class of this map.">
+				<select value="" onChange={(e) => {
+					const w = e.target.value;
+					doc.vanillaDocs().then((d) => {
+						const src = ambientText(w, d);
+						if (src) edit(`Ambient life of ${w}`, (t) => setWorldClass(t, "AmbientA3", src));
+						else doc.onError?.(`The vanilla configs have no class AmbientA3 for ${w}.`, "warning");
+					});
+				}}>
+					<option value="">Select a map...</option>
+					{AMBIENT.map((w) => <option key={w}>{w}</option>)}
+				</select>
+			</Row>
 		</>
 	);
 }
@@ -576,202 +542,15 @@ function OutsideProps({ doc, ot, satout, paaExe, edit }: { doc: ConfigDoc; ot: O
 	);
 }
 
-function ClutterProps({ doc, layers, shown, edit }: { doc: ConfigDoc; layers: LayerFiles[]; shown?: string; edit: Edit }) {
-	const cfg = doc.cfg!;
-	const lc = layerClutter(cfg, layers, doc.vanilla);
-	const l = doc.layer !== null ? lc[doc.layer] : undefined;
-	const world = cfg.world!.name;
-	const [template, setTemplate] = useState("");
-	const [newName, setNewName] = useState("");
-	const v = doc.vanilla;
-	const worldNum = (k: string, help: string) => (
-		<Row key={k} label={k} title={help}>
-			<Field value={worldValueText(cfg, k) ?? ""} placeholder="parent" onCommit={(x) => edit(`World ${k}`, (t) => setWorldValue(t, k, x.trim() ? x : undefined))} />
-		</Row>
-	);
-	const templates = [...cfg.surfaces.map((s) => [s.cls, `${s.cls} (this config)`]), ...(v?.surfaces ?? []).map((s) => [s.cls, `${s.cls} (${s.file})`])];
-	const items = l?.character?.items ?? [];
-	const sum = items.reduce((a, x) => a + x.p, 0);
-	const ownChar = l?.characterFrom === "own";
-	const setItems = (label: string, next: { name: string; p: number }[]) => {
-		const s = l!.surface!;
-		if (ownChar) return edit(label, (t) => setCharacter(t, l!.character!.name, next));
-		// The character is vanilla (or missing): copy it first, then change the copy (one undo step).
-		edit(label, (t) => {
-			const r = ownCharacter(t, s.cls, v ?? { surfaces: [], characters: [], clutter: [] });
-			return setCharacter(r.text, r.name, next);
-		});
-	};
-	return (
-		<>
-			<b>Clutter of the world</b>
-			{worldNum("clutterGrid", "Meters between the clutter cells (smaller: more clutter)")}
-			{worldNum("clutterDist", "The distance of the clutter (meters)")}
-			{worldNum("noDetailDist", "The distance where the ground detail texture ends")}
-			{worldNum("fullDetailDist", "The distance of the full ground detail")}
-			{!l && <div className="muted">Select a layer in the list. The 3D view shows the clutter of the config text of the tool (also before the save), on the mask layers near the camera.</div>}
-			{l && (
-				<>
-					<b className="sub">Layer {l.layer.name}</b>
-					<div className="muted selectable">{l.layer.files.join(", ")}</div>
-					{l.surface ? (
-						<div>
-							Surface <b>{l.surface.cls}</b> {l.from === "vanilla" ? "(vanilla: CfgSurfaces is one class for all maps, so do not change it; make a surface of this map to change it)" : "(this config)"}, files "{l.surface.files}", character "{l.surface.character}".
-						</div>
-					) : (
-						<div className="warn-text">No surface matches the texture of this layer. The game uses the default surface (no clutter, default sounds).</div>
-					)}
-					{(!l.surface || l.from === "vanilla") && (
-						<>
-							<div className="muted">Make a surface of this map for the layer: a copy of the template, with the files pattern of the layer, and a copy of its clutter character. Missing clutter classes come from the vanilla configs.</div>
-							<Row label="Class" title="The class name in CfgSurfaces. CfgSurfaces is one class for all maps: use the map name in the class name.">
-								<input value={newName || `${world}_${l.layer.name}`.replace(/[^A-Za-z0-9_]/g, "_")} onChange={(e) => setNewName(e.target.value)} />
-							</Row>
-							<Row label="Template" title="The surface values and the clutter come from this surface">
-								<select value={template || l.surface?.cls || ""} onChange={(e) => setTemplate(e.target.value)}>
-									<option value="">Default values (dirt), no clutter</option>
-									{templates.map(([c, label]) => (
-										<option key={c + label} value={c}>{label}</option>
-									))}
-								</select>
-							</Row>
-							{!v && <Btn icon="download-line" onClick={() => doc.loadVanilla().catch((e) => doc.onError?.(String(e), "error"))}>Read vanilla surfaces</Btn>}
-							<Btn
-								icon="add-line"
-								onClick={() => {
-									const cls = (newName || `${world}_${l.layer.name}`).replace(/[^A-Za-z0-9_]/g, "_");
-									let missing: string[] = [];
-									edit(`Surface ${cls}`, (t) => {
-										const r = makeSurface(t, cls, layerPattern(l.layer), template || l.surface?.cls || undefined, v);
-										missing = r.missing;
-										return r.text;
-									});
-									if (missing.length) doc.onError?.(`No vanilla clutter class ${missing.join(", ")}. Add these classes, or remove them from the character.`, "warning");
-									setNewName("");
-								}}
-								title={`Add the surface with files "${layerPattern(l.layer)}"`}
-							>
-								Make surface
-							</Btn>
-						</>
-					)}
-					{l.surface && l.from === "own" && (
-						<details className="section">
-							<summary>Surface values</summary>
-							{SURFACE_KEYS.map(([k, help]) => (
-								<Row key={k} label={k} title={help}>
-									<Field value={classValueText(cfg, ["CfgSurfaces"], l.surface!.cls, k) ?? ""} placeholder="parent" onCommit={(x) => edit(`Surface ${k}`, (t) => setSurfaceValue(t, l.surface!.cls, k, x.trim() ? x : undefined))} />
-								</Row>
-							))}
-						</details>
-					)}
-					{l.surface && (
-						<>
-							<b className="sub">Clutter {l.character ? `${l.character.name}${l.characterFrom === "vanilla" ? " (vanilla)" : ""}` : "(none)"}</b>
-							{items.map((it, i) => (
-								<div key={i} className="row clutter-row">
-									<select value={it.name} disabled={l.from !== "own"} onChange={(e) => setItems("Clutter item", items.map((x, k) => (k === i ? { ...x, name: e.target.value } : x)))} title={l.classes[i]?.model ?? "The world has no clutter class with this name"}>
-										{!l.classes[i] && <option value={it.name}>{it.name} (missing)</option>}
-										{cfg.clutter.map((c) => (
-											<option key={c.name} value={c.name}>{c.name}</option>
-										))}
-									</select>
-									{l.from === "own" ? <NumField value={it.p} step={0.01} title="The probability in each clutter cell" onCommit={(p) => setItems("Clutter probability", items.map((x, k) => (k === i ? { ...x, p: Math.max(0, p) } : x)))} /> : <span>{it.p}</span>}
-									{l.from === "own" && (
-										<button className="icon" title="Remove the item" onClick={() => setItems("Remove clutter item", items.filter((_, k) => k !== i))}>
-											<Icon name="close-line" />
-										</button>
-									)}
-								</div>
-							))}
-							<div className={sum > 1.0001 ? "warn-text" : "muted"}>Sum {fmtNum(sum, 3)}: {sum > 1.0001 ? "more than 1." : `${Math.round((1 - sum) * 100)} % of the cells stay empty.`}</div>
-							{l.from === "own" && cfg.clutter.length > 0 && (
-								<select value="" onChange={(e) => e.target.value && setItems("Add clutter item", [...items, { name: e.target.value, p: 0.05 }])} title="Add a clutter class of the world to the character">
-									<option value="">Add clutter item...</option>
-									{cfg.clutter.map((c) => (
-										<option key={c.name} value={c.name}>{c.name}</option>
-									))}
-								</select>
-							)}
-							{l.classes.some((c) => !c) && (
-								<Btn icon="file-copy-line" disabled={!v} onClick={() => {
-									let missing: string[] = [];
-									edit("Copy vanilla clutter", (t) => {
-										const r = copyVanillaClutter(t, items.filter((_, i) => !l.classes[i]).map((x) => x.name), v!);
-										missing = r.missing;
-										return r.text;
-									});
-									if (missing.length) doc.onError?.(`The vanilla configs have no clutter class ${missing.join(", ")}.`, "warning");
-								}} title={v ? "Copy the missing clutter classes from the vanilla configs into the clutter class of the world" : "Read the vanilla surfaces first"}>
-									Copy missing clutter classes
-								</Btn>
-							)}
-						</>
-					)}
-				</>
-			)}
-			<ClutterClasses doc={doc} shown={shown} edit={edit} />
-		</>
-	);
-}
-
-function ClutterClasses({ doc, shown, edit }: { doc: ConfigDoc; shown?: string; edit: Edit }) {
-	const cfg = doc.cfg!;
-	const [open, setOpen] = useState<string | null>(null);
-	const c = cfg.clutter.find((x) => x.name === open);
-	const add = () => {
-		const model = shown!;
-		const base = (model.split(/[\\/]/).pop() ?? "clutter").replace(/\.p3d$/i, "");
-		const name = uniqueClass(`${cfg.world!.name}_${base}`, cfg.clutter.map((x) => x.name));
-		edit("Add clutter class", (t) => addClutter(t, { name, model, wind: 0.5, sw: 1, scaleMin: 0.8, scaleMax: 1.2 }));
-		setOpen(name);
-	};
-	return (
-		<>
-			<b className="sub">Clutter classes ({cfg.clutter.length})</b>
-			<select value={open ?? ""} onChange={(e) => setOpen(e.target.value || null)}>
-				<option value="">Select a clutter class...</option>
-				{cfg.clutter.map((x) => (
-					<option key={x.name} value={x.name}>{x.name}</option>
-				))}
-			</select>
-			{c && (
-				<>
-					<Row label="Class">
-						<Field value={c.name} onCommit={(v) => (edit("Rename clutter class", (t) => editClutter(t, c.name, { name: v.replace(/[^A-Za-z0-9_]/g, "_") })), setOpen(v))} />
-					</Row>
-					<div className="field" title="The model of the clutter (game path)">
-						<span>model</span>
-						<Field wide value={c.model} onCommit={(v) => edit("Clutter model", (t) => editClutter(t, c.name, { model: v }))} />
-					</div>
-					{shown && shown !== c.model && <Btn icon="box-3-line" onClick={() => edit("Clutter model", (t) => editClutter(t, c.name, { model: shown }))} title={shown}>Use the model of the preview</Btn>}
-					<Row label="affectedByWind" title="How much the wind moves the clutter (0 to 1)">
-						<NumField value={c.wind} step={0.05} onCommit={(v) => edit("Clutter wind", (t) => editClutter(t, c.name, { wind: v }))} />
-					</Row>
-					<label title="swLighting: 1 for grass (the light of the clutter is as the light of the ground)">
-						<input type="checkbox" checked={!!c.sw} onChange={(e) => edit("Clutter lighting", (t) => editClutter(t, c.name, { sw: e.target.checked ? 1 : 0 }))} /> swLighting
-					</label>
-					<Row label="scaleMin">
-						<NumField value={c.scaleMin} step={0.05} onCommit={(v) => edit("Clutter scale", (t) => editClutter(t, c.name, { scaleMin: v }))} />
-					</Row>
-					<Row label="scaleMax">
-						<NumField value={c.scaleMax} step={0.05} onCommit={(v) => edit("Clutter scale", (t) => editClutter(t, c.name, { scaleMax: v }))} />
-					</Row>
-					<Btn icon="delete-bin-line" onClick={() => (edit("Delete clutter class", (t) => removeClutter(t, c.name)), setOpen(null))} title="Delete the clutter class (the characters that use it then have a missing item)">Delete</Btn>
-				</>
-			)}
-			<Btn icon="add-line" disabled={!shown} onClick={add} title={shown ? `Add a clutter class with ${shown}` : "Show a model in the model list (Objects tab) first"}>New class from the preview model</Btn>
-		</>
-	);
-}
-
 // The save preview: for each file that changes (config.cpp and its #include files), the changed lines between the file on the disk
 // and the text of the tool.
 export function ConfigSaveDialog({ doc, onDone, onCancel }: { doc: ConfigDoc; onDone: (msg: string) => void; onCancel: () => void }) {
 	const [files, setFiles] = useState<SaveFile[] | undefined>(undefined);
+	const [copies, setCopies] = useState<SaveCopy[]>([]);
 	const [err, setErr] = useState("");
 	useEffect(() => {
 		doc.saveFiles().then(setFiles, (e) => setErr(String(e)));
+		doc.saveCopies().then(setCopies, (e) => setErr(String(e)));
 	}, []);
 	const parts = useMemo(() => (files ?? []).map((f) => ({ f, hunks: lineDiff(f.disk ?? "", f.text) })), [files]);
 	const outside = (files ?? []).filter((f) => f.disk !== null && f.disk !== f.read);
@@ -784,10 +563,11 @@ export function ConfigSaveDialog({ doc, onDone, onCancel }: { doc: ConfigDoc; on
 	};
 	return (
 		<div className="dialog-back" onClick={onCancel}>
-			<div className="dialog config-diff" role="dialog" aria-label="Save config.cpp" onClick={(e) => e.stopPropagation()}>
-				<b>Save {doc.path}</b>
+			<div className="dialog config-diff" role="dialog" aria-label="Save the config" onClick={(e) => e.stopPropagation()}>
+				<b>Save {doc.path ?? doc.layersPath}</b>
 				{outside.length > 0 && <div className="warn">These files changed on the disk after the tool read them: {outside.map((f) => f.path).join(", ")}. The save writes the text of the tool over those changes (the .bak file keeps the file as it is now). To keep them, cancel, then use Reload (the changes of the tool go away).</div>}
-				{files?.length === 0 && <div className="muted">No file changes.</div>}
+				{files?.length === 0 && !copies.length && <div className="muted">No file changes.</div>}
+				{copies.map((c) => <div key={c.to} className="selectable">{c.replaces ? "Replace" : "New"} {c.to} <span className="muted">(copy of {c.from}{c.replaces ? "; the old file stays as .bak" : ""})</span></div>)}
 				<div className="diff selectable">
 					{parts.map(({ f, hunks }) => (
 						<div key={f.path}>

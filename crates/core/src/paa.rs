@@ -101,7 +101,8 @@ pub fn lzo1x(src: &[u8], out_len: usize) -> Result<Vec<u8>, String> {
 /// Decompress LZO1X data at the start of `src`. Returns the output (exactly `out_len` bytes) and the number of input bytes used.
 /// This follows lzo1x_decompress_safe of the Linux kernel.
 pub fn lzo1x_prefix(src: &[u8], out_len: usize) -> Result<(Vec<u8>, usize), String> {
-	let mut out: Vec<u8> = Vec::with_capacity(out_len);
+	// Not more than 16 MB at the start: a bad size in a file gives an error, not a memory request that stops the program.
+	let mut out: Vec<u8> = Vec::with_capacity(out_len.min(1 << 24));
 	let mut ip = 0usize;
 	let get = |i: usize| src.get(i).copied().map(|x| x as usize).ok_or_else(|| "LZO: input ends too early".to_string());
 	// Length extension: a run of zero bytes, each adds 255, then one byte.

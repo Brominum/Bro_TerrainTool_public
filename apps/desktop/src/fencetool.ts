@@ -1,4 +1,4 @@
-// Fence tool in the 3D view (Populate tab): drag a rectangle on the terrain. At the mouse up, the four sides fill with the model
+// Fence tool in the 3D view (Objects tab): drag a rectangle on the terrain. At the mouse up, the four sides fill with the model
 // picked in the model list (or the vanilla wire fence). The sides snap to whole pieces while the mouse moves, so each side is
 // exactly a number of pieces long (no gap, no overlap). A drag along a line (one side under half a piece) gives one fence line.
 // The piece length: from the file name (`_4m`), else the long side of the geometry LOD, else the visual LOD; the user can type it.
@@ -248,7 +248,6 @@ export class FenceTool {
 		this.ed.enabled = !on;
 		if (on) {
 			this.ed.startPlace(null);
-			this.ed.select([]);
 			this.measure();
 			this.findKin();
 		} else this.cancel();

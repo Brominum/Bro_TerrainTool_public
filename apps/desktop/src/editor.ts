@@ -1,14 +1,15 @@
 // Object editor: selection, gizmo, placement, copy and paste, undo and redo, and object text import and export.
-// Keys (when the 3D view has the focus): 1 move, 2 rotate, 3 scale, X or Space world or local space, Delete, Escape, Ctrl+Z, Ctrl+Y, Ctrl+C,
+// Keys (when the 3D view has the focus): 1 move, 2 rotate, 3 scale, X or Space world or local space, Delete, Escape, Ctrl+C,
 // Ctrl+V (at the cursor), Ctrl+Shift+V (at the same place), Ctrl+D. Shift+drag of the gizmo: the transform applies to copies, the originals stay.
 // Drag a selected object (not the gizmo) to move the selection on the terrain: the gizmo plane handles are small and hard to hit.
 import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { basePoint, groundRect, grow, hits, tops, under, worldBox, type ClearTest, type Placed, type Tops } from "./clearbox";
 import { buildingInfo, modelMapTypes, undoDropped, type BuildingInfo, type FillResult, type Mission, type TbLayers } from "./data";
-import { hideBit, inHide, missionTransform } from "./mission";
+import { hideBit, inHide, missionTransform, type ClassFinder, type ClassHit } from "./mission";
 import { kit, snapMove, snapWorld } from "./snaps";
 import { castsShadow, type ModelLibrary } from "./models";
+import { fillTier } from "./fillrules";
 import { stem, type Kind } from "./modeltree";
 import { formatLine, joinLines, parseObjectText, TB_CORNER, textCorner, textZMode } from "./objtext";
 import { inside, segDist } from "./shapes";
@@ -80,6 +81,10 @@ export function stepLabel(s: Step): string {
 	return parts.join(", ");
 }
 
+// True when two names are the same model: the same name, or a file name (from the model list) and a game path (from a WRP) with that
+// file name. Two different paths with the same file name are different models.
+export const sameModel = (a: string, b: string): boolean => a === b || (stem(a) === stem(b) && !(/[\\/]/.test(a) && /[\\/]/.test(b)));
+
 export class Editor {
 	store = new ObjectStore();
 	lib?: ModelLibrary;
@@ -141,8 +146,19 @@ export class Editor {
 	// True while a brush stroke is open: the core then has a change without an undo step here, so an undo would undo a different change
 	// there. Undo and redo do nothing.
 	hold?: () => boolean;
-	// False while another tool (the height brush) uses the left mouse button in the 3D view.
-	enabled = true;
+	// False while another tool (for example the height brush) uses the mouse and the keys in the 3D view. Then the gizmo does not show, and
+	// only undo and redo work here (see key).
+	private on = true;
+	get enabled(): boolean {
+		return this.on;
+	}
+	set enabled(on: boolean) {
+		if (on === this.on) return;
+		this.on = on;
+		this.ghostAt = undefined;
+		this.moveGhost();
+		this.updateGizmo();
+	}
 	private clipboard: Snapshot[] = [];
 	// Model offset that the transforms of each model use, by model ID. A new model library can change it (see setLibrary).
 	// The project file keeps it, so that a model scan after an open moves the objects correctly.
@@ -296,8 +312,35 @@ export class Editor {
 		this.changed();
 	}
 
+	// New objects go into the active layer. In a hidden or locked layer, the user cannot see or select them, so tell it and place nothing.
+	private layerReady(): boolean {
+		const l = this.store.layers[this.activeLayer];
+		if (!l || (l.visible && !l.locked)) return true;
+		this.onInfo?.(`The active layer ${l.name} is ${l.visible ? "locked" : "hidden"}. ${l.visible ? "Unlock" : "Show"} it or select another layer (Layers page).`, "warning");
+		return false;
+	}
+
+	// The model of the object under the mouse, or undefined. The next object that is placed gets its yaw.
+	pickModel(): string | undefined {
+		const id = this.viewer.objectAt(this.ndc({ clientX: this.pointer.x, clientY: this.pointer.y }));
+		if (id === null) return undefined;
+		this.placeYaw = toText(this.store.t, id * 12, this.viewer.modelOffset(this.store.model[id]), 0, 0, true, (x, y) => this.ground(x, y)).yaw;
+		return this.store.models[this.store.model[id]];
+	}
+
+	// The model of the last placement (see placeAgain).
+	private lastPlaced?: string;
+
+	// Place the last model again. False: no model was placed before.
+	placeAgain(): boolean {
+		if (!this.lastPlaced) return false;
+		this.startPlace(this.lastPlaced);
+		return true;
+	}
+
 	startPlace(model: string | null) {
 		this.placing = model;
+		if (model) this.lastPlaced = model;
 		this.gizmoLock();
 		this.comp = undefined;
 		this.compDone = undefined;
@@ -466,11 +509,12 @@ export class Editor {
 		const st = this.store;
 		const back = this.activeLayer;
 		const layer = st.addLayer(name);
-		const l = st.layers[layer];
-		l.deleted = true;
+		// The flip gets the layer from the store each time: the undo of a layer change makes new layer objects (see setLayerState).
+		st.layers[layer].deleted = true;
 		return {
 			layer,
 			flip: () => {
+				const l = st.layers[layer];
 				l.deleted = !l.deleted;
 				if (active) this.activeLayer = !l.deleted ? layer : st.layers[back]?.deleted ? st.shown()[0] : back;
 			},
@@ -585,13 +629,18 @@ export class Editor {
 
 	// Undo or redo until `n` steps are done.
 	goTo(n: number) {
-		if (this.hold?.()) return;
+		if (this.hold?.() || this.dragging) return;
 		while (this.undoStack.length > n && this.undoStack.length) this.undo();
 		while (this.undoStack.length < n && this.redoStack.length) this.redo();
 	}
 
+	// True while the mouse moves objects: the objects have a change without an undo step.
+	private get dragging(): boolean {
+		return !!this.dragStart || !!this.carry;
+	}
+
 	undo() {
-		if (this.hold?.()) return;
+		if (this.hold?.() || this.dragging) return;
 		const c = this.undoStack.pop();
 		if (!c) return;
 		this.store.apply(c.changes, false);
@@ -603,7 +652,7 @@ export class Editor {
 	}
 
 	redo() {
-		if (this.hold?.()) return;
+		if (this.hold?.() || this.dragging) return;
 		const c = this.redoStack.pop();
 		if (!c) return;
 		this.store.apply(c.changes, true);
@@ -635,7 +684,7 @@ export class Editor {
 
 	// Paste the copied objects. With a ground point, the center of the copied objects goes there, and each object keeps its height above the terrain.
 	paste(at?: { x: number; y: number }) {
-		if (!this.clipboard.length) return;
+		if (!this.clipboard.length || !this.layerReady()) return;
 		let dx = 0;
 		let dy = 0;
 		if (at) {
@@ -662,7 +711,7 @@ export class Editor {
 	// Place one object of the model at a ground point (relative z 0) with the yaw and the scale of the ghost. `more` (Shift): the
 	// placement goes on, else it ends.
 	async place(at: { x: number; y: number }, more = false) {
-		if (!this.placing) return;
+		if (!this.placing || !this.layerReady()) return;
 		const comp = this.comp;
 		if (comp) {
 			const st = this.store;
@@ -764,10 +813,10 @@ export class Editor {
 
 	// Import an Eden mission as one undo step: first delete the map objects that its Hide Terrain Objects modules hide (`hide`), then
 	// add its objects (`objects`) into new layers: one layer with the name `name` (`single`), else one layer for each Eden layer with
-	// objects. `classModel` gives the model of a class. An unknown class is the model name until the model list has it (resolveClasses).
+	// objects. `find` gives the model of a class. An unknown class is the model name until the model list has it (resolveClasses).
 	// The module tests the position of an object (inHide) and the `map` type of its model. An object with a model that is not in the
 	// model folders, or without a `map` type, stays (`untyped`).
-	async importMission(m: Mission, name: string, o: { hide: boolean; objects: boolean; single: boolean }, classModel: Map<string, string>) {
+	async importMission(m: Mission, name: string, o: { hide: boolean; objects: boolean; single: boolean }, find: ClassFinder) {
 		const st = this.store;
 		const changes: Change[] = [];
 		// The category bits of the areas over each object.
@@ -789,32 +838,46 @@ export class Editor {
 		}
 		const hidden = changes.length;
 		const layers = new Map<string, ReturnType<Editor["newLayer"]>>();
-		const unknown = new Set<string>();
+		const found = new Map<string, ClassHit | null>();
 		for (const ob of o.objects ? m.objects : []) {
 			const ln = o.single ? name : ob.layer || name;
 			let layer = layers.get(ln);
 			// The first layer is the active one after the import.
 			if (!layer) layers.set(ln, (layer = this.newLayer(ln, !layers.size)));
-			const model = classModel.get(ob.cls.toLowerCase());
-			if (!model) unknown.add(ob.cls);
-			changes.push({ id: NEW, before: null, after: { model: st.modelId(model ?? ob.cls), t: missionTransform(ob), layer: layer.layer } });
+			let hit = found.get(ob.cls);
+			if (hit === undefined) found.set(ob.cls, (hit = find(ob.cls)));
+			changes.push({ id: NEW, before: null, after: { model: st.modelId(hit?.model ?? ob.cls), t: missionTransform(ob), layer: layer.layer } });
 		}
+		const unknown = [...found.keys()].filter((c) => !found.get(c));
+		for (const c of unknown) st.missionClasses.add(c.toLowerCase());
 		const gone = new Set(changes.slice(0, hidden).map((c) => c.id));
 		this.select([...this.selection].filter((s) => !gone.has(s)));
 		this.commit(changes, layers.size ? () => layers.forEach((l) => l.flip()) : undefined);
-		return { hidden, untyped, added: changes.length - hidden, layers: layers.size, unknown: [...unknown] };
+		return { hidden, untyped, added: changes.length - hidden, layers: layers.size, unknown, byName: [...found.values()].filter((h) => h?.byName).length, models: [...new Set([...found.values()].flatMap((h) => (h ? [h.model] : [])))] };
+	}
+
+	// Why a model shows as a red box (undefined: the model loaded).
+	loadError(name: string): string | undefined {
+		return this.viewer.failed.find((m) => m.name === name)?.error;
+	}
+
+	// The models that do not load (red boxes), with the reason.
+	async modelErrors(names: string[]): Promise<{ name: string; error: string }[]> {
+		const loaded = await Promise.all(names.map((n) => this.lib?.model(n)));
+		return loaded.flatMap((m) => (m?.error ? [{ name: m.name, error: m.error }] : []));
 	}
 
 	// Give the objects of a mission import with an unknown class (the class name is the model name, see importMission) the model of the
 	// class, when the model list now has the class. `keys` are the model keys of the model list. The mission gives the model center,
-	// thus the transform stays. One undo step, or (`undo` false, at the project open) no undo step. Returns the count of changed objects.
-	resolveClasses(classModel: Map<string, string>, keys: Set<string>, undo = true): number {
+	// thus the transform stays. A model from the class name (ClassHit.byName) is only for the classes of `missionClasses`: the model of
+	// a map object can have such a name too, for example "land_x" from a folder that is not in the asset folders. One undo step, or (`undo` false, at the project open) no undo step. Returns the count of changed objects.
+	resolveClasses(find: ClassFinder, keys: Set<string>, undo = true): number {
 		const st = this.store;
 		const to = new Map<number, number>();
 		for (const [i, n] of [...st.models].entries()) {
 			const k = n.toLowerCase();
-			const m = classModel.get(k);
-			if (m && m !== k && !keys.has(k)) to.set(i, st.modelId(m));
+			const hit = keys.has(k) ? null : find(k);
+			if (hit && hit.model !== k && (!hit.byName || st.missionClasses.has(k))) to.set(i, st.modelId(hit.model));
 		}
 		const changes: Change[] = [];
 		for (const id of to.size ? st.ids() : []) {
@@ -843,11 +906,33 @@ export class Editor {
 		const [v, e] = [r.values, r.entries];
 		for (let i = 0; i < r.count; i++) {
 			const o = i * 7;
-			const t = fromText({ x: v[o], y: v[o + 1], yaw: v[o + 2], pitch: v[o + 3], roll: v[o + 4], scale: v[o + 5], z: 0 }, offs[e[o + 6]], 0, 0, true, (x, y) => this.ground(x, y));
-			changes.push({ id: NEW, before: null, after: { model: ids[e[o + 6]], t, layer: l, fill: k } });
+			changes.push({ id: NEW, before: null, after: { model: ids[e[o + 6]], t: this.fillT(v, o, offs[e[o + 6]]), layer: l, fill: k } });
 		}
 		this.commit(changes, flip);
 		return k;
+	}
+
+	// The transform of one object of a fill result (its values start at `o`).
+	private fillT(v: Float32Array, o: number, off: ArrayLike<number>): Float32Array {
+		return fromText({ x: v[o], y: v[o + 1], yaw: v[o + 2], pitch: v[o + 3], roll: v[o + 4], scale: v[o + 5], z: 0 }, off, 0, 0, true, (x, y) => this.ground(x, y));
+	}
+
+	// The objects of a fill result in a store of their own, for the preview in the view. The map does not change.
+	async fillStore(r: FillResult, models: string[]): Promise<ObjectStore> {
+		const st = new ObjectStore();
+		st.addLayer("preview");
+		const ids = models.map((m) => st.modelId(m));
+		const offs = await Promise.all(models.map(async (n) => {
+			const m = await this.lib?.model(n).catch(() => undefined);
+			return m && !m.error ? m.offset : [0, 0, 0];
+		}));
+		st.resize(r.count);
+		for (let i = 0; i < r.count; i++) {
+			const [o, e] = [i * 7, r.entries[i * 7 + 6]];
+			st.t.set(this.fillT(r.values, o, offs[e]), i * 12);
+			st.model[i] = ids[e];
+		}
+		return st;
 	}
 
 	// The terrain normal (east, up, north) at a point, from the heights one cell away.
@@ -967,7 +1052,9 @@ export class Editor {
 
 	// The kind of a store model: its name is a model list key, or a model path.
 	kindOf(model: number): Kind | undefined {
-		const n = this.store.models[model];
+		return this.kindOfName(this.store.models[model]);
+	}
+	private kindOfName(n: string): Kind | undefined {
 		return this.kinds.get(n) ?? this.kinds.get(stem(n));
 	}
 
@@ -1004,6 +1091,11 @@ export class Editor {
 		}
 		this.commit(changes);
 		return changes.length;
+	}
+
+	// The model names of the selected objects, each one time, in the order of the selection.
+	selectedModels(): string[] {
+		return [...new Set([...this.selection].map((id) => this.store.model[id]))].map((m) => this.store.models[m]);
 	}
 
 	// Select all objects (that can be selected) of the models of the selection: in the view, in the layers of the selection, or on the map.
@@ -1090,7 +1182,7 @@ export class Editor {
 	}
 
 	// Delete the editable objects near shapes as one undo step: within `dist` meters of a line (its points), or inside a polygon
-	// (`ring`) or within `dist` of its edge. The segments go into a grid, so each object checks only the segments near it.
+	// (`ring`) or within `dist` of its edge (`dist` below 0: only inside). The segments go into a grid, so each object checks only the segments near it.
 	// Returns the number of deleted objects.
 	deleteNear(items: { points: number[][]; dist: number; ring: boolean }[]): number {
 		const st = this.store;
@@ -1098,6 +1190,7 @@ export class Editor {
 		const grid = new Map<number, { a: number[]; b: number[]; dist: number }[]>();
 		const key = (cx: number, cy: number) => cx * 100003 + cy;
 		for (const it of items) {
+			if (it.dist < 0) continue;
 			const p = it.ring ? [...it.points, it.points[0]] : it.points.length === 1 ? [it.points[0], it.points[0]] : it.points;
 			for (let i = 0; i + 1 < p.length; i++) {
 				const [a, b] = [p[i], p[i + 1]];
@@ -1203,8 +1296,8 @@ export class Editor {
 	deleteLayer(l: number) {
 		const st = this.store;
 		if (st.shown().length < 2) return;
-		const layer = st.layers[l];
 		this.deleteWhere((id) => st.layer[id] !== l, () => {
+			const layer = st.layers[l];
 			layer.deleted = !layer.deleted;
 			if (st.layers[this.activeLayer]?.deleted) this.activeLayer = st.shown()[0];
 		});
@@ -1236,11 +1329,24 @@ export class Editor {
 		}));
 	}
 
+	// The crown radius of each model at scale 1: half of the mean width of its box. A model that did not load gets 1.
+	async crownRadii(names: string[]): Promise<number[]> {
+		return Promise.all(names.map(async (n) => {
+			const b = await this.boxOf(n);
+			return b ? Math.max(0.1, (b.max.x - b.min.x + b.max.z - b.min.z) / 4) : 1;
+		}));
+	}
+
+	// The tier of each model for the crown spacing of the fill (see fillTier).
+	async fillTiers(names: string[], scales: number[] = []): Promise<number[]> {
+		return (await this.modelSizes(names)).map(([, h], i) => fillTier(this.kindOfName(names[i]), h * (scales[i] ?? 1)));
+	}
+
 	// The ground rectangle of each object in the visible layers, for the fill (see fill::Settings avoid and groundRect).
-	// only: the objects to give (default: all).
-	async footprints(only?: (id: number) => boolean): Promise<number[][]> {
+	// only: the objects to give (default: all). from: the objects to look at (default: all).
+	async footprints(only?: (id: number) => boolean, from?: number[]): Promise<number[][]> {
 		const st = this.store;
-		const ids = [...st.ids()].filter((id) => st.inShownLayer(id) && (!only || only(id)));
+		const ids = [...(from ?? st.ids())].filter((id) => st.inShownLayer(id) && (!only || only(id)));
 		const boxes = await this.modelBoxes(ids.map((id) => st.model[id]));
 		return ids.map((id) => groundRect({ box: boxes.get(st.model[id])!, m: matrixOf(st.t, id * 12) }));
 	}
@@ -1368,7 +1474,7 @@ export class Editor {
 	// The gizmo sits at the center of the selection. In local space, the gizmo has the rotation of the last selected object.
 	private updateGizmo() {
 		const ids = [...this.selection].filter((id) => this.store.editable(id));
-		if (!ids.length) {
+		if (!ids.length || !this.on) {
 			this.gizmo.detach();
 			return;
 		}
@@ -1559,7 +1665,7 @@ export class Editor {
 		return true;
 	}
 
-	private ndc(e: PointerEvent): THREE.Vector2 {
+	private ndc(e: { clientX: number; clientY: number }): THREE.Vector2 {
 		const r = this.canvas.getBoundingClientRect();
 		return new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
 	}
@@ -1696,8 +1802,6 @@ export class Editor {
 		const cursor = () => (this.viewer.lastCursor ? { x: this.viewer.lastCursor.x, y: this.viewer.lastCursor.y } : undefined);
 		// The actions by their id in keys.ts. The user can change their keys (Settings tab).
 		const run: Record<string, () => void> = {
-			"edit.undo": () => this.undo(),
-			"edit.redo": () => this.redo(),
 			"obj.copy": () => this.copy(),
 			"obj.paste": () => this.paste(cursor()),
 			"obj.pasteSame": () => this.paste(undefined),
@@ -1707,7 +1811,7 @@ export class Editor {
 			"obj.scale": () => this.setMode("scale"),
 			"obj.axes": () => this.setSpace(this.space === "world" ? "local" : "world"),
 			"tool.delete": () => this.deleteSelection(),
-			"tool.cancel": () => (this.dragStart ? this.cancelDrag() : this.measuring ? this.setMeasure(false) : this.placing ? this.startPlace(null) : this.select([])),
+			"tool.cancel": () => (this.dragStart ? this.cancelDrag() : this.carry ? this.cancelCarry() : this.measuring ? this.setMeasure(false) : this.placing ? this.startPlace(null) : this.select([])),
 			"tool.turn": () => this.placing && this.turnGhost(turnStep(this.rotateSnap)),
 			"obj.hide": () => this.hideSelection(),
 			"obj.showAll": () => this.unhideAll(),
@@ -1715,7 +1819,11 @@ export class Editor {
 		const id = actionFor(e, ["common", "objects"]);
 		const f = id && run[id];
 		if (!f) return;
+		// Another tool uses the keys: Delete in the Config tab deletes a name, not the selected objects.
+		if (!this.on) return;
 		e.preventDefault();
+		// During a drag, only the cancel key works: the other keys change or delete the objects that move.
+		if (this.dragging && id !== "tool.cancel") return;
 		f();
 	}
 }

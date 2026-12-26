@@ -6,12 +6,14 @@
 import { useSyncExternalStore } from "react";
 
 // The parts of the tool that read keys. Two actions can use the same key only when their scopes are never active at the same time.
-export type Scope = "global" | "common" | "camera" | "objects" | "paint";
+export type Scope = "global" | "common" | "switch" | "camera" | "terrain" | "paint" | "objects";
 export const SCOPES: { id: Scope; name: string; help: string }[] = [
 	{ id: "global", name: "All tabs", help: "These keys work in all of the window." },
 	{ id: "common", name: "Tools and views", help: "These keys work when the 3D view has the focus." },
+	{ id: "switch", name: "Fast change of the task", help: "One key goes to a tab, and the tab has its last tool ready. Hold the key, paint or click in the view, then release it: you go back to the task before it." },
 	{ id: "camera", name: "Camera", help: "These keys work when the 3D view has the focus." },
-	{ id: "objects", name: "Objects", help: "The object editor: these keys work in the 3D view of the Objects and Populate tabs." },
+	{ id: "objects", name: "Objects", help: "The object editor: these keys work in the 3D view of the Objects tab while no other tool is active." },
+	{ id: "terrain", name: "Terrain", help: "These keys work in the Terrain tab." },
 	{ id: "paint", name: "Paint", help: "These keys work in the 3D view of the Paint tab." },
 ];
 // A hold action works while the key stays down (the camera move). It has one key and no modifiers.
@@ -19,15 +21,15 @@ export type Action = { id: string; label: string; scope: Scope; keys: string[]; 
 // Each action has up to 2 keys.
 export const SLOTS = 2;
 // The names of the tabs, in the order of STAGES (ui.tsx). This file does not use ui.tsx, because the views that use it run in the tests too.
-const TABS = ["Map", "Terrain", "Paint", "Shapes", "Objects", "Populate", "Config", "Export"];
+const TABS = ["Map", "Terrain", "Paint", "Shapes", "Objects", "Config", "Export"];
 export const ACTIONS: Action[] = [
 	{ id: "app.save", label: "Save the project", scope: "global", keys: ["Ctrl+KeyS"] },
 	{ id: "app.saveAs", label: "Save the project as a new file", scope: "global", keys: ["Ctrl+Shift+KeyS"] },
 	...TABS.map((name, i): Action => ({ id: `app.tab${i + 1}`, label: `Go to the ${name} tab`, scope: "global", keys: [`Ctrl+Digit${i + 1}`] })),
 	{ id: "app.settings", label: "Open or close the settings", scope: "global", keys: ["Ctrl+Comma"] },
 	{ id: "app.keySheet", label: "Show or hide the list of keys", scope: "global", keys: ["F1"] },
-	{ id: "edit.undo", label: "Undo", scope: "common", keys: ["Ctrl+KeyZ"] },
-	{ id: "edit.redo", label: "Redo", scope: "common", keys: ["Ctrl+KeyY"] },
+	{ id: "edit.undo", label: "Undo", scope: "global", keys: ["Ctrl+KeyZ"] },
+	{ id: "edit.redo", label: "Redo", scope: "global", keys: ["Ctrl+KeyY"] },
 	{ id: "tool.cancel", label: "Stop the tool, cancel the area, or clear the selection", scope: "common", keys: ["Escape"] },
 	{ id: "tool.finish", label: "End the line, the polygon, or the area", scope: "common", keys: ["Enter", "NumpadEnter"] },
 	{ id: "tool.backPoint", label: "Remove the last point", scope: "common", keys: ["Backspace"] },
@@ -36,6 +38,18 @@ export const ACTIONS: Action[] = [
 	{ id: "view.focus", label: "Go to the selection", scope: "common", keys: ["KeyF"] },
 	{ id: "view.focusNext", label: "Go to the next selected object (one at a time)", scope: "common", keys: ["Shift+KeyF"] },
 	{ id: "view.focusPrev", label: "Go to the previous selected object (one at a time)", scope: "common", keys: ["Alt+KeyF"] },
+	{ id: "go.objects", label: "Objects: the last tool or model (again: select)", scope: "switch", keys: ["KeyE"] },
+	{ id: "go.terrain", label: "Terrain: the last brush", scope: "switch", keys: ["KeyT"] },
+	{ id: "go.paint", label: "Paint: the last brush and layer", scope: "switch", keys: ["KeyB"] },
+	{ id: "go.shapes", label: "Shapes", scope: "switch", keys: ["KeyG"] },
+	{ id: "go.back", label: "Go back to the tab before", scope: "switch", keys: ["Backquote"] },
+	{ id: "obj.again", label: "Place the last model again", scope: "switch", keys: ["KeyV"] },
+	{ id: "tool.pick", label: "Pick under the mouse: the model to place, the mask layer or the color, the height to flatten", scope: "switch", keys: ["KeyC"] },
+	{ id: "view.ground", label: "Show the satellite image, the mask, or both (again: the next one)", scope: "switch", keys: ["KeyN"] },
+	{ id: "paint.smaller", label: "Make the active brush smaller", scope: "common", keys: ["BracketLeft"] },
+	{ id: "paint.larger", label: "Make the active brush larger", scope: "common", keys: ["BracketRight"] },
+	{ id: "brush.weaker", label: "Less strength (terrain) or opacity (paint)", scope: "common", keys: ["Shift+BracketLeft"] },
+	{ id: "brush.stronger", label: "More strength (terrain) or opacity (paint)", scope: "common", keys: ["Shift+BracketRight"] },
 	{ id: "cam.forward", label: "Move forward", scope: "camera", keys: ["KeyW"], hold: true },
 	{ id: "cam.back", label: "Move back", scope: "camera", keys: ["KeyS"], hold: true },
 	{ id: "cam.left", label: "Move left", scope: "camera", keys: ["KeyA"], hold: true },
@@ -55,8 +69,8 @@ export const ACTIONS: Action[] = [
 	{ id: "obj.paste", label: "Paste at the cursor", scope: "objects", keys: ["Ctrl+KeyV"] },
 	{ id: "obj.pasteSame", label: "Paste at the same place", scope: "objects", keys: ["Ctrl+Shift+KeyV"] },
 	{ id: "obj.duplicate", label: "Duplicate", scope: "objects", keys: ["Ctrl+KeyD"] },
-	{ id: "paint.smaller", label: "Make the brush smaller", scope: "paint", keys: ["BracketLeft"] },
-	{ id: "paint.larger", label: "Make the brush larger", scope: "paint", keys: ["BracketRight"] },
+	...["Raise", "Lower", "Smooth", "Flatten", "Plane", "Noise", "Stamp", "Blend"].map((n, i): Action => ({ id: `brush.${i + 1}`, label: `${n} brush`, scope: "terrain", keys: [`Digit${i + 1}`] })),
+	...Array.from({ length: 9 }, (_, i): Action => ({ id: `layer.${i + 1}`, label: `Mask layer ${i + 1} of the list`, scope: "paint", keys: [`Digit${i + 1}`] })),
 ];
 const BY_ID = new Map(ACTIONS.map((a) => [a.id, a]));
 // The mouse controls. They are fixed (the user cannot change them). The Settings tab and the list of keys show them.
@@ -66,9 +80,12 @@ export const MOUSE: { where: string; input: string; what: string }[] = [
 	{ where: "Camera", input: "Alt+left drag", what: "Orbit." },
 	{ where: "Camera", input: "Middle click (map from above)", what: "Move the camera there." },
 	{ where: "Terrain", input: "Left mouse", what: "Paint the terrain with the active brush." },
+	{ where: "Terrain", input: "Ctrl+paint (Raise, Lower)", what: "Do the opposite: lower or raise." },
+	{ where: "Terrain", input: "Shift+paint", what: "Smooth the terrain with any brush (not Stamp)." },
 	{ where: "Terrain", input: "Ctrl+click", what: "Pick a height (Flatten), a plane point (Plane), or the offset of the reference (Blend)." },
 	{ where: "Terrain", input: "Left drag (Blend, Place on)", what: "Move the reference (inside), scale it (corner), or turn it (outside). Shift: turn in steps of 15 degrees." },
-	{ where: "Paint", input: "Ctrl+click", what: "Pick a color." },
+	{ where: "Paint", input: "Shift+paint", what: "Erase: the imported mask comes back (mask)." },
+	{ where: "Paint", input: "Ctrl+click", what: "Pick the mask layer, or the color of the satellite image." },
 	{ where: "Paint", input: "Alt+click", what: "Set the clone source." },
 	{ where: "Brushes", input: "Ctrl+wheel", what: "Make the active brush larger or smaller (terrain, paint, scatter)." },
 	{ where: "Shapes", input: "Shift+click", what: "Select more shapes." },
@@ -78,13 +95,13 @@ export const MOUSE: { where: string; input: string; what: string }[] = [
 	{ where: "Objects", input: "Shift+drag of the gizmo", what: "The change applies to copies. The originals stay." },
 	{ where: "Objects", input: "Shift+click while you place", what: "Place more of the same model." },
 	{ where: "Objects", input: "Alt+wheel while you place", what: "Turn the model or the composition." },
-	{ where: "Populate", input: "Shift+paint", what: "Scatter brush: remove objects." },
+	{ where: "Objects", input: "Shift+paint", what: "Scatter brush: remove objects." },
 	{ where: "Config", input: "Shift+drag", what: "Move a name or a taxi point while a tool is active." },
 	{ where: "Lists", input: "Shift+click, Ctrl+click", what: "Select a range, add or remove one row." },
 ];
 
 // Two scopes are active at the same time: the same scope, a global or common scope, or the camera with the object editor or the paint tools.
-export const together = (a: Scope, b: Scope) => a === b || a === "global" || b === "global" || a === "common" || b === "common" || a === "camera" || b === "camera";
+export const together = (a: Scope, b: Scope) => a === b || a === "global" || b === "global" || a === "common" || b === "common" || a === "switch" || b === "switch" || a === "camera" || b === "camera";
 
 // The name of a key code in a chord: the left and the right modifier keys have one name.
 export const codeName = (code: string) => (/^Shift/.test(code) ? "Shift" : /^(Control|Meta)/.test(code) ? "Ctrl" : /^Alt/.test(code) ? "Alt" : code);

@@ -4,6 +4,15 @@ import { farShadowUniforms, fogUniforms, groundUniforms } from "./env";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Model } from "./models";
 
+// Render a scene that is not the map, in another WebGL context. The models share their materials with the 3D view, but this scene has no fog and
+// no terrain: the height texture and the far shadow texture would go to the GPU a second time.
+export function withoutMap(render: () => void) {
+	const keep = [fogUniforms.uFogK, fogUniforms.uHazeK, groundUniforms.uGOn, groundUniforms.uGHeight, farShadowUniforms.uFarShadow, farShadowUniforms.uFarOn].map((u) => ({ u: u as { value: unknown }, v: u.value as unknown }));
+	for (const { u, v } of keep) u.value = typeof v === "number" ? 0 : null;
+	render();
+	for (const { u, v } of keep) u.value = v;
+}
+
 export class Preview {
 	private renderer: THREE.WebGLRenderer;
 	private scene = new THREE.Scene();
@@ -26,25 +35,7 @@ export class Preview {
 		this.resize();
 		this.renderer.setAnimationLoop(() => {
 			this.controls.update();
-			// The models share their materials with the 3D view. The preview has no fog.
-			const [k, hk] = [fogUniforms.uFogK.value, fogUniforms.uHazeK.value];
-			fogUniforms.uFogK.value = 0;
-			fogUniforms.uHazeK.value = 0;
-			// No terrain in the preview: the height texture would go to the GPU a second time (another WebGL context).
-			const hTex = groundUniforms.uGHeight.value;
-			groundUniforms.uGOn.value = 0;
-			groundUniforms.uGHeight.value = null;
-			// The far shadow texture belongs to the 3D view context too.
-			const [far, farOn] = [farShadowUniforms.uFarShadow.value, farShadowUniforms.uFarOn.value];
-			farShadowUniforms.uFarShadow.value = null;
-			farShadowUniforms.uFarOn.value = 0;
-			this.renderer.render(this.scene, this.camera);
-			farShadowUniforms.uFarShadow.value = far;
-			farShadowUniforms.uFarOn.value = farOn;
-			groundUniforms.uGHeight.value = hTex;
-			fogUniforms.uFogK.value = k;
-			fogUniforms.uHazeK.value = hk;
-			groundUniforms.uGOn.value = 1;
+			withoutMap(() => this.renderer.render(this.scene, this.camera));
 		});
 	}
 

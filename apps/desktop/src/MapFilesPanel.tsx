@@ -17,13 +17,15 @@ const ROWS: { key: MapKey; label: string; help: string; pick: Pick; ext?: string
 export const pictureSources = (paa: string) => (/\.paa$/i.test(paa) ? [".png", ".tga"].map((x) => paa.replace(/\.paa$/i, x)) : []);
 const FROM: Record<MapSource, string> = { set: "", config: "from config.cpp", folder: "automatic", none: "" };
 
-export function MapFilesPanel({ busy, set, res, exists, onSet, notes }: {
+export function MapFilesPanel({ busy, set, res, exists, onSet, onNewFolder, notes }: {
 	busy: string;
 	set: Partial<MapFiles>;
 	res: Resolved;
 	// Each path of the panel: it exists (undefined: not checked yet).
 	exists: Record<string, boolean>;
 	onSet: (s: Partial<MapFiles>) => void;
+	// Open the dialog for a new map folder (see NewFolder.tsx).
+	onNewFolder: () => void;
 	// Problems of the map files (for example a path that is not on P:).
 	notes: string[];
 }) {
@@ -47,6 +49,9 @@ export function MapFilesPanel({ busy, set, res, exists, onSet, notes }: {
 			<div className="muted">The files and folders of the map. They can be in different folders (for example one PBO for the config, one for the WRP, and one for the layers). An empty field is automatic: the gray text shows the path from config.cpp or from the standard map folder.</div>
 			<button disabled={off} onClick={pickFolder} title="Set config.cpp of a standard map folder (config.cpp, <map>.wrp, and the data folder). All other paths become automatic.">
 				<Icon name="folder-settings-line" /> Map folder
+			</button>
+			<button disabled={off} onClick={onNewFolder} title="Make the mod folder of a new map: config.cpp, layers.cfg with the first ground layers, and RoadsLib.cfg">
+				<Icon name="folder-add-line" /> New map folder
 			</button>
 			{ROWS.map(({ key, label, help, pick, ext }) => {
 				const path = res.files[key];

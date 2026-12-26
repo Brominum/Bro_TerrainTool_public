@@ -1,10 +1,11 @@
-// Road decal tool in the 3D view (Populate tab): a click near a road line puts decals of the selected sets along the full road (see
+// Road decal tool in the 3D view (Objects tab): a click near a road line puts decals of the selected sets along the full road (see
 // roaddecals.ts). The road under the mouse shows in yellow. The decals go into the layer "Road decals" as one fill entry for each road,
 // so the Layers panel can delete them. A click on a road with decals from this tool replaces them with new decals. Each click is one undo step.
 import * as THREE from "three";
 import vanilla from "./vanilla.json";
 import { DECAL_SETS, DEFAULT_DECALS, decalModels, decalPlaces, type DecalModel, type DecalSettings } from "./roaddecals";
 import type { Editor } from "./editor";
+import type { ModelLibrary } from "./models";
 import { curve, roadId, segDist, type Shape } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
 import { NEW, type Change, type Fill } from "./store";
@@ -33,6 +34,7 @@ export class RoadDecalTool {
 	onChange?: () => void;
 	onError?: Say;
 	private sizes = new Map<string, Promise<DecalModel | null>>();
+	private sizesOf?: ModelLibrary;
 	private line: THREE.Line;
 	private busy = false;
 
@@ -56,7 +58,6 @@ export class RoadDecalTool {
 		this.ed.enabled = !on;
 		if (on) {
 			this.ed.startPlace(null);
-			this.ed.select([]);
 		} else this.draw();
 		this.onChange?.();
 	}
@@ -95,6 +96,9 @@ export class RoadDecalTool {
 
 	// The size of a decal model, or null when it does not load.
 	private size(model: string): Promise<DecalModel | null> {
+		// A model scan gives a new library: a model that did not load can load now.
+		if (this.sizesOf !== this.ed.lib) this.sizes.clear();
+		this.sizesOf = this.ed.lib;
 		let p = this.sizes.get(model);
 		if (!p) {
 			p = (async () => {

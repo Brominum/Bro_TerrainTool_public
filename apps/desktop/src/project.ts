@@ -23,6 +23,8 @@ export interface ProjectFile {
 	layers: Layer[];
 	order: number[];
 	fills: Fill[];
+	// The mission classes without a model (see ObjectStore.missionClasses).
+	missionClasses?: string[];
 	shapes?: Shape[];
 	// The shape layers (shape groups) that are hidden or locked, and the active layer (null: by kind).
 	shapeGroups?: { hidden: string[]; locked: string[]; active: string | null };
@@ -81,6 +83,7 @@ export function storeFromBytes(p: ProjectFile, bin: Uint8Array, raw: Uint8Array)
 	st.order = p.order;
 	st.fills = p.fills;
 	st.shapes = (p.shapes ?? []).map(upgradeShape);
+	st.missionClasses = new Set(p.missionClasses);
 	const d = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
 	if (bin.length < 8 || String.fromCharCode(...bin.subarray(0, 4)) !== "TTO1") throw "objects.bin: not an object file";
 	const n = d.getUint32(4, true);

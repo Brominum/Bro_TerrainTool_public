@@ -1,13 +1,16 @@
 // The open map config.cpp of the Config tab: the text in the tool, the text on the disk (at the last read or save), and the model of
 // the text (see mapconfig.ts). Each edit is one step of the editor undo list. A save writes <file>.bak (the old file) first.
 // The text has the text of the #include files (see cfginclude.ts). A save writes only the files that changed.
+// The document also has layers.cfg and the new ground textures of its layers (see ground.ts), so that one edit, one undo step, and one save can
+// change all of them.
 // Each file stays in its encoding: UTF-8 (with or without BOM), else Latin-1 (one byte for each character).
 import { pathsExist, readBytes, writeBytes } from "./data";
 import type { Editor } from "./editor";
 import { collapseIncludes, expandIncludes, type IncFile } from "./cfginclude";
 import { parse, type CfgDoc } from "./cfgtext";
 import { readConfig, readVanilla, VANILLA_CONFIGS, type MapConfig, type Vanilla } from "./mapconfig";
-import { workRoot } from "./mapfiles";
+import { copyFiles, readLayers, type DocState, type GroundCopy, type LayersCfg } from "./ground";
+import { diskPath, samePath, workRoot } from "./mapfiles";
 import type { Say } from "./messages";
 
 // The text of a file and its encoding.
@@ -52,7 +55,14 @@ export interface SaveFile {
 	text: string;
 }
 
-export type ConfigPage = "names" | "airports" | "clutter" | "world" | "outside" | "check";
+// A texture file that a save copies (disk paths). `replaces`: the new file is on the disk already.
+export interface SaveCopy {
+	from: string;
+	to: string;
+	replaces: boolean;
+}
+
+export type ConfigPage = "names" | "airports" | "ground" | "world" | "outside" | "check";
 
 export class ConfigDoc {
 	path: string | null = null;
@@ -64,8 +74,16 @@ export class ConfigDoc {
 	// The parsed vanilla map configs (for the lighting table of the world, see lighting.ts). Empty when P:\a3 has none.
 	private vanillaParsed?: CfgDoc[];
 	page: ConfigPage = "names";
-	// The selected layer of the Clutter page (layers.cfg order).
+	// The selected layer of the Ground page (layers.cfg order).
 	layer: number | null = null;
+	// layers.cfg: its path, the text in the tool, the text on the disk (at the last read or save), and the model of the text.
+	layersPath: string | null = null;
+	layersText = "";
+	private layersDisk = "";
+	private layersFile: FileText = { text: "", utf8: true, bom: false };
+	layers?: LayersCfg;
+	// The ground textures that the next save copies into the map.
+	copies: GroundCopy[] = [];
 	// Each read of the file is a new generation. An undo step of an older generation does nothing.
 	private gen = 0;
 	// The #include files (see cfginclude.ts), and the #include lines without a file.
@@ -79,7 +97,40 @@ export class ConfigDoc {
 	constructor(private ed: () => Editor | null) {}
 
 	get dirty(): boolean {
-		return !!this.path && this.text !== this.disk;
+		return (!!this.path && this.text !== this.disk) || this.layersDirty;
+	}
+	get layersDirty(): boolean {
+		return !!this.layersPath && (this.layersText !== this.layersDisk || this.copies.length > 0);
+	}
+
+	// Read layers.cfg (null: no layers.cfg). The changes of the tool stay when the file on the disk is the same as at the last read, and
+	// also without `force` when there are changes.
+	async loadLayers(path: string | null, force = false) {
+		const f = path && (await pathsExist([path]))[0] ? decode(await readBytes(path)) : null;
+		const same = !!f && !!path && !!this.layersPath && samePath(path, this.layersPath);
+		if (same && !force && (this.layersDirty || f.text === this.layersDisk)) return;
+		this.layersPath = f ? path : null;
+		this.layersFile = f ?? { text: "", utf8: true, bom: false };
+		this.layersDisk = this.layersFile.text;
+		this.gen++;
+		this.setState({ text: this.text, layers: this.layersDisk, copies: [] });
+	}
+
+	// The text of layers.cfg and the new textures for the 3D view (see layerDetail), when the file on the disk is not the same.
+	get ground(): { text: string; copies: Record<string, string> } | undefined {
+		return this.layersDirty ? { text: this.layersText, copies: Object.fromEntries(this.copies.map((c) => [c.material.toLowerCase(), c.co])) } : undefined;
+	}
+
+	private get state(): DocState {
+		return { text: this.text, layers: this.layersText, copies: this.copies };
+	}
+
+	private setState(s: DocState) {
+		if (s.layers !== this.layersText || !this.layers !== !this.layersPath) this.layers = this.layersPath ? readLayers(s.layers) : undefined;
+		this.layersText = s.layers;
+		this.copies = s.copies;
+		if (s.text !== this.text) this.set(s.text);
+		else this.onChange?.();
 	}
 
 	// Read the file and its #include files (a missing file gives an empty text: the first save makes it).
@@ -121,32 +172,37 @@ export class ConfigDoc {
 		this.onChange?.();
 	}
 
-	// Change the text as one undo step. `after` runs after the change, the undo, and the redo (for example to set the selection).
+	// Change the text of config.cpp as one undo step. `after` runs after the change, the undo, and the redo (for example to set the selection).
 	edit(label: string, f: (text: string) => string, after?: () => void): boolean {
 		if (!this.path) {
 			this.onError?.("Set the map config.cpp on the Map tab (Map files) first. The Config tab edits it.", "warning");
 			return false;
 		}
-		let next: string;
+		return this.editAll(label, (s) => ({ ...s, text: f(s.text) }), after);
+	}
+
+	// Change config.cpp, layers.cfg, and the new textures as one undo step.
+	editAll(label: string, f: (s: DocState) => DocState, after?: () => void): boolean {
+		const before = this.state;
+		let next: DocState;
 		try {
-			next = f(this.text);
+			next = f(before);
 		} catch (e) {
 			this.onError?.(String(e), "error");
 			return false;
 		}
-		if (next === this.text) return false;
-		const before = this.text;
+		if (next.text === before.text && next.layers === before.layers && next.copies === before.copies) return false;
 		const gen = this.gen;
-		this.set(next);
+		this.setState(next);
 		after?.();
 		const ed = this.ed();
 		let now = "after";
 		ed?.pushStep({
-			label: `config.cpp: ${label}`,
+			label: `Config: ${label}`,
 			changes: [],
 			flip: () => {
 				if (gen !== this.gen) return;
-				this.set(now === "after" ? before : next);
+				this.setState(now === "after" ? before : next);
 				now = now === "after" ? "before" : "after";
 				after?.();
 			},
@@ -154,35 +210,60 @@ export class ConfigDoc {
 		return true;
 	}
 
-	// The files that a save changes: the main file and the #include files with a different text now.
+	// The text files that a save changes: the RVMAT files of the new textures, layers.cfg, config.cpp, and the #include files with a
+	// different text now.
 	async saveFiles(): Promise<SaveFile[]> {
-		const path = this.path;
-		if (!path) return [];
 		const out: SaveFile[] = [];
+		for (const c of this.copies) {
+			const path = diskPath(c.material);
+			const disk = await diskOf(path);
+			if (disk !== c.rvmat) out.push({ path, disk, read: disk, text: c.rvmat });
+		}
+		if (this.layersPath && this.layersText !== this.layersDisk) out.push({ path: this.layersPath, disk: await diskOf(this.layersPath), read: this.layersDisk, text: this.layersText });
+		if (!this.path) return out;
 		for (const [key, text] of collapseIncludes(this.text, this.includes)) {
-			const p = key || path;
+			const p = key || this.path;
 			const read = this.files.get(p)?.text ?? null;
 			if (text !== read) out.push({ path: p, disk: await diskOf(p), read, text });
 		}
 		return out;
 	}
 
+	// The texture files that a save copies.
+	async saveCopies(): Promise<SaveCopy[]> {
+		const list = this.copies.flatMap(copyFiles).map((f) => ({ from: diskPath(f.from), to: diskPath(f.to) }));
+		const ok = await pathsExist(list.map((f) => f.to));
+		return list.map((f, i) => ({ ...f, replaces: ok[i] }));
+	}
+
 	// Write the changed files. The old file goes to <file>.bak first. Throws when a file changed on the disk after the last read,
-	// unless `force`.
+	// unless `force`. The textures go first: a missing source texture stops the save before a text file changes.
 	async save(force = false): Promise<string> {
-		if (!this.path) throw "No config.cpp is open";
-		const list = await this.saveFiles();
+		if (!this.path && !this.layersPath) throw "No config.cpp and no layers.cfg is open";
+		const [list, copies] = [await this.saveFiles(), await this.saveCopies()];
 		if (!force && list.some((f) => f.disk !== null && f.disk !== f.read)) throw "changed";
+		const bytes = await Promise.all(copies.map((c) => readBytes(c.from)));
+		for (let i = 0; i < copies.length; i++) {
+			if (copies[i].replaces) await writeBytes(`${copies[i].to}.bak`, await readBytes(copies[i].to));
+			await writeBytes(copies[i].to, bytes[i]);
+		}
 		for (const f of list) {
-			const enc = this.files.get(f.path) ?? { utf8: true, bom: false };
+			const layers = !!this.layersPath && samePath(f.path, this.layersPath);
+			const enc = layers ? this.layersFile : (this.files.get(f.path) ?? { utf8: true, bom: false });
 			if (f.disk !== null) await writeBytes(`${f.path}.bak`, encode(f.disk, enc));
 			await writeBytes(f.path, encode(f.text, enc));
-			this.files.set(f.path, { ...enc, text: f.text });
+			if (layers) this.layersFile = { ...this.layersFile, text: f.text };
+			else if (this.files.has(f.path)) this.files.set(f.path, { ...enc, text: f.text });
 		}
+		// The RVMAT files of the tiles have the textures of the layers.
+		const tiles = this.layersDirty ? " Export the layers again (Export tab): the tiles have the old layers." : "";
 		this.disk = this.text;
+		this.layersDisk = this.layersText;
+		// A redo of an old step can bring a copy back. The next save then writes the same files again.
+		this.copies = [];
 		this.onChange?.();
-		if (!list.length) return "No changes to save.";
-		return `Saved ${list.map((f) => f.path).join(", ")}${list.some((f) => f.disk !== null) ? " (the old files are .bak)" : ""}.`;
+		if (!list.length && !copies.length) return "No changes to save.";
+		return `Saved ${[...copies.map((c) => c.to), ...list.map((f) => f.path)].join(", ")}${list.some((f) => f.disk !== null) ? " (the old files are .bak)" : ""}.${tiles}`;
 	}
 
 	// The vanilla surfaces, characters, and clutter classes from <work drive>\a3\map_*\config.cpp (read one time).

@@ -20,6 +20,8 @@ pub struct Settings {
 	/// Random yaw from 0 to 360. Off: yaw 0.
 	pub random_yaw: bool,
 	pub scale: [f64; 2],
+	/// The scale of each model. It multiplies the random scale. An empty list: 1. `sizes` and `crowns` have it already.
+	pub scales: Vec<f32>,
 	/// Pitch and roll follow the terrain. Assumed rotation order, see transform.ts.
 	pub tilt: bool,
 	/// Largest random lean in degrees (pitch and roll in a random direction). 0 is off.
@@ -56,6 +58,28 @@ pub struct Settings {
 	pub own_size: bool,
 	/// Crown radius and height of each model of the recipe at scale 1, in meters. The same order as `weights`.
 	pub sizes: Vec<[f32; 2]>,
+	/// The distance between two objects of the fill comes from their crowns, and `spacing` is not used (see `crown_distance`). The tool
+	/// places the large trees first, then the small trees, then the bushes (in each tier, the model with the largest crown first).
+	pub crown_spacing: bool,
+	/// How much the crowns of two objects of the same tier can overlap: 0 (they touch) to 1 (no distance).
+	pub overlap: f64,
+	/// Mean crown radius of each model at scale 1, in meters, and its tier: 0 large tree, 1 small tree, 2 bush. The same order as `weights`.
+	pub crowns: Vec<f32>,
+	pub tiers: Vec<u8>,
+	/// The species of each model: the index of the first model of the same species. The models of a species share their patches. An empty
+	/// list: each model is a species of its own.
+	pub species: Vec<u32>,
+	/// Patches (only with crown spacing): each model grows in areas of its own among the models of its tier. 0: the models mix at
+	/// random, 1: only the patches. `patch_size` is the size of the patches in meters.
+	pub patches: f64,
+	pub patch_size: f64,
+	/// More bushes at the edge of the area (only with crown spacing): 2 is three times the density at the edge, and it falls to the usual
+	/// density across `edge_width` meters. The large trees are fewer there, down to half.
+	pub edge_bushes: f64,
+	pub edge_width: f64,
+	/// Only the objects in this rectangle (local meters: west, south, east, north), for the live preview. The fill then works only on the
+	/// mask tiles of the rectangle and their neighbours. With crown spacing, nearly all objects are the same as in the full fill.
+	pub window: Option<[f64; 4]>,
 }
 
 impl Default for Settings {
@@ -66,6 +90,7 @@ impl Default for Settings {
 			spacing: 3.0,
 			random_yaw: true,
 			scale: [1.0, 1.0],
+			scales: Vec::new(),
 			tilt: false,
 			lean: 0.0,
 			seed: 1,
@@ -85,6 +110,16 @@ impl Default for Settings {
 			shape_gap: 0.0,
 			own_size: false,
 			sizes: Vec::new(),
+			crown_spacing: false,
+			overlap: 0.35,
+			crowns: Vec::new(),
+			tiers: Vec::new(),
+			species: Vec::new(),
+			patches: 0.0,
+			patch_size: 40.0,
+			edge_bushes: 0.0,
+			edge_width: 15.0,
+			window: None,
 		}
 	}
 }
@@ -192,6 +227,63 @@ impl<'a> Obstacles<'a> {
 	}
 }
 
+/// Number of tiers (see `Settings::tiers`).
+const TIERS: usize = 3;
+
+/// The smallest distance between two objects with crown spacing. a, b: tier and crown radius. In the same tier, the crowns overlap by
+/// `overlap` at most. A smaller plant can stand under the crown of a larger one: it keeps only half of its own crown and 0.5 m from
+/// the trunk. The scatter brush has the same rule (fillrules.ts).
+fn crown_distance(a: (usize, f64), b: (usize, f64), overlap: f64) -> f64 {
+	if a.0 == b.0 {
+		return (1.0 - overlap.clamp(0.0, 1.0)) * (a.1 + b.1);
+	}
+	0.5 + 0.5 * if a.0 > b.0 { a.1 } else { b.1 }
+}
+
+/// The placed objects of each tier in a grid, for crown spacing. `max`: the largest crown radius of each tier.
+struct Crowns {
+	overlap: f64,
+	max: [f64; TIERS],
+	cell: [f64; TIERS],
+	grid: [HashMap<(i32, i32), Vec<[f32; 3]>>; TIERS],
+}
+
+impl Crowns {
+	fn new(max: [f64; TIERS], overlap: f64) -> Crowns {
+		let cell = std::array::from_fn(|t| (0..TIERS).map(|u| crown_distance((t, max[t]), (u, max[u]), overlap)).fold(1.0, f64::max));
+		Crowns {
+			overlap,
+			max,
+			cell,
+			grid: Default::default(),
+		}
+	}
+	/// True when a crown of the radius `r` is too near to a placed object.
+	fn blocked(&self, x: f64, y: f64, tier: usize, r: f64) -> bool {
+		(0..TIERS).any(|t| {
+			if self.grid[t].is_empty() {
+				return false;
+			}
+			let (d, c) = (crown_distance((tier, r), (t, self.max[t]), self.overlap), self.cell[t]);
+			let k = |v: f64| (v / c).floor() as i32;
+			(k(x - d)..=k(x + d)).any(|cx| {
+				(k(y - d)..=k(y + d)).any(|cy| {
+					self.grid[t].get(&(cx, cy)).is_some_and(|v| {
+						v.iter().any(|p| {
+							let d = crown_distance((tier, r), (t, p[2] as f64), self.overlap);
+							(p[0] as f64 - x).powi(2) + (p[1] as f64 - y).powi(2) < d * d
+						})
+					})
+				})
+			})
+		})
+	}
+	fn add(&mut self, x: f64, y: f64, tier: usize, r: f64) {
+		let c = self.cell[tier];
+		self.grid[tier].entry(((x / c).floor() as i32, (y / c).floor() as i32)).or_default().push([x as f32, y as f32, r as f32]);
+	}
+}
+
 /// Small random generator (SplitMix64).
 struct Rng(u64);
 
@@ -217,6 +309,163 @@ fn noise(seed: u64, x: f64, y: f64) -> f64 {
 	let (u, w) = (s(x - i), s(y - j));
 	let (i, j) = (i as i64, j as i64);
 	(v(i, j) * (1.0 - u) + v(i + 1, j) * u) * (1.0 - w) + (v(i, j + 1) * (1.0 - u) + v(i + 1, j + 1) * u) * w
+}
+
+impl Settings {
+	fn tier(&self, e: usize) -> usize {
+		(self.tiers.get(e).copied().unwrap_or(0) as usize).min(TIERS - 1)
+	}
+	fn species(&self, e: usize) -> usize {
+		self.species.get(e).map_or(e, |&k| k as usize)
+	}
+	fn crown(&self, e: usize) -> f64 {
+		self.crowns.get(e).copied().unwrap_or(1.0).max(0.0) as f64
+	}
+}
+
+// How sharp the border between two patches is.
+const PATCH_EDGE: f64 = 14.0;
+
+/// The patches of the species (see `Settings::patches`). Each species has its own noise, and the species of a tier share each point: a
+/// species with a high noise there gets the most of it. The tiers use the same noise, so small spruces grow near large spruces. The
+/// scatter brush has the same rule (fillrules.ts).
+#[derive(Debug, Clone, Serialize)]
+pub struct Patches {
+	/// For each model: the value that makes the mean part of its species equal to `parts`.
+	pub offsets: Vec<f64>,
+	/// The part of the area that the species of each model gets in its tier: weight x crown radius of its models. So the large crowns get
+	/// more space.
+	pub parts: Vec<f64>,
+	#[serde(skip)]
+	seeds: Vec<u64>,
+	#[serde(skip)]
+	tiers: Vec<usize>,
+	// The species of each model, and for each tier one model of each species.
+	#[serde(skip)]
+	species: Vec<usize>,
+	#[serde(skip)]
+	groups: [Vec<usize>; TIERS],
+	#[serde(skip)]
+	on: bool,
+	#[serde(skip)]
+	strength: f64,
+	#[serde(skip)]
+	size: f64,
+}
+
+impl Patches {
+	/// `points`: sample points of the area, to find the offsets. Without points: points of a very large area.
+	pub fn new(s: &Settings, points: &[[f64; 2]]) -> Patches {
+		let n = s.weights.len();
+		let w: Vec<f64> = (0..n).map(|e| s.weights[e].max(0.0) * s.crown(e).max(0.1)).collect();
+		let tiers: Vec<usize> = (0..n).map(|e| s.tier(e)).collect();
+		let species: Vec<usize> = (0..n).map(|e| s.species(e)).collect();
+		let sum = |e: usize, own: bool| (0..n).filter(|&k| tiers[k] == tiers[e] && (!own || species[k] == species[e])).map(|k| w[k]).sum::<f64>();
+		let parts: Vec<f64> = (0..n).map(|e| if w[e] > 0.0 { sum(e, true) / sum(e, false) } else { 0.0 }).collect();
+		// One model for each species of a tier.
+		let groups = std::array::from_fn(|t| {
+			(0..n)
+				.filter(|&e| w[e] > 0.0 && tiers[e] == t && !(0..e).any(|k| w[k] > 0.0 && tiers[k] == t && species[k] == species[e]))
+				.collect()
+		});
+		let mut p = Patches {
+			offsets: parts.iter().map(|q| q.max(1e-9).ln()).collect(),
+			// The species index can be larger than the number of models only with wrong settings.
+			seeds: (0..=species.iter().copied().max().unwrap_or(0).max(n) as u64).map(|e| Rng(s.seed.wrapping_add(0x5EED_0000 + e)).next()).collect(),
+			on: s.crown_spacing && s.patches > 0.0,
+			strength: s.patches.clamp(0.0, 1.0),
+			size: s.patch_size.max(1.0),
+			parts,
+			tiers,
+			species,
+			groups,
+		};
+		if !p.on {
+			return p;
+		}
+		let mut rng = Rng(s.seed);
+		let far: Vec<[f64; 2]> = if points.is_empty() {
+			(0..4096).map(|_| [rng.f() * 1000.0 * p.size, rng.f() * 1000.0 * p.size]).collect()
+		} else {
+			Vec::new()
+		};
+		let points = if points.is_empty() { &far } else { points };
+		let noises: Vec<Vec<f64>> = points.iter().map(|q| (0..n).map(|e| p.noise(e, q[0], q[1])).collect()).collect();
+		for _ in 0..40 {
+			let mut mean = vec![0.0; n];
+			for z in &noises {
+				for g in &p.groups {
+					let v = |e: usize| (p.offsets[e] + PATCH_EDGE * z[e]).exp();
+					let sum: f64 = g.iter().map(|&e| v(e)).sum();
+					g.iter().for_each(|&e| mean[e] += v(e) / sum / noises.len() as f64);
+				}
+			}
+			for g in &p.groups {
+				for &e in g {
+					p.offsets[e] += (p.parts[e] / mean[e].max(1e-6)).ln();
+				}
+			}
+		}
+		// The other models of a species get the value of its first model.
+		for e in 0..n {
+			if let Some(&k) = p.groups[p.tiers[e]].iter().find(|&&k| p.species[k] == p.species[e]) {
+				p.offsets[e] = p.offsets[k];
+			}
+		}
+		p
+	}
+	/// The noise of the species of a model at a point. Each species has its own direction, so the patches do not follow the axes of the map.
+	fn noise(&self, e: usize, x: f64, y: f64) -> f64 {
+		let e = self.species[e];
+		let (sn, cs) = (e as f64 * 2.4 + 0.5).sin_cos();
+		noise(self.seeds[e], (x * cs + y * sn) / self.size, (y * cs - x * sn) / self.size)
+	}
+	/// The part of a point that the species of the model gets in its tier. The mean of the area is `parts`.
+	fn share(&self, e: usize, x: f64, y: f64) -> f64 {
+		let g = &self.groups[self.tiers[e]];
+		if !self.on || g.len() < 2 {
+			return self.parts[e];
+		}
+		let v = |k: usize| (self.offsets[k] + PATCH_EDGE * self.noise(k, x, y)).exp();
+		let sum: f64 = g.iter().map(|&k| v(k)).sum();
+		(1.0 - self.strength) * self.parts[e] + self.strength * v(e) / sum
+	}
+}
+
+/// Up to 4096 random points of the selected layers (local meters), for `Patches`.
+fn sample_points(mask: &Mask, sel: &[bool; 256], mx: f64, my: f64, size_y: f64, seed: u64) -> Vec<[f64; 2]> {
+	let mut out = Vec::new();
+	let mut rng = Rng(seed ^ 0x9A7C_4E55);
+	// The full map first: this is fast, and enough when the layers cover 1 % of the map or more.
+	for _ in 0..400_000 {
+		let (fx, fy) = (rng.f() * mask.width as f64, rng.f() * mask.height as f64);
+		if sel[mask.get(fx as u32, fy as u32) as usize] {
+			out.push([fx * mx, size_y - fy * my]);
+			if out.len() == 4096 {
+				return out;
+			}
+		}
+	}
+	out.clear();
+	let (cols, rows) = (mask.width.div_ceil(TILE), mask.height.div_ceil(TILE));
+	let rect = |i: u32| [(i % cols) * TILE, (i / cols) * TILE, ((i % cols + 1) * TILE).min(mask.width), ((i / cols + 1) * TILE).min(mask.height)];
+	let tiles = crate::par_map((cols * rows) as usize, |i| {
+		let r = rect(i as u32);
+		(r[1]..r[3]).any(|y| (r[0]..r[2]).any(|x| sel[mask.get(x, y) as usize])).then_some(r)
+	});
+	let tiles: Vec<[u32; 4]> = tiles.into_iter().flatten().collect();
+	for _ in 0..if tiles.is_empty() { 0 } else { 400_000 } {
+		let r = tiles[rng.next() as usize % tiles.len()];
+		// A full tile size also for the smaller tiles at the map edge, so that each pixel has the same chance.
+		let (fx, fy) = (r[0] as f64 + rng.f() * TILE as f64, r[1] as f64 + rng.f() * TILE as f64);
+		if fx < r[2] as f64 && fy < r[3] as f64 && sel[mask.get(fx as u32, fy as u32) as usize] {
+			out.push([fx * mx, size_y - fy * my]);
+			if out.len() == 4096 {
+				break;
+			}
+		}
+	}
+	out
 }
 
 /// Height change for each meter to the east and to the north.
@@ -328,6 +577,8 @@ pub fn estimate(mask: &Mask, t: &Heights, s: &Settings) -> f64 {
 pub struct Report {
 	pub objects: Vec<Placed>,
 	pub truncated: bool,
+	/// Objects of the density that found no free place (the spacing is too large for the density).
+	pub missed: usize,
 }
 
 /// Place the objects. The fill stops at `limit` objects.
@@ -350,10 +601,30 @@ pub fn run_with(mask: &Mask, t: &Heights, s: &Settings, limit: usize, progress: 
 	let sel = selection(s);
 	let (mx, my) = pixel_size(mask, t);
 	let size_y = t.nrows as f64 * t.cellsize;
+	// The edge bushes need bushes in the recipe.
+	let rim = if s.crown_spacing && s.edge_width > 0.0 && (0..s.weights.len()).any(|e| s.weights[e] > 0.0 && s.tier(e) == 2) {
+		s.edge_bushes.max(0.0)
+	} else {
+		0.0
+	};
 	// shortcut: the edge distance uses the east pixel size. Use both sizes if a map has pixels that are not square.
-	let edge = s.inset.max(0.0) + s.feather.max(0.0);
+	let edge = s.inset.max(0.0) + s.feather.max(0.0).max(if rim > 0.0 { s.edge_width } else { 0.0 });
 	let margin = (edge / mx).ceil() as i64 + 1;
-	let spacing = s.spacing.max(0.0);
+	let spacing = if s.crown_spacing { 0.0 } else { s.spacing.max(0.0) };
+	// The weights of each pass. Crown spacing: one pass for each model, so that a large crown that needs more tries does not lose its place
+	// to a small one, and the weights stay correct. Else: one pass for all models.
+	let (tier, crown) = (|e: usize| s.tier(e), |e: usize| s.crown(e));
+	let patched = s.crown_spacing && s.patches > 0.0;
+	let patches = Patches::new(s, &if patched { sample_points(mask, &sel, mx, my, size_y, s.seed) } else { Vec::new() });
+	let passes: Vec<(f64, Vec<f64>)> = if s.crown_spacing {
+		let mut order: Vec<usize> = (0..s.weights.len()).filter(|&e| s.weights[e] > 0.0).collect();
+		order.sort_by(|&a, &b| tier(a).cmp(&tier(b)).then(crown(b).total_cmp(&crown(a))));
+		order.into_iter().map(|e| (s.weights[e], (0..s.weights.len()).map(|k| if k == e { s.weights[e] } else { 0.0 }).collect())).collect()
+	} else {
+		vec![(total, s.weights.clone())]
+	};
+	let large = s.scale[0].abs().max(s.scale[1].abs());
+	let mut crowns = Crowns::new(std::array::from_fn(|t| (0..s.weights.len()).filter(|&e| tier(e) == t).map(|e| crown(e) * large).fold(0.0, f64::max)), s.overlap);
 	let mut grid: HashMap<(i32, i32), Vec<[f32; 2]>> = HashMap::new();
 	let cell = |x: f64, y: f64, size: f64| ((x / size).floor() as i32, (y / size).floor() as i32);
 	// Own distance of a new object: its crown radius, and the side movement of its top for the tilt (pitch and roll together).
@@ -382,127 +653,196 @@ pub fn run_with(mask: &Mask, t: &Heights, s: &Settings, limit: usize, progress: 
 	};
 	let max_slope = s.max_slope.clamp(0.0, 90.0).to_radians().tan();
 	let mut out = Vec::new();
+	let mut missed = 0;
 	let (cols, rows) = (mask.width.div_ceil(TILE), mask.height.div_ceil(TILE));
-	for ty in 0..rows {
+	// The tiles of the window, and the tiles before them (north and west) that have objects near their border.
+	let inside = |x: f64, y: f64| s.window.is_none_or(|w| x >= w[0] && y >= w[1] && x <= w[2] && y <= w[3]);
+	let tile_of = |v: f64, n: u32| ((v / TILE as f64).floor().max(0.0) as u32).min(n - 1);
+	let (tx, ty) = s.window.map_or((0..cols, 0..rows), |w| {
+		let (x0, x1) = (tile_of(w[0] / mx, cols), tile_of(w[2] / mx, cols));
+		let (y0, y1) = (tile_of((size_y - w[3]) / my, rows), tile_of((size_y - w[1]) / my, rows));
+		(x0.saturating_sub(1)..(x1 + 2).min(cols), y0.saturating_sub(1)..y1 + 1)
+	});
+	for ty in ty {
 		if !progress(ty as f64 / rows as f64) {
 			return Err(crate::CANCELLED.into());
 		}
-		for tx in 0..cols {
+		for tx in tx.clone() {
 			let r = [tx * TILE, ty * TILE, ((tx + 1) * TILE).min(mask.width), ((ty + 1) * TILE).min(mask.height)];
 			let any = (r[1]..r[3]).any(|y| (r[0]..r[2]).any(|x| sel[mask.get(x, y) as usize]));
 			if !any {
 				continue;
 			}
+			// The part of the tile that is on the selected layers.
+			let selected = if s.crown_spacing {
+				(r[1]..r[3]).map(|y| (r[0]..r[2]).filter(|&x| sel[mask.get(x, y) as usize]).count()).sum::<usize>() as f64 / ((r[2] - r[0]) * (r[3] - r[1])) as f64
+			} else {
+				1.0
+			};
 			let win = [r[0] as i64 - margin, r[1] as i64 - margin, r[2] as i64 + margin, r[3] as i64 + margin];
 			let dist = (edge > 0.0).then(|| distance(mask, &sel, win));
 			let ww = (win[2] - win[0]) as usize;
-			let mut rng = Rng(s.seed ^ ((ty * cols + tx) as u64 + 1).wrapping_mul(0xA24B_AED4_963E_E407));
+			let tile_seed = s.seed ^ ((ty * cols + tx) as u64 + 1).wrapping_mul(0xA24B_AED4_963E_E407);
+			let mut rng = Rng(tile_seed);
 			let (tw, th) = ((r[2] - r[0]) as f64, (r[3] - r[1]) as f64);
-			let n = s.density.max(0.0) / 10_000.0 * tw * mx * th * my;
-			let count = n.floor() as u64 + (rng.f() < n.fract()) as u64;
-			'candidate: for _ in 0..count {
-				// The first position decides if the candidate counts (area, rules, feather, noise). A candidate that is too near to another
-				// object of the fill then looks for a free position that obeys the area and the rules. So the density does not fall in tiles
-				// that are only partly selected.
-				for attempt in 0..30 {
-					let first = attempt == 0;
-					let fx = r[0] as f64 + rng.f() * tw;
-					let fy = r[1] as f64 + rng.f() * th;
-					let (px, py) = (fx as u32, fy as u32);
-					if !sel[mask.get(px, py) as usize] {
-						if first {
-							continue 'candidate;
-						}
-						continue;
+			let area = tw * mx * th * my;
+			// The passes are inside the tile, not around all tiles: the distance rule is the same in the two directions, so a bush of the
+			// last tile stops a large tree of this tile only when it stands at the trunk.
+			for (pass, weights) in &passes {
+				// The model of the pass (crown spacing). The patches and the edge bushes make more candidates (`more` times), and the position
+				// then decides which of them count (`p`). So the mean density stays, and only the places change.
+				let e = weights.iter().position(|&w| w > 0.0).unwrap_or(0);
+				let (extra, part) = (if tier(e) == 2 { rim } else { 0.0 }, if patched { patches.parts[e] } else { 1.0 });
+				let more = (1.0 + extra) / part;
+				// Tries that are not on the selected layers, or that the patches and the clumps reject, must not use up the 30 tries for a free place.
+				// Without crown spacing the number stays 30, so that the old seeds give the same result.
+				let tries = if s.crown_spacing {
+					30 * (more / (selected * (1.0 - 0.5 * s.noise.clamp(0.0, 1.0)))).ceil().clamp(1.0, 60.0) as u32
+				} else {
+					30
+				};
+				let n = s.density.max(0.0) / 10_000.0 * area * (pass / total) * more;
+				let pass_seed = Rng(tile_seed ^ (e as u64 + 1).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).next();
+				if s.crown_spacing {
+					rng = Rng(pass_seed);
+				}
+				let count = n.floor() as u64 + (rng.f() < n.fract()) as u64;
+				'candidate: for i in 0..count {
+					// Crown spacing: each candidate has its own random sequence. So a change near the tile border (or of one other object)
+					// changes only the objects near it, and the live preview shows the objects of the full fill.
+					if s.crown_spacing {
+						rng = Rng(Rng(pass_seed ^ (i + 1).wrapping_mul(0x9FB2_1C65_1E98_DF25)).next());
 					}
-					let (x, y) = (fx * mx, size_y - fy * my);
-					let mut p = 1.0;
-					if let Some(d) = &dist {
-						let d = d[(py as i64 - win[1]) as usize * ww + (px as i64 - win[0]) as usize] as f64 * mx;
-						if d < s.inset {
+					let mut counts = true;
+					// The first position decides if the candidate counts (area, rules, feather, noise). A candidate that is too near to another
+					// object of the fill then looks for a free position that obeys the area and the rules. So the density does not fall in tiles
+					// that are only partly selected.
+					for attempt in 0..tries {
+						let first = attempt == 0;
+						let fx = r[0] as f64 + rng.f() * tw;
+						let fy = r[1] as f64 + rng.f() * th;
+						let (px, py) = (fx as u32, fy as u32);
+						if !sel[mask.get(px, py) as usize] {
 							if first {
 								continue 'candidate;
 							}
 							continue;
 						}
-						if s.feather > 0.0 && d < s.inset + s.feather {
-							p *= (d - s.inset) / s.feather;
-						}
-					}
-					if s.noise > 0.0 {
-						p *= 1.0 - s.noise.min(1.0) * (1.0 - noise(s.seed, x / s.noise_scale.max(1.0), y / s.noise_scale.max(1.0)));
-					}
-					if p < 1.0 && rng.f() >= p {
+						let (x, y) = (fx * mx, size_y - fy * my);
 						if first {
+							counts = inside(x, y);
+						}
+						let mut p = 1.0;
+						if let Some(d) = &dist {
+							let d = d[(py as i64 - win[1]) as usize * ww + (px as i64 - win[0]) as usize] as f64 * mx;
+							if d < s.inset {
+								if first {
+									continue 'candidate;
+								}
+								continue;
+							}
+							if s.feather > 0.0 && d < s.inset + s.feather {
+								p *= (d - s.inset) / s.feather;
+							}
+							if rim > 0.0 {
+								let k = (1.0 - (d - s.inset) / s.edge_width).clamp(0.0, 1.0);
+								let k = k * k * (3.0 - 2.0 * k);
+								p *= match tier(e) {
+									2 => (1.0 + rim * k) / (1.0 + rim),
+									0 => 1.0 - 0.5 * rim.min(1.0) * k,
+									_ => 1.0,
+								};
+							}
+						}
+						if s.noise > 0.0 {
+							p *= 1.0 - s.noise.min(1.0) * (1.0 - noise(s.seed, x / s.noise_scale.max(1.0), y / s.noise_scale.max(1.0)));
+						}
+						if patched {
+							p *= patches.share(e, x, y);
+						}
+						if p < 1.0 && rng.f() >= p {
+							if first {
+								continue 'candidate;
+							}
+							continue;
+						}
+						let h = t.at(x, y);
+						let (gx, gy) = gradient(t, x, y);
+						if h < s.min_height || h > s.max_height || (s.no_water && h < 0.0) || gx.hypot(gy) > max_slope {
+							if first {
+								continue 'candidate;
+							}
+							continue;
+						}
+						if spacing > 0.0 && near(&grid, x, y) {
+							continue;
+						}
+						let mut pick = rng.f() * pass;
+						let entry = weights.iter().position(|&w| {
+							let w = w.max(0.0);
+							if pick < w {
+								return true;
+							}
+							pick -= w;
+							false
+						});
+						let entry = entry.unwrap_or_else(|| weights.iter().rposition(|&w| w > 0.0).unwrap()) as u32;
+						let yaw = if s.random_yaw { rng.f() * 360.0 } else { 0.0 };
+						let scale = s.scale[0] + rng.f() * (s.scale[1] - s.scale[0]);
+						let size = (tier(entry as usize), crown(entry as usize) * scale.abs());
+						if s.crown_spacing && crowns.blocked(x, y, size.0, size.1) {
+							continue;
+						}
+						let (mut pitch, mut roll) = (0.0, 0.0);
+						if s.tilt {
+							// Positive pitch lifts the front (dir), positive roll lowers the right side (aside). See axes() in transform.ts.
+							let a = yaw.to_radians();
+							pitch = (gx * a.sin() + gy * a.cos()).atan().to_degrees();
+							roll = -(gx * a.cos() - gy * a.sin()).atan().to_degrees();
+						}
+						// The random numbers of the lean come only when the lean is on. So the old seeds give the same result as before.
+						if s.lean > 0.0 {
+							let (k, d) = (rng.f() * s.lean, rng.f() * std::f64::consts::TAU);
+							pitch += k * d.cos();
+							roll += k * d.sin();
+						}
+						// The obstacles come last: the own distance needs the model, the scale, and the tilt. Without obstacles, the random
+						// numbers are the same as before.
+						if !obstacles.is_empty() && obstacles.blocked(x, y, own(entry, scale, pitch, roll)) {
+							if first {
+								continue 'candidate;
+							}
+							continue;
+						}
+						if spacing > 0.0 {
+							grid.entry(cell(x, y, spacing)).or_default().push([x as f32, y as f32]);
+						}
+						if s.crown_spacing {
+							crowns.add(x, y, size.0, size.1);
+						}
+						if !inside(x, y) {
 							continue 'candidate;
 						}
-						continue;
-					}
-					let h = t.at(x, y);
-					let (gx, gy) = gradient(t, x, y);
-					if h < s.min_height || h > s.max_height || (s.no_water && h < 0.0) || gx.hypot(gy) > max_slope {
-						if first {
-							continue 'candidate;
+						out.push(Placed {
+							x: x as f32,
+							y: y as f32,
+							yaw: yaw as f32,
+							pitch: pitch as f32,
+							roll: roll as f32,
+							scale: scale as f32 * s.scales.get(entry as usize).copied().unwrap_or(1.0),
+							entry,
+						});
+						if out.len() >= limit {
+							return Ok(Report { objects: out, truncated: true, missed });
 						}
-						continue;
+						continue 'candidate;
 					}
-					if spacing > 0.0 && near(&grid, x, y) {
-						continue;
-					}
-					let mut pick = rng.f() * total;
-					let entry = s.weights.iter().position(|&w| {
-						let w = w.max(0.0);
-						if pick < w {
-							return true;
-						}
-						pick -= w;
-						false
-					});
-					let entry = entry.unwrap_or_else(|| s.weights.iter().rposition(|&w| w > 0.0).unwrap()) as u32;
-					let yaw = if s.random_yaw { rng.f() * 360.0 } else { 0.0 };
-					let scale = s.scale[0] + rng.f() * (s.scale[1] - s.scale[0]);
-					let (mut pitch, mut roll) = (0.0, 0.0);
-					if s.tilt {
-						// Positive pitch lifts the front (dir), positive roll lowers the right side (aside). See axes() in transform.ts.
-						let a = yaw.to_radians();
-						pitch = (gx * a.sin() + gy * a.cos()).atan().to_degrees();
-						roll = -(gx * a.cos() - gy * a.sin()).atan().to_degrees();
-					}
-					// The random numbers of the lean come only when the lean is on. So the old seeds give the same result as before.
-					if s.lean > 0.0 {
-						let (k, d) = (rng.f() * s.lean, rng.f() * std::f64::consts::TAU);
-						pitch += k * d.cos();
-						roll += k * d.sin();
-					}
-					// The obstacles come last: the own distance needs the model, the scale, and the tilt. Without obstacles, the random
-					// numbers are the same as before.
-					if !obstacles.is_empty() && obstacles.blocked(x, y, own(entry, scale, pitch, roll)) {
-						if first {
-							continue 'candidate;
-						}
-						continue;
-					}
-					if spacing > 0.0 {
-						grid.entry(cell(x, y, spacing)).or_default().push([x as f32, y as f32]);
-					}
-					out.push(Placed {
-						x: x as f32,
-						y: y as f32,
-						yaw: yaw as f32,
-						pitch: pitch as f32,
-						roll: roll as f32,
-						scale: scale as f32,
-						entry,
-					});
-					if out.len() >= limit {
-						return Ok(Report { objects: out, truncated: true });
-					}
-					continue 'candidate;
+					missed += counts as usize;
 				}
 			}
 		}
 	}
-	Ok(Report { objects: out, truncated: false })
+	Ok(Report { objects: out, truncated: false, missed })
 }
 
 #[cfg(test)]
@@ -572,6 +912,11 @@ mod tests {
 		let share = a.iter().filter(|p| p.entry == 0).count() as f64 / a.len() as f64;
 		assert!((share - 0.25).abs() < 0.02, "{share}");
 		assert_eq!(estimate(&m, &t, &settings()), target);
+		// With a large spacing, objects of the density find no place. The report counts them.
+		assert_eq!(run(&m, &t, &settings(), usize::MAX).unwrap().missed, 0);
+		let wide = run(&m, &t, &Settings { spacing: 6.0, ..settings() }, usize::MAX).unwrap();
+		assert!(wide.missed > 0);
+		assert!(((wide.objects.len() + wide.missed) as f64 - target).abs() / target < 0.05);
 		let cut = run(&m, &t, &settings(), 100).unwrap();
 		assert!(cut.truncated && cut.objects.len() == 100);
 	}
@@ -689,6 +1034,193 @@ mod tests {
 			.unwrap()
 			.objects
 		);
+	}
+	// A recipe of a pine, an oak, a small tree, and two bushes, with crown spacing.
+	fn forest() -> Settings {
+		Settings {
+			weights: vec![4.0, 2.0, 2.0, 3.0, 3.0],
+			crowns: vec![3.0, 5.0, 2.0, 1.2, 0.8],
+			tiers: vec![0, 0, 1, 2, 2],
+			crown_spacing: true,
+			scale: [0.9, 1.1],
+			// The crown spacing does not use this value.
+			spacing: 50.0,
+			..settings()
+		}
+	}
+	#[test]
+	fn crown_spacing_uses_the_size_of_each_model() {
+		let m = Mask::from_fn(1024, 1024, colors(), |x, _| (x >= 512) as u8);
+		let t = flat(256, 4.0, |_, _| 10.0);
+		let s = forest();
+		let r = run(&m, &t, &s, usize::MAX).unwrap();
+		assert_eq!(r.objects, run(&m, &t, &s, usize::MAX).unwrap().objects);
+		let target = 512.0 * 1024.0 / 10_000.0 * 400.0;
+		assert!((r.objects.len() as f64 - target).abs() / target < 0.05, "{} objects, target {target}", r.objects.len());
+		// Each pair keeps its distance.
+		let v: Vec<(f64, f64, usize, f64)> = r
+			.objects
+			.iter()
+			.map(|p| (p.x as f64, p.y as f64, s.tiers[p.entry as usize] as usize, s.crowns[p.entry as usize] as f64 * p.scale as f64))
+			.collect();
+		let mut under = 0;
+		for (i, a) in v.iter().enumerate() {
+			for b in &v[..i] {
+				let d = (a.0 - b.0).hypot(a.1 - b.1);
+				assert!(d >= crown_distance((a.2, a.3), (b.2, b.3), 0.35) - 1e-3, "{a:?} {b:?}");
+				under += (a.2.max(b.2) == 2 && a.2.min(b.2) == 0 && d < a.3.max(b.3)) as u32;
+			}
+		}
+		// Bushes stand under the crowns of the large trees.
+		assert!(under > 100, "{under}");
+		// The weights give the number of each model.
+		let share = |e: u32| r.objects.iter().filter(|p| p.entry == e).count() as f64 / r.objects.len() as f64;
+		for (e, w) in s.weights.iter().enumerate() {
+			assert!((share(e as u32) - w / 14.0).abs() < 0.03, "model {e}: {}", share(e as u32));
+		}
+		// Too many large trees: the report counts the trees without a place.
+		let full = run(&m, &t, &Settings { density: 3000.0, ..s }, usize::MAX).unwrap();
+		assert!(full.missed > full.objects.len() / 10);
+	}
+	#[test]
+	fn patches_keep_the_weights_and_edge_bushes_stay_at_the_edge() {
+		// A forest of 25 ha: small, so that it has only some patches of each model.
+		let m = Mask::from_fn(1024, 1024, colors(), |x, y| (x >= 300 && x < 800 && y >= 200 && y < 700) as u8);
+		let t = flat(256, 4.0, |_, _| 10.0);
+		// Nearest large tree of each large tree: the part with the same model. Number of objects of each model.
+		let stats = |v: &[Placed]| {
+			let big: Vec<&Placed> = v.iter().filter(|p| p.entry < 2).collect();
+			let same = big
+				.iter()
+				.filter(|p| big.iter().filter(|q| q != p).min_by(|a, b| (a.x - p.x).hypot(a.y - p.y).total_cmp(&(b.x - p.x).hypot(b.y - p.y))).unwrap().entry == p.entry)
+				.count();
+			(same as f64 / big.len() as f64, (0..5).map(|e| v.iter().filter(|p| p.entry == e).count() as f64).collect::<Vec<_>>())
+		};
+		let (mixed, count) = stats(&run(&m, &t, &forest(), usize::MAX).unwrap().objects);
+		let s = Settings {
+			patches: 1.0,
+			patch_size: 60.0,
+			..forest()
+		};
+		let r = run(&m, &t, &s, usize::MAX).unwrap();
+		assert_eq!(r.objects, run(&m, &t, &s, usize::MAX).unwrap().objects);
+		let (stands, n) = stats(&r.objects);
+		assert!(mixed < 0.65 && stands > 0.72, "{mixed} {stands}");
+		for e in 0..5 {
+			assert!((n[e] / count[e] - 1.0).abs() < 0.12, "model {e}: {n:?} {count:?}");
+		}
+		assert!(r.missed < r.objects.len() / 50, "{}", r.missed);
+		// Edge bushes: three times the density at the edge, the same density inside, and fewer large trees at the edge.
+		let b = run(
+			&m,
+			&t,
+			&Settings {
+				edge_bushes: 2.0,
+				edge_width: 20.0,
+				..forest()
+			},
+			usize::MAX,
+		)
+		.unwrap()
+		.objects;
+		let ha = |v: &[Placed], lo: f32, hi: f32, tier: &dyn Fn(u32) -> bool| {
+			let d = |p: &Placed| (p.x - 300.0).min(800.0 - p.x).min((1024.0 - p.y) - 200.0).min(700.0 - (1024.0 - p.y));
+			let area = (500.0 - 2.0 * lo).powi(2) - (500.0 - 2.0 * hi).powi(2);
+			v.iter().filter(|p| tier(p.entry) && d(p) >= lo && d(p) < hi).count() as f32 / area * 10_000.0
+		};
+		let bush = |e: u32| e > 2;
+		let usual = 400.0 * 6.0 / 14.0;
+		assert!(ha(&b, 0.0, 4.0, &bush) > usual * 2.5, "{}", ha(&b, 0.0, 4.0, &bush));
+		assert!((ha(&b, 25.0, 250.0, &bush) / usual - 1.0).abs() < 0.08);
+		let tree = |e: u32| e < 2;
+		assert!(ha(&b, 0.0, 6.0, &tree) < ha(&b, 25.0, 250.0, &tree) * 0.9, "{} {}", ha(&b, 0.0, 6.0, &tree), ha(&b, 25.0, 250.0, &tree));
+	}
+	#[test]
+	fn the_models_of_a_species_share_their_patches() {
+		// Two spruces (models 0 and 1) and an oak. The spruces mix with each other, and the oak has patches of its own.
+		let m = Mask::from_fn(1024, 1024, colors(), |_, _| 1);
+		let t = flat(256, 4.0, |_, _| 10.0);
+		let s = Settings {
+			weights: vec![1.0, 1.0, 1.0],
+			crowns: vec![3.0; 3],
+			tiers: vec![0; 3],
+			species: vec![0, 0, 2],
+			patches: 1.0,
+			patch_size: 60.0,
+			density: 200.0,
+			..forest()
+		};
+		let v = run(&m, &t, &s, usize::MAX).unwrap().objects;
+		// For the objects of model a: the part of the neighbours in 15 m that are model b.
+		let near = |a: u32, b: u32| {
+			let (mut n, mut all) = (0, 0);
+			for p in v.iter().filter(|p| p.entry == a) {
+				for q in v.iter().filter(|q| *q != p && (q.x - p.x).hypot(q.y - p.y) < 15.0) {
+					all += 1;
+					n += (q.entry == b) as u32;
+				}
+			}
+			n as f64 / all as f64
+		};
+		assert!((near(0, 1) - near(0, 0)).abs() < 0.05, "{} {}", near(0, 0), near(0, 1));
+		assert!(near(0, 2) < 0.2 && near(2, 2) > 0.65, "{} {}", near(0, 2), near(2, 2));
+		let count = |e: u32| v.iter().filter(|p| p.entry == e).count() as f64 / v.len() as f64;
+		assert!((0..3).all(|e| (count(e) - 1.0 / 3.0).abs() < 0.03), "{} {} {}", count(0), count(1), count(2));
+	}
+	#[test]
+	fn each_model_has_its_scale() {
+		let m = Mask::from_fn(512, 512, colors(), |_, _| 1);
+		let t = flat(128, 4.0, |_, _| 10.0);
+		let s = Settings { scale: [0.9, 1.1], ..settings() };
+		let a = run(&m, &t, &s, usize::MAX).unwrap().objects;
+		let b = run(&m, &t, &Settings { scales: vec![1.0, 2.0], ..s }, usize::MAX).unwrap().objects;
+		assert!(a.iter().zip(&b).all(|(a, b)| a.x == b.x && b.scale == a.scale * if a.entry == 1 { 2.0 } else { 1.0 }));
+	}
+	#[test]
+	fn a_narrow_forest_gets_its_density() {
+		// Strips of 20 m width: 10 % of the map.
+		let m = Mask::from_fn(1024, 1024, colors(), |x, _| (x % 200 < 20) as u8);
+		let t = flat(256, 4.0, |_, _| 10.0);
+		let r = run(&m, &t, &Settings { noise: 0.6, patches: 0.8, ..forest() }, usize::MAX).unwrap();
+		assert!(r.missed * 50 < r.objects.len(), "{} of {}", r.missed, r.objects.len());
+	}
+	#[test]
+	fn a_window_gives_the_objects_of_the_full_fill() {
+		let m = Mask::from_fn(3000, 3000, colors(), |x, y| ((x / 300 + y / 400) % 3 > 0) as u8);
+		let t = flat(750, 4.0, |_, _| 10.0);
+		let s = Settings {
+			patches: 0.8,
+			edge_bushes: 2.0,
+			..forest()
+		};
+		let all = run(&m, &t, &s, usize::MAX).unwrap().objects;
+		let w = [900.0, 1100.0, 1300.0, 1500.0];
+		let part = run(&m, &t, &Settings { window: Some(w), ..s }, usize::MAX).unwrap().objects;
+		let want: Vec<&Placed> = all.iter().filter(|p| p.x >= 900.0 && p.x <= 1300.0 && p.y >= 1100.0 && p.y <= 1500.0).collect();
+		let same = part.iter().filter(|p| want.contains(p)).count();
+		assert!(want.len() > 3000);
+		assert!(same as f64 > want.len() as f64 * 0.99 && same as f64 > part.len() as f64 * 0.99, "{same} of {} and {}", want.len(), part.len());
+	}
+	#[test]
+	fn the_patch_noise_is_the_same_as_in_the_scatter_brush() {
+		// fillrules.test.ts has the same numbers.
+		let p = Patches::new(
+			&Settings {
+				patches: 0.8,
+				patch_size: 50.0,
+				seed: 7,
+				..forest()
+			},
+			&[],
+		);
+		let v = [p.noise(0, 1234.5, 678.9), p.noise(1, 10.0, 9000.0), p.noise(4, 5000.0, 20.0)];
+		let c = [(1234.5, 678.9), (10.0, 9000.0)].map(|(x, y)| 1.0 - 0.8 * (1.0 - noise(7, x / 60.0, y / 60.0)));
+		for (a, b) in c.iter().zip([0.4609457238601292, 0.4356877142014106]) {
+			assert!((a - b).abs() < 1e-9, "{c:?}");
+		}
+		for (a, b) in v.iter().zip([0.3195953154580123, 0.824797886141903, 0.54284543012495]) {
+			assert!((a - b).abs() < 1e-9, "{v:?}");
+		}
 	}
 	#[test]
 	fn polygon_area_fill() {

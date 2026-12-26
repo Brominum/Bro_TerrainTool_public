@@ -41,6 +41,8 @@ export interface CheckInput {
 	offset: (model: number) => ArrayLike<number>;
 	// Names of the models that did not load.
 	failed: Set<string>;
+	// Why each of these models did not load.
+	reasons?: Map<string, string>;
 	// The models that the view shows from a file at a different path: the model name and the path of that file.
 	otherPath?: Map<string, string>;
 	// An object with a TB relative height (z) above or below this is floating or sunk.
@@ -306,7 +308,7 @@ export function checkMap(st: ObjectStore, c: CheckInput): CheckGroup[] {
 	const groups: CheckGroup[] = [
 		{ key: "roadsOutside", title: "Roads outside the map", help: `Road lines (lines with an ID) with points outside the map. Move inside moves each of these points to ${ROAD_PAD} m inside the edge (one undo step). Roads in hidden or locked shape layers stay.`, items: roads, fix: "inside" },
 		{ key: "outside", title: "Outside the map", help: "Binarize stops on an object outside the map. Delete or move these objects, or let the export leave them out.", items: outside.map((id) => ({ ids: [id], model: st.models[st.model[id]], ...at(id), text: `${name(id)} at ${f1(at(id).x)}, ${f1(at(id).y)}` })) },
-		{ key: "missing", title: "Models that did not load", help: "The model is not in the asset folders, or it does not read. The game needs it at the same path.", items: [...failed].map(([m, list]) => ({ ids: list, ...at(list[0]), text: `${m.split(/[\\/]/).pop()} (${list.length} objects)` })) },
+		{ key: "missing", title: "Models that did not load", help: "The model is not in the asset folders, or it does not read. The game needs it at the same path.", items: [...failed].map(([m, list]) => ({ ids: list, ...at(list[0]), text: `${m.split(/[\\/]/).pop()} (${list.length} objects)${c.reasons?.has(m) ? `: ${c.reasons.get(m)}` : ""}` })) },
 		{ key: "otherPath", title: "Models at a different path", help: "No file is at the path of the model. The view shows a file with the same name from another folder of the asset folders, but the game does not find the model. Replace the model, or put the file at its path.", items: [...other].map(([m, list]) => ({ ids: list, ...at(list[0]), text: `${m} (${list.length} objects): the view shows ${c.otherPath!.get(m)}` })) },
 		{ key: "duplicates", title: "Duplicates", help: "Copies: the same model at the same position, with the same turn and scale as another object (for example an import done two times). The first object stays out of the list. Delete duplicates deletes the copies and keeps one of each.", items: dups, fix: "delete" },
 		{ key: "stacked", title: "Stacked objects", help: "The same model within 10 cm of another one, but not a duplicate (a different turn or scale, or a small move). The first one stays out of the list.", items: stacked },

@@ -129,6 +129,9 @@ export class ObjectStore {
 	// Layer numbers in the order of the layer list.
 	order: number[] = [];
 	fills: Fill[] = [];
+	// The class names (lower case) of the mission imports that had no model at the import. The class name is the model name of their
+	// objects (see Editor.resolveClasses).
+	missionClasses = new Set<string>();
 	shapes: Shape[] = [];
 	// Object data by ID. Model -1 is a free ID.
 	t = new Float32Array(12 * 1024);

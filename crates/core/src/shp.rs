@@ -221,7 +221,7 @@ pub fn read(path: &Path) -> Result<(Kind, Vec<Shape>), String> {
 	let mut shapes = Vec::new();
 	let mut o = 100;
 	while o + 8 <= b.len() {
-		let len = i32::from_be_bytes(b[o + 4..o + 8].try_into().unwrap()) as usize * 2;
+		let len = usize::try_from(i32::from_be_bytes(b[o + 4..o + 8].try_into().unwrap())).map_err(|_| err(&"a record has a bad length"))? * 2;
 		let c = o + 8;
 		o = c + len;
 		if i32_at(c)? == 0 {

@@ -61,6 +61,29 @@ export function toolStates(): Record<string, unknown> {
 	return out;
 }
 
+// The settings with a palette index of the mask: one index (-1 is none), and lists of indices. "satBlend" has one entry for each index.
+const LAYER_KEYS = new Set(["yardColor", "roadColor", "cliffColor", "screeColor"]);
+const LAYER_LISTS = new Set(["colors", "fill.colors", "exclude"]);
+// The settings `v` (with the name `key`) after a change of the mask palette. `map`: the new index of each old index, null when the layer
+// is gone (see paletteMap in ground.ts).
+export function remapLayers<T>(v: T, map: (number | null)[], key = ""): T {
+	const to = (i: unknown) => map[i as number] ?? -1;
+	if (LAYER_KEYS.has(key)) return (typeof v === "number" && v >= 0 ? to(v) : v) as T;
+	if (Array.isArray(v)) return (LAYER_LISTS.has(key) ? v.map(to).filter((i) => i >= 0) : v) as T;
+	if (!isObject(v)) return v;
+	if (key === "satBlend" && Array.isArray(v.layers)) {
+		const layers: unknown[] = [];
+		v.layers.forEach((l, i) => to(i) >= 0 && (layers[to(i)] = l));
+		return { ...v, layers: Array.from(layers) } as T;
+	}
+	return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, remapLayers(x, map, k)])) as T;
+}
+
+// The same for the settings of all tools.
+export function remapToolLayers(map: (number | null)[]) {
+	loadToolStates(remapLayers(toolStates(), map));
+}
+
 // Set the tool settings of a project file. Tools without a saved value keep their settings.
 export function loadToolStates(saved: unknown) {
 	if (!isObject(saved)) return;

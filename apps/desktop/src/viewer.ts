@@ -248,7 +248,8 @@ export class Viewer {
 	private satTex?: THREE.DataTexture;
 	// The ground detail layer of each palette index of the mask (255: none).
 	private maskLayers = new Uint8Array(256).fill(255);
-	private preview?: THREE.Points;
+	// The preview of an object fill: its objects (not in the store of the map) with their own cells and meshes, and the crown circles.
+	private fillPreview?: { store: ObjectStore; grid: ObjectGrid; groups: Map<number, ObjectGroup>; circles: THREE.InstancedMesh; outline?: THREE.LineLoop; models: boolean };
 	private objects = new THREE.Group();
 	private clutter = new Clutter({
 		heightAt: (x, y) => this.meshHeightAt(x, y),
@@ -679,25 +680,48 @@ export class Viewer {
 		this.redraw();
 	}
 
-	// Fill preview: one point for each object on the ground. Null removes it. xy has x and y (local meters) for each point.
-	setPreview(xy: ArrayLike<number> | null, stride = 2) {
-		if (this.preview) {
-			this.scene.remove(this.preview);
-			this.preview.geometry.dispose();
-			this.preview = undefined;
+	// Fill preview: the models near the camera (up to the draw distance, as the objects of the map), the crown circles, and the outline of
+	// the live area. Null removes it. The old preview stays in view until the new one is ready.
+	async setFillPreview(p: { store: ObjectStore; circles: THREE.InstancedMesh; outline?: THREE.LineLoop } | null) {
+		const run = ++this.fillPreviewRun;
+		const next = p && { ...p, grid: new ObjectGrid(CELL), groups: new Map<number, ObjectGroup>(), models: true };
+		if (next) {
+			await Promise.all(next.store.models.map((_, m) => this.makeGroup(m, next.groups, [], next)));
+			// Another preview came while the models loaded.
+			if (run !== this.fillPreviewRun) return this.dropFillPreview(next);
+			next.grid.addAll(Int32Array.from({ length: next.store.count }, (_, i) => i), next.store.model, next.store.t, () => true);
 		}
-		if (!xy) return;
-		const n = Math.floor(xy.length / stride);
-		const pos = new Float32Array(n * 3);
-		for (let i = 0; i < n; i++) {
-			const [x, y] = [xy[i * stride], xy[i * stride + 1]];
-			pos.set([x, (this.heightAt(x, y) ?? 0) + 0.5, -y], i * 3);
+		if (this.fillPreview) this.dropFillPreview(this.fillPreview);
+		this.fillPreview = next ?? undefined;
+		if (next) {
+			this.scene.add(next.circles);
+			if (next.outline) this.scene.add(next.outline);
+			this.showFillPreview(...this.fillPreviewShow);
 		}
-		const g = new THREE.BufferGeometry();
-		g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-		this.preview = new THREE.Points(g, new THREE.PointsMaterial({ color: 0xffe040, size: 3, sizeAttenuation: false }));
-		this.preview.frustumCulled = false;
-		this.scene.add(this.preview);
+		this.redraw();
+	}
+	private fillPreviewRun = 0;
+	private fillPreviewShow: [boolean, boolean] = [true, true];
+
+	private dropFillPreview(p: NonNullable<Viewer["fillPreview"]>) {
+		this.dropGroups(p.groups.values());
+		for (const m of [p.circles, p.outline]) {
+			if (!m) continue;
+			this.scene.remove(m);
+			m.geometry.dispose();
+			(m.material as THREE.Material).dispose();
+		}
+		p.circles.dispose();
+	}
+
+	// Show or hide the two parts of the fill preview.
+	showFillPreview(models: boolean, circles: boolean) {
+		this.fillPreviewShow = [models, circles];
+		const p = this.fillPreview;
+		if (!p) return;
+		p.models = models;
+		p.circles.visible = circles;
+		this.redraw();
 	}
 
 	// Ground detail: the _co texture of each layer (null: none), the scale (texture repeats for each meter), and the diffuse value.
@@ -814,22 +838,24 @@ export class Viewer {
 		await Promise.all(Array.from({ length: Math.min(16, todo.length) }, async () => {
 			for (let m = todo.pop(); m !== undefined; m = todo.pop()) await this.makeGroup(m, next, failed);
 		}));
-		const drop = (groups: Iterable<ObjectGroup>) => {
-			for (const g of groups) {
-				this.objects.remove(g.high, g.low);
-				g.high.dispose();
-				g.low.dispose();
-			}
-		};
 		// Another store or another library came while the models loaded: they make their own meshes.
-		if (st !== this.store || lib !== this.lib) return drop(next.values());
-		drop(this.groups.values());
+		if (st !== this.store || lib !== this.lib) return this.dropGroups(next.values());
+		this.dropGroups(this.groups.values());
 		this.groups = next;
 		this.failed = failed;
 		// Models that were added while the new meshes loaded get their meshes now, and all objects go to the cells of their positions.
 		const ids = new Int32Array(st.count);
 		for (let id = 0, n = 0; id < st.size; id++) if (st.model[id] >= 0) ids[n++] = id;
 		await this.refresh(ids);
+	}
+
+	// Remove the meshes of these models from the view.
+	private dropGroups(groups: Iterable<ObjectGroup>) {
+		for (const g of groups) {
+			this.objects.remove(g.high, g.low);
+			g.high.dispose();
+			g.low.dispose();
+		}
 	}
 
 	// Set while a project opens: the count of the models that have their meshes, of all new models (for the progress bar).
@@ -870,9 +896,10 @@ export class Viewer {
 		this.redraw();
 	}
 
-	// Make the meshes of a model into `into` (the groups of the view, or the next groups of setLibrary).
-	private async makeGroup(model: number, into = this.groups, failed = this.failed) {
-		const name = this.store!.models[model];
+	// Make the meshes of a model into `into` (the groups of the view, the next groups of setLibrary, or the groups of the fill preview).
+	// from: the store with the model name, and the cells of its objects.
+	private async makeGroup(model: number, into = this.groups, failed = this.failed, from: { store: ObjectStore; grid: ObjectGrid } = { store: this.store!, grid: this.grid }) {
+		const name = from.store.models[model];
 		let high: { geometry: THREE.BufferGeometry; materials: THREE.Material[] } = { geometry: box, materials: [withFog(new THREE.MeshLambertMaterial({ color: new THREE.Color().setHSL(hue(name), 0.7, 0.5) }))] };
 		let low = high;
 		let offset = [0, 0, 0];
@@ -895,7 +922,32 @@ export class Viewer {
 			return mesh;
 		};
 		const clamp = (v: number, l: number[]) => Math.min(l[1], Math.max(l[0], v));
-		into.set(model, { model, offset, skew, high: make(high), low: make(low), highIds: [], lowIds: [], radius, near: clamp(radius * NEAR, NEAR_LIMITS), cells: this.grid.cells(model) });
+		into.set(model, { model, offset, skew, high: make(high), low: make(low), highIds: [], lowIds: [], radius, near: clamp(radius * NEAR, NEAR_LIMITS), cells: from.grid.cells(model) });
+	}
+
+	// The objects in the grid cells of a rectangle (local meters). This does not go through all objects of the map.
+	idsNear(r: number[]): number[] {
+		const out: number[] = [];
+		const c = (v: number) => Math.floor(v / CELL);
+		for (const g of this.groups.values()) {
+			for (let cy = c(r[1]); cy <= c(r[3]); cy++) {
+				for (let cx = c(r[0]); cx <= c(r[2]); cx++) {
+					const b = g.cells.get(ObjectGrid.key(cx, cy));
+					for (let i = 0; i < (b?.n ?? 0); i++) out.push(b!.ids[i]);
+				}
+			}
+		}
+		return out;
+	}
+
+	// The ground point in the middle of the view, for the live preview. When it is farther than `far` meters (or the sky), a point at
+	// `far` meters in front of the camera.
+	lookPoint(far: number): number[] {
+		const p = this.pose();
+		const c = this.pick(new THREE.Vector2(0, 0));
+		const d = c ? Math.hypot(c.x - p.x, c.y - p.y) : Infinity;
+		if (c && (this.ortho || d <= far)) return [c.x, c.y];
+		return [p.x - Math.sin(p.yaw) * far, p.y + Math.cos(p.yaw) * far];
 	}
 
 	// The name of the GPU that WebGL uses. "SwiftShader" or "Basic Render Driver" is software rendering: very slow with many objects.
@@ -933,15 +985,22 @@ export class Viewer {
 		const st = this.store;
 		if (!st || !this.objects.visible || this.view.matrixWorld.equals(this.lastView)) return;
 		this.lastView.copy(this.view.matrixWorld);
+		const p = this.fillPreview;
+		this.objectsDrawn = this.drawGroups(this.groups.values(), st) + (p ? this.drawGroups(p.groups.values(), p.store, p.models) : 0);
+		if (this.boxesDirty) this.updateSelectionBoxes();
+	}
+
+	// Put the objects in view of some models into their instanced meshes. Gives their number. `on` false: none of them.
+	private drawGroups(groups: Iterable<ObjectGroup>, st: ObjectStore, on = true): number {
 		const c = this.view.position;
 		const sphere = new THREE.Sphere();
 		const cellBox = new THREE.Box3();
 		const hidden = st.layers.map((l) => !l.visible);
 		let drawn = 0;
-		for (const g of this.groups.values()) {
+		for (const g of groups) {
 			g.highIds.length = 0;
 			g.lowIds.length = 0;
-			const far = this.drawDist;
+			const far = on ? this.drawDist : -1;
 			const near = Math.min(g.near, far);
 			const x0 = Math.floor((c.x - far) / CELL);
 			const x1 = Math.floor((c.x + far) / CELL);
@@ -988,8 +1047,7 @@ export class Viewer {
 			}
 			drawn += g.highIds.length + g.lowIds.length;
 		}
-		this.objectsDrawn = drawn;
-		if (this.boxesDirty) this.updateSelectionBoxes();
+		return drawn;
 	}
 
 	// A wire box around each selected object. Only the used part of the buffer goes to the GPU. A buffer much larger than the

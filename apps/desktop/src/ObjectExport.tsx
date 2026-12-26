@@ -1,4 +1,4 @@
-// Object export (Objects tab, property panel): write the objects as TB object text. From all layers or from the checked layers, in
+// Object export (Export tab, Single files): write the objects as TB object text. From all layers or from the checked layers, in
 // one file or in one file for each layer. An imported object that is not changed keeps its original line (see Editor.exportText).
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useMemo, useState } from "react";
@@ -9,8 +9,9 @@ import { fileName, layerFiles } from "./objtext";
 import { join } from "./project";
 import { Icon, inTauri } from "./ui";
 import type { Say } from "./messages";
+import { ZMode } from "./ObjectsTab";
 
-export function ObjectExport({ ed, relative, onError, onBusy }: { ed: Editor; relative: boolean; onError: Say; onBusy: (label: string) => void }) {
+export function ObjectExport({ ed, relative, setRelative, onError, onBusy }: { ed: Editor; relative: boolean; setRelative: (v: boolean) => void; onError: Say; onBusy: (label: string) => void }) {
 	const st = ed.store;
 	const [scope, setScope] = useToolState<"all" | "layers">("objectExport.scope", "all");
 	const [picked, setPicked] = useState<Set<number>>(() => new Set([ed.activeLayer]));
@@ -58,7 +59,7 @@ export function ObjectExport({ ed, relative, onError, onBusy }: { ed: Editor; re
 	};
 	return (
 		<>
-			<b>Object export</b>
+			<b className="sub">Object text</b>
 			<div className="muted">Write the objects as object text (the layer import of TB). Unchanged imported objects keep their original line.</div>
 			<label title="The objects of all layers, also the hidden layers"><input type="radio" checked={scope === "all"} onChange={() => setScope("all")} />All objects on the map</label>
 			<label title="The objects of the layers that you check below"><input type="radio" checked={scope === "layers"} onChange={() => setScope("layers")} />Checked layers</label>
@@ -80,8 +81,7 @@ export function ObjectExport({ ed, relative, onError, onBusy }: { ed: Editor; re
 					</div>
 				</>
 			)}
-			<b className="sub">Settings</b>
-			<div className="muted">Z is {relative ? "relative (above the terrain)" : "absolute (above sea level)"}. To change it, use Z in the ribbon.</div>
+			<ZMode relative={relative} setRelative={setRelative} />
 			<label title="Write one file for each layer, with the layer name, in a folder that you select. Off: one file with all the objects."><input type="checkbox" checked={split} onChange={(e) => setSplit(e.target.checked)} />One file for each layer</label>
 			<div className="muted">{total.toLocaleString()} objects in {chosen.length} layers.</div>
 			<button disabled={!inTauri || !total} onClick={() => run().catch((e) => onError(String(e), "error"))} title={split ? "Select a folder, then write one file for each layer" : "Select the file, then write the objects"}>

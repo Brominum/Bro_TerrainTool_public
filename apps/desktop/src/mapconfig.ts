@@ -2,7 +2,7 @@
 // the airports (ILS values and class SecondaryAirports), and the clutter (class Clutter of the world, CfgSurfaces, CfgSurfaceCharacters).
 // Each edit function gets the config text and gives the new text. It changes only the values that the edit sets (see cfgtext.ts).
 // Coordinates are the game coordinates: x east, y north, from 0 to mapSize (the local meters of the tool).
-import { allman, child, classAt, classes, classText, fmtNum, fmtStr, insert, numsOf, parse, remove, rename, replaceValue, strOf, type CfgDoc, type CfgNode, type CfgValue } from "./cfgtext";
+import { allman, child, classAt, classes, classText, dedent, eolAt, fmtNum, fmtStr, insert, numsOf, parse, remove, rename, replaceValue, restyle, strOf, type CfgDoc, type CfgNode, type CfgValue } from "./cfgtext";
 
 // Location types of CfgLocationTypes (ui_f and the DLCs) that the vanilla maps use, and some more. The user can type a different type.
 export const LOCATION_TYPES: [string, string][] = [
@@ -211,22 +211,40 @@ function pointList(points: number[][], multi: boolean): string {
 
 // The world values of the World page: key, kind, and help.
 export const WORLD_KEYS: [string, "str" | "num" | "raw", string][] = [
+	// A row with only a name is a group.
+	["Map", "raw", ""],
 	["description", "str", "The name of the map in the game (a text or a $STR_ key)"],
 	["author", "str", "The author of the map"],
 	["worldName", "str", "The path of the WRP file (for example \\bromine\\bro_laguna\\bro_laguna.wrp)"],
 	["mapSize", "num", "The size of the map in meters. It must be the terrain size (grid size x cell size)."],
+	["Position", "raw", ""],
 	["mapZone", "num", "The UTM zone of the map"],
 	["latitude", "num", "Latitude in degrees. Arma uses negative values for the north (Altis: -35.152)."],
 	["longitude", "num", "Longitude in degrees, positive for the east"],
 	["elevationOffset", "num", "The height of sea level above the real sea level (meters, for the altimeter)"],
 	["centerPosition", "raw", "The center of the map: {x, y, z} (x east, y north, z height). For example {8192,8192,0} on a 16384 m map."],
+	["Time and weather", "raw", ""],
 	["startDate", "str", "The start date of a new mission (MM/DD/YYYY)"],
 	["startTime", "str", "The start time of a new mission (HH:MM)"],
+	["startWeather", "num", "The clouds at the start (0 to 1)"],
+	["forecastWeather", "num", "The clouds of the forecast (0 to 1)"],
+	["startFog", "num", "The fog at the start (0 to 1)"],
+	["forecastFog", "num", "The fog of the forecast (0 to 1)"],
+	["Files", "raw", ""],
 	["newRoadsShape", "str", "The path of roads.shp"],
 	["pictureMap", "str", "The map picture of the map selection (picturemap_ca.paa)"],
 	["pictureShot", "str", "The picture of the map in the list of maps"],
 	["icon", "str", "The icon of the map"],
+	["previewVideo", "str", "The video of the map in the list of maps (an OGV file)"],
+	["loadingTexts", "raw", "The texts of the loading screen: {\"text 1\",\"text 2\"}"],
+	["Ground", "raw", ""],
 	["midDetailTexture", "str", "The texture between the near ground detail and the satellite image"],
+	["terrainBlendMaxDarkenCoef", "num", "How much a dark satellite image can make the ground texture darker (0 to 1)"],
+	["terrainBlendMaxBrightenCoef", "num", "How much a bright satellite image can make the ground texture brighter (0 to 1)"],
+	["clutterRoadwayCheckRadiusCoef", "num", "The radius (as a factor) of the check that removes the clutter on roadways (Tanoa: 0.8)"],
+	["Map display", "raw", ""],
+	["minTreesInForestSquare", "num", "The map shows a square as forest from this number of trees"],
+	["minRocksInRockSquare", "num", "The map shows a square as rocks from this number of rocks"],
 ];
 
 export function setWorldValue(text: string, key: string, value: string | undefined): string {
@@ -241,6 +259,16 @@ export function setWorldValue(text: string, key: string, value: string | undefin
 export function worldValueText(cfg: MapConfig, key: string): string | undefined {
 	const v = child(cfg.world, key, "value");
 	return v && cfg.doc.text.slice(v.vStart, v.vEnd);
+}
+
+// Set or replace a class of the world (its text with "\n" line ends and the indent from the class level).
+export function setWorldClass(text: string, name: string, stmt: string): string {
+	return withWorld(text, (_, w) => {
+		const old = child(w, name, "class");
+		if (!old) return insert(text, w, stmt);
+		const at = remove(text, old);
+		return insert(at, worldOf(parse(at))!, stmt);
+	});
 }
 
 // ---- Names ----
@@ -384,45 +412,115 @@ export function landingHeading(dir: number[]): number {
 export interface LayerFiles {
 	name: string;
 	files: string[];
+	// The texture file that has the picture of the layer now (a new texture is not in the map before the save).
+	picture?: string;
+}
+
+// A clutter class of the world for a model: the class that the world has, else a copy of the vanilla class with the model, else a new class
+// (`prefix`_<model>). Returns the text and the class name.
+export function clutterForModel(text: string, model: string, prefix: string, v?: Vanilla): { text: string; name: string } {
+	const key = (m: string) => m.toLowerCase().replace(/^\\+/, "").replace(/(\.p3d)?$/, ".p3d");
+	const cfg = readConfig(text);
+	const all = worldClutter(cfg, v);
+	const have = all.find((c) => key(c.model) === key(model));
+	if (have) return { text, name: have.name };
+	const van = v?.clutter.find((c) => key(c.model) === key(model) && !all.some((a) => a.name.toLowerCase() === c.name.toLowerCase()));
+	if (van) return { text: copyVanillaClutter(text, [van.name], v!).text, name: van.name };
+	// A new class Clutter must have the classes of the parent world that the map uses (see copyVanillaClutter).
+	const base = (model.split(/[\\/]/).pop() ?? "clutter").replace(/\.p3d$/i, "").replace(/^c_/i, "").replace(/[^A-Za-z0-9_]/g, "_");
+	const name = uniqueClass(`${prefix}${base}`, all.map((c) => c.name));
+	if (v && all.length && !child(cfg.world, "Clutter", "class")) text = copyVanillaClutter(ensureClutter(text), cfg.characters.flatMap((c) => c.items.map((i) => i.name)).filter((n) => all.some((a) => a.name.toLowerCase() === n.toLowerCase())), v).text;
+	return { text: addClutter(text, { name, model, wind: 0.5, sw: 1, scaleMin: 0.8, scaleMax: 1.2 }), name };
+}
+
+// Change the probabilities so that they add up to `sum`. The ratios stay.
+export function scaleItems(items: { name: string; p: number }[], sum: number): { name: string; p: number }[] {
+	const now = items.reduce((a, x) => a + x.p, 0);
+	return items.map((x) => ({ ...x, p: Number((now > 0 ? (x.p / now) * sum : sum / items.length).toFixed(4)) }));
 }
 
 // Vanilla classes (from P:\a3\map_*\config.cpp): the source text of each class, for a copy into the map config.
 export interface Vanilla {
 	surfaces: (Surface & { text: string; file: string })[];
-	characters: (Character & { text: string })[];
+	characters: (Character & { text: string; file: string })[];
 	clutter: (ClutterClass & { text: string; world: string })[];
+	// The world classes: the parent, and the names of their own clutter classes (undefined: no class Clutter with entries).
+	worlds: { name: string; parent: string; clutter?: string[] }[];
 }
 
 // The vanilla configs that have CfgSurfaces, CfgSurfaceCharacters, or the clutter of a world.
 export const VANILLA_CONFIGS = ["map_data", "map_data_exp", "map_stratis", "map_altis", "map_malden", "map_tanoabuka", "map_enoch"];
 
 export function readVanilla(files: { name: string; text: string }[]): Vanilla {
-	const out: Vanilla = { surfaces: [], characters: [], clutter: [] };
+	const out: Vanilla = { surfaces: [], characters: [], clutter: [], worlds: [] };
 	const seen = new Set<string>();
 	const once = (k: string) => !seen.has(k.toLowerCase()) && !!seen.add(k.toLowerCase());
 	for (const f of files) {
 		const doc = parse(f.text);
 		const src = (c: CfgNode) => f.text.slice(c.start, c.end);
 		for (const c of classes(classAt(doc, ["CfgSurfaces"]))) if (child(c, "files", "value") && once(`s:${c.name}`)) out.surfaces.push({ ...surfaceOf(c), text: src(c), file: f.name });
-		for (const c of classes(classAt(doc, ["CfgSurfaceCharacters"]))) if (once(`c:${c.name}`)) out.characters.push({ ...characterOf(c), text: src(c) });
-		for (const w of classes(classAt(doc, ["CfgWorlds"]))) for (const c of classes(child(w, "Clutter", "class"))) if (child(c, "model", "value") && once(`k:${c.name}`)) out.clutter.push({ ...clutterOf(c), text: src(c), world: w.name });
+		for (const c of classes(classAt(doc, ["CfgSurfaceCharacters"]))) if (once(`c:${c.name}`)) out.characters.push({ ...characterOf(c), text: src(c), file: f.name });
+		for (const w of classes(classAt(doc, ["CfgWorlds"]))) {
+			const own = classes(child(w, "Clutter", "class")).filter((c) => child(c, "model", "value"));
+			for (const c of own) if (once(`k:${c.name}`)) out.clutter.push({ ...clutterOf(c), text: src(c), world: w.name });
+			// A world class (for example CAWorld) is in more than one config: each config adds its parts.
+			let k = out.worlds.find((x) => x.name.toLowerCase() === w.name.toLowerCase());
+			if (!k) out.worlds.push((k = { name: w.name, parent: "" }));
+			k.parent ||= w.parent ?? "";
+			if (own.length) k.clutter = own.map((c) => c.name);
+		}
 	}
 	return out;
 }
 
-// A surface `files` pattern: "gdt_strdirt*" matches each file name that starts with "gdt_strdirt". Case does not matter. (As clutter.rs.)
+// The clutter classes of the world: its own class Clutter, else the class Clutter of the nearest parent world that has one (a map
+// without a class Clutter gets the clutter of its parent, as Malden gets the clutter of CAWorld).
+export function worldClutter(cfg: MapConfig, v?: Vanilla): ClutterClass[] {
+	if (!cfg.world || child(cfg.world, "Clutter", "class")) return cfg.clutter;
+	const seen = new Set<string>();
+	for (let p = cfg.world.parent ?? ""; p && !seen.has(p.toLowerCase()); ) {
+		seen.add(p.toLowerCase());
+		const own = classAt(cfg.doc, ["CfgWorlds", p]);
+		const list = classes(child(own, "Clutter", "class"));
+		if (list.length) return list.map(clutterOf);
+		const w = v?.worlds.find((x) => x.name.toLowerCase() === p.toLowerCase());
+		if (w?.clutter) return v!.clutter.filter((c) => w.clutter!.includes(c.name));
+		p = own?.parent || w?.parent || "";
+	}
+	return [];
+}
+
+// A surface `files` pattern: "*" at the end is any text, and "?" is any character. "gdt_strdirt*" matches each file name that starts
+// with "gdt_strdirt". Case does not matter. (As clutter.rs.)
 export function filesMatch(pattern: string, file: string): boolean {
 	const p = pattern.toLowerCase();
 	const f = (file.split(/[\\/]/).pop() ?? "").toLowerCase();
-	if (!f) return false;
-	return p.endsWith("*") ? f.startsWith(p.slice(0, -1)) : f === p || f.split(".")[0] === p;
+	if (!f || !p) return false;
+	const head = p.endsWith("*") ? p.slice(0, -1) : p;
+	const at = (t: string) => (p.endsWith("*") ? t.length >= head.length : t.length === head.length) && [...head].every((c, i) => c === "?" || c === t[i]);
+	return at(f) || (!p.endsWith("*") && at(f.split(".")[0]));
 }
 
-// The files pattern for a layer: the name of its _co texture without "_co.paa", and "*".
-export function layerPattern(l: LayerFiles): string {
-	const co = l.files.find((f) => /_co\.paa$/i.test(f)) ?? l.files[0] ?? l.name;
-	return `${(co.split(/[\\/]/).pop() ?? co).replace(/(_co)?\.[a-z0-9]+$/i, "")}*`;
+// Two patterns can match the same file name.
+export function patternsMeet(a: string, b: string): boolean {
+	const [x, y] = [a, b].map((p) => p.toLowerCase());
+	if (!x || !y) return false;
+	const [hx, hy] = [x, y].map((p) => p.replace(/\*$/, ""));
+	const n = Math.min(hx.length, hy.length);
+	for (let i = 0; i < n; i++) if (hx[i] !== hy[i] && hx[i] !== "?" && hy[i] !== "?") return false;
+	return (hx.length <= hy.length || y.endsWith("*")) && (hy.length <= hx.length || x.endsWith("*"));
 }
+
+// The files pattern for a layer, in lower case: the name of its _co texture without "co.paa", and "*" (gdt_dirt_co.paa gives
+// "gdt_dirt_*", so that gdt_dirt2_co.paa does not match). Without a _co texture: the file name and "*".
+export function layerPattern(l: LayerFiles): string {
+	const co = l.files.find((f) => /_co\.paa$/i.test(f));
+	const name = ((co ?? l.files[0] ?? l.name).split(/[\\/]/).pop() ?? "").toLowerCase();
+	return co ? name.replace(/co\.paa$/, "*") : `${name.replace(/\.[a-z0-9]+$/, "")}*`;
+}
+
+// The highest sum of the probabilities of a layer without a warning. Some vanilla characters have a little more than 1.
+export const MAX_SUM = 1.005;
 
 export interface LayerClutter {
 	layer: LayerFiles;
@@ -443,11 +541,12 @@ export function layerClutter(cfg: MapConfig, layers: LayerFiles[], v?: Vanilla):
 		const b = van?.find(f);
 		return b ? [b, "vanilla"] : [undefined, undefined];
 	};
+	const clutter = worldClutter(cfg, v);
 	return layers.map((layer) => {
 		const [surface, from] = find(cfg.surfaces, v?.surfaces, (s) => !!s.files && layer.files.some((f) => filesMatch(s.files, f)));
 		const cn = surface?.character.toLowerCase();
 		const [character, characterFrom] = cn && cn !== "empty" ? find(cfg.characters, v?.characters, (c) => c.name.toLowerCase() === cn) : [undefined, undefined];
-		const classes = (character?.items ?? []).map((i) => cfg.clutter.find((c) => c.name.toLowerCase() === i.name.toLowerCase()));
+		const classes = (character?.items ?? []).map((i) => clutter.find((c) => c.name.toLowerCase() === i.name.toLowerCase()));
 		return { layer, surface, from, character, characterFrom, classes };
 	});
 }
@@ -487,7 +586,7 @@ function ensureExtern(text: string, c: () => CfgNode | undefined, name: string):
 	const first = p.children?.[0];
 	if (!first) return insert(text, p, `class ${name};`);
 	const ind = /^[ \t]*/.exec(text.slice(text.lastIndexOf("\n", first.start - 1) + 1))![0];
-	const eol = text.includes("\r\n") ? "\r\n" : "\n";
+	const eol = eolAt(text, first.start);
 	return text.slice(0, first.start) + `class ${name};${eol}${ind}` + text.slice(first.start);
 }
 
@@ -515,10 +614,20 @@ export function setCharacter(text: string, name: string, items: { name: string; 
 }
 
 // Copy the clutter classes that the names need from the vanilla configs into the clutter class of the world (with the extern
-// DefaultClutter). Names that the world has, or that the vanilla configs do not have, are skipped. Returns the text and the copied names.
+// DefaultClutter). Names that the world has (also from its parent world), or that the vanilla configs do not have, are skipped. A new class
+// Clutter hides the clutter of the parent world: then the classes that the characters of this config use are copied too.
+// Returns the text and the copied names.
 export function copyVanillaClutter(text: string, names: string[], v: Vanilla): { text: string; copied: string[]; missing: string[] } {
 	const copied: string[] = [];
 	const missing: string[] = [];
+	const cfg = readConfig(text);
+	if (cfg.world && !child(cfg.world, "Clutter", "class")) {
+		const parent = worldClutter(cfg, v).map((c) => c.name.toLowerCase());
+		const has = (n: string) => parent.includes(n.toLowerCase());
+		const lost = names.filter((n) => !has(n));
+		if (!lost.some((n) => v.clutter.some((c) => c.name.toLowerCase() === n.toLowerCase()))) return { text, copied, missing: lost };
+		names = [...new Set([...names, ...cfg.characters.flatMap((c) => c.items.map((i) => i.name)).filter(has)])];
+	}
 	for (const n of names) {
 		const doc = parse(text);
 		const w = worldOf(doc);
@@ -530,7 +639,7 @@ export function copyVanillaClutter(text: string, names: string[], v: Vanilla): {
 			continue;
 		}
 		text = ensureClutter(text);
-		text = insert(text, child(worldOf(parse(text)), "Clutter", "class")!, dedent(src.text));
+		text = insert(text, child(worldOf(parse(text)), "Clutter", "class")!, restyle(dedent(src.text), allman(parse(text))));
 		copied.push(src.name);
 	}
 	return { text, copied, missing };
@@ -540,17 +649,6 @@ export function copyVanillaClutter(text: string, names: string[], v: Vanilla): {
 function ensureClutter(text: string): string {
 	text = withWorld(text, (_, w) => ensureClass(text, () => w, "Clutter"));
 	return ensureExtern(text, () => worldOf(parse(text)), "DefaultClutter");
-}
-
-// Remove the indent of the first line from all lines (a class copied from another file).
-function dedent(src: string): string {
-	const lines = src.split(/\r?\n/);
-	const ind = lines.slice(1).reduce((m, l) => {
-		if (!l.trim()) return m;
-		const n = /^[ \t]*/.exec(l)![0];
-		return m === null || n.length < m.length ? n : m;
-	}, null as string | null);
-	return lines.map((l, i) => (i && ind && l.startsWith(ind) ? l.slice(ind.length) : l)).join("\n");
 }
 
 export function clutterLines(c: ClutterClass): string[] {
@@ -594,8 +692,8 @@ export function removeClutter(text: string, name: string): string {
 const DEFAULT_SURFACE = ["access = 2;", 'soundEnviron = "dirt";', 'soundHit = "soft_ground";', "rough = 0.09;", "maxSpeedCoef = 0.9;", "dust = 0.5;", "lucidity = 1;", "grassCover = 0.05;", 'impact = "hitGroundSoft";', "surfaceFriction = 1.7;", "maxClutterColoringCoef = 1.35;"];
 
 // A surface of this config for a layer: CfgSurfaces gets the class `cls` (files: the pattern of the layer) with the values of the
-// template surface (vanilla or of this config), and CfgSurfaceCharacters gets a copy of its character (`cls`Clutter), so that a change
-// does not change the vanilla character of all maps. The clutter classes of the character come from the vanilla configs.
+// template surface (vanilla or of this config), and CfgSurfaceCharacters gets a copy of its character (`cls`_clutter), so that a change
+// does not change the vanilla character of all maps. A template without clutter gives the character "Empty" (no class). The clutter classes of the character come from the vanilla configs.
 // The surface and character classes are for all maps (CfgSurfaces is one class for all maps), so the names must be unique: use the map tag.
 export function makeSurface(text: string, cls: string, pattern: string, template: string | undefined, v: Vanilla | undefined): { text: string; missing: string[] } {
 	const cfg = readConfig(text);
@@ -605,7 +703,7 @@ export function makeSurface(text: string, cls: string, pattern: string, template
 	let parent = "Default";
 	let character: Character | undefined;
 	let charText: string | undefined;
-	const charName = `${cls}Clutter`;
+	const charName = uniqueClass(`${cls}_clutter`, cfg.characters.map((x) => x.name));
 	if (own || van) {
 		const doc = own ? cfg.doc : parse(van!.text);
 		const node = own ?? classes(doc.root)[0];
@@ -624,11 +722,12 @@ export function makeSurface(text: string, cls: string, pattern: string, template
 	text = ensureRoot(text, "CfgSurfaces");
 	if (parent) text = ensureExtern(text, () => rootClass(parse(text), "CfgSurfaces"), parent);
 	let doc = parse(text);
-	text = insert(text, rootClass(doc, "CfgSurfaces")!, classText(cls, parent, [`files = ${fmtStr(pattern)};`, `character = ${fmtStr(charName)};`, ...lines], allman(doc)));
-	text = ensureRoot(text, "CfgSurfaceCharacters");
-	doc = parse(text);
-	const charClass = charText ? charText.replace(/^class\s+[A-Za-z0-9_]+/, `class ${charName}`) : classText(charName, "", ["probability[] = {};", "names[] = {};"], allman(doc));
-	text = insert(text, rootClass(doc, "CfgSurfaceCharacters")!, charClass);
+	text = insert(text, rootClass(doc, "CfgSurfaces")!, classText(cls, parent, [`files = ${fmtStr(pattern)};`, `character = ${fmtStr(charText ? charName : "Empty")};`, ...lines], allman(doc)));
+	if (charText) {
+		text = ensureRoot(text, "CfgSurfaceCharacters");
+		doc = parse(text);
+		text = insert(text, rootClass(doc, "CfgSurfaceCharacters")!, restyle(charText, allman(doc)).replace(/^class\s+[A-Za-z0-9_]+/, `class ${charName}`));
+	}
 	let missing: string[] = [];
 	if (character && v) {
 		const r = copyVanillaClutter(text, character.items.map((i) => i.name), v);
@@ -638,16 +737,31 @@ export function makeSurface(text: string, cls: string, pattern: string, template
 	return { text, missing };
 }
 
-// The surface of this config uses a vanilla character: copy the character as `cls`Clutter and use the copy (before an edit).
+// Give a surface of this config the values and the clutter of a template surface. The class name and the files pattern stay. The character
+// before goes when no other surface uses it.
+export function retemplate(text: string, cls: string, template: string, v: Vanilla | undefined): { text: string; missing: string[] } {
+	const cfg = readConfig(text);
+	const s = cfg.surfaces.find((x) => x.cls.toLowerCase() === cls.toLowerCase());
+	if (!s) throw `No surface ${cls} in this config`;
+	const drop = (path: string, name: string) => {
+		const n = child(rootClass(parse(text), path), name, "class");
+		if (n) text = remove(text, n);
+	};
+	drop("CfgSurfaces", s.cls);
+	if (!cfg.surfaces.some((x) => x !== s && x.character.toLowerCase() === s.character.toLowerCase())) drop("CfgSurfaceCharacters", s.character);
+	return makeSurface(text, s.cls, s.files, template, v);
+}
+
+// The surface of this config uses a vanilla character (or none): copy the character as `cls`_clutter and use the copy (before an edit).
 export function ownCharacter(text: string, surface: string, v: Vanilla): { text: string; name: string } {
 	const cfg = readConfig(text);
 	const s = cfg.surfaces.find((x) => x.cls.toLowerCase() === surface.toLowerCase());
 	if (!s) throw `No surface ${surface} in this config`;
 	const c = v.characters.find((x) => x.name.toLowerCase() === s.character.toLowerCase());
-	const name = uniqueClass(`${s.cls}Clutter`, cfg.characters.map((x) => x.name));
+	const name = uniqueClass(`${s.cls}_clutter`, cfg.characters.map((x) => x.name));
 	text = ensureRoot(text, "CfgSurfaceCharacters");
 	const doc = parse(text);
-	const body = c ? dedent(c.text).replace(/^class\s+[A-Za-z0-9_]+/, `class ${name}`) : classText(name, "", ["probability[] = {};", "names[] = {};"], allman(doc));
+	const body = c ? restyle(dedent(c.text), allman(doc)).replace(/^class\s+[A-Za-z0-9_]+/, `class ${name}`) : classText(name, "", ["probability[] = {};", "names[] = {};"], allman(doc));
 	text = insert(text, rootClass(doc, "CfgSurfaceCharacters")!, body);
 	return { text: setSurfaceValue(text, s.cls, "character", fmtStr(name)), name };
 }
@@ -661,8 +775,8 @@ export interface Issue {
 	at?: number[];
 }
 
-// Checks of the config against the terrain: sizes, names and airports outside the map, airport paths, and clutter.
-export function checkConfig(cfg: MapConfig, size: number | undefined, lc: LayerClutter[]): Issue[] {
+// Checks of the config against the terrain: sizes, names and airports outside the map, airport paths, surfaces, and clutter.
+export function checkConfig(cfg: MapConfig, size: number | undefined, lc: LayerClutter[], v?: Vanilla): Issue[] {
 	const out: Issue[] = [];
 	const w = cfg.world;
 	for (const e of cfg.doc.errors) out.push({ level: "error", text: `config.cpp: ${e}` });
@@ -707,7 +821,15 @@ export function checkConfig(cfg: MapConfig, size: number | undefined, lc: LayerC
 		if (last && Math.hypot(last[0] - a.pos[0], last[1] - a.pos[1]) > 150) out.push({ level: "warn", text: `${label}: the last ilsTaxiIn point is ${Math.round(Math.hypot(last[0] - a.pos[0], last[1] - a.pos[1]))} m from the touchdown point. The path must end at the start of the runway.`, at: last });
 		for (const p of [...a.taxiIn, ...a.taxiOff]) if (!inside(p)) out.push({ level: "error", text: `${label}: a taxi point is outside the map.`, at: p });
 	}
+	// CfgSurfaces is one list for all maps, and the game finds the surface of a texture by its file name.
+	for (const s of cfg.surfaces) {
+		if (/[A-Z]/.test(s.files)) out.push({ level: "warn", text: `Surface ${s.cls}: files "${s.files}" has capital letters. Write it in lower case, or the game can ignore the surface.` });
+		const other = v?.surfaces.filter((x) => patternsMeet(s.files, x.files)).map((x) => x.cls) ?? [];
+		if (other.length) out.push({ level: "warn", text: `Surface ${s.cls}: files "${s.files}" is also for vanilla textures (${other.join(", ")}). It can change other maps, or the game can use the vanilla surface here. Give the layer its own copy of the texture.` });
+	}
 	for (const l of lc) {
+		const more = cfg.surfaces.filter((s) => l.layer.files.some((f) => filesMatch(s.files, f)));
+		if (more.length > 1) out.push({ level: "warn", text: `Layer ${l.layer.name}: more than one surface matches its texture (${more.map((s) => s.cls).join(", ")}). Make the files patterns different.` });
 		if (!l.surface) {
 			out.push({ level: "warn", text: `Layer ${l.layer.name}: no surface (CfgSurfaces) matches its texture. The layer has the default surface and no clutter.` });
 			continue;
@@ -715,7 +837,7 @@ export function checkConfig(cfg: MapConfig, size: number | undefined, lc: LayerC
 		const ch = l.surface.character;
 		if (ch && ch.toLowerCase() !== "empty" && !l.character) out.push({ level: "error", text: `Layer ${l.layer.name}: surface ${l.surface.cls} uses the character ${ch}, but no config has it.` });
 		const sum = l.character?.items.reduce((s, i) => s + i.p, 0) ?? 0;
-		if (sum > 1.0001) out.push({ level: "warn", text: `Layer ${l.layer.name}: the clutter probabilities add up to ${fmtNum(sum, 3)} (more than 1).` });
+		if (sum > MAX_SUM) out.push({ level: "warn", text: `Layer ${l.layer.name}: the clutter probabilities add up to ${fmtNum(sum, 3)} (more than 1).` });
 		const miss = l.character?.items.filter((_, i) => !l.classes[i]).map((i) => i.name) ?? [];
 		if (miss.length) out.push({ level: "error", text: `Layer ${l.layer.name}: the world has no clutter class ${miss.join(", ")}.` });
 	}

@@ -6,7 +6,7 @@ import { useEffect, useState } from "react";
 import { maskBlendApply, maskBlendSet, type BlendMode, type LayerBlend, type MaskInfo, type Terrain } from "./data";
 import type { MaskView } from "./maskview";
 import { useToolState } from "./toolstate";
-import { Btn, num } from "./ui";
+import { Btn, Fold, num } from "./ui";
 import { keyText } from "./keys";
 import type { Say } from "./messages";
 
@@ -75,14 +75,13 @@ export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: {
 	};
 	const none = !textures.some(Boolean);
 	return (
-		<>
-			<b className="sub">Satellite blend</b>
+		<Fold id="paint.blend" label="Satellite blend">
 			<div className="muted">A staging layer: the ground texture of each mask layer over the satellite image, with an opacity and a blend mode for each layer. The views show it while Preview is on. The image does not change until you click Apply.</div>
 			{none && <div className="muted">No ground textures: set layers.cfg on the Map tab (Map files) and scan the asset folders with the layer RVMAT files.</div>}
 			<label title="Show the blend over the satellite image in the view. A change of a value shows at once."><input type="checkbox" checked={preview} disabled={none || !sat} onChange={(e) => setPreview(e.target.checked)} />Preview</label>
 			<label className="field-row" title="The opacity of the full blend, in percent">Opacity % {num(s.opacity, (v) => set({ opacity: Math.min(100, Math.max(0, v)) }), 5, 0)}</label>
 			<label className="field-row" title="One repeat of each ground texture covers this many meters on the satellite image (a large size gives the mean color with some variation)">Texture size m {num(s.size, (v) => set({ size: Math.max(1, v) }), 16, 1)}</label>
-			<div className="model-scroll">
+			<div className="model-scroll blend-layers">
 				{mask.names.map((n, i) => (
 					<div key={i} className="row" title={textures[i] ? `${n}: ${textures[i]}` : `${n}: no ground texture (no change)`}>
 						<span className="swatch" style={{ background: `rgb(${mask.colors[i].join(",")})` }} />
@@ -98,6 +97,6 @@ export function MaskBlendPanel({ mv, mask, terrain, textures, busy, onError }: {
 				<Btn icon="check-line" disabled={!preview || !!busy} onClick={() => void apply()} title="Paint the blend on the satellite image (one undo step), then end the preview">Apply</Btn>
 				<Btn icon="refresh-line" onClick={() => set({ opacity: DEFAULTS.opacity, layers: mask.names.map(() => LAYER) })} title="All layers to Normal at 100 %, and the opacity to 50 %">Reset values</Btn>
 			</div>
-		</>
+		</Fold>
 	);
 }

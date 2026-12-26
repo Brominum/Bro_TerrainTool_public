@@ -34,7 +34,7 @@ function saveRoots(roots: string[]) {
 	}
 }
 
-// onPlace gets the model of a plain click: the Objects tab places it with the next click in the 3D view.
+// onPlace gets the model of a plain click: the Objects tab without an active tool places it with the next click in the 3D view.
 // Click selection of a list: a click selects one item, Ctrl+click adds or removes one, Shift+click selects the range from the last clicked item.
 export function pickClick(list: string[], sel: string[], last: string | undefined, k: string, e: { ctrlKey: boolean; shiftKey: boolean; metaKey?: boolean }): string[] {
 	if (e.shiftKey && last && list.includes(last)) {
@@ -53,7 +53,7 @@ export function pickClick(list: string[], sel: string[], last: string | undefine
 // mapRoots: the mod folders of the map files (see mapfiles.ts). The scan reads them too, but they are not kept with the folders of
 // the user (not for the next start, not in the project file): they come from the map files of the open project.
 // foldersOpen shows the asset folders dialog. It shows also when the panel is hidden, so that the user can set the folders before a map opens.
-export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, projectRoots, onProjectRoots, mapRoots = [], foldersOpen, onCloseFolders, onTml }: { onTml: (models: string[]) => Promise<string>; onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; projectRoots: string[]; onProjectRoots: (roots: string[]) => void; mapRoots?: string[]; foldersOpen: boolean; onCloseFolders: () => void }) {
+export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick, onKeys, onKinds, projectRoots, onProjectRoots, mapRoots = [], foldersOpen, onCloseFolders, onTml }: { onTml: (models: string[]) => Promise<string>; onScan?: (running: boolean) => void; onKeys?: (keys: string[], mods: Catalog, paths: string[]) => void; onKinds?: (kinds: Map<string, Kind>) => void; enabled: boolean; onLibrary: (l: ModelLibrary) => void; onPlace: (model: string) => void; onShow?: (model: string) => void; onPick?: (models: string[]) => void; projectRoots: string[]; onProjectRoots: (roots: string[]) => void; mapRoots?: string[]; foldersOpen: boolean; onCloseFolders: () => void }) {
 	const canvas = useRef<HTMLCanvasElement>(null);
 	const preview = useRef<Preview>(null);
 	const library = useRef(new ModelLibrary());
@@ -164,7 +164,7 @@ export function ModelPanel({ enabled, onLibrary, onScan, onPlace, onShow, onPick
 				previewLib.current = new ModelLibrary(oldPreview, changed);
 				oldPreview.dispose();
 				setKeys(r.keys);
-				onKeys?.(r.keys, r.catalog);
+				onKeys?.(r.keys, r.catalog, r.paths);
 				setPaths(r.paths);
 				setMods(r.catalog);
 				setError(r.notes.length ? `Configs: ${r.notes.slice(0, 5).join("; ")}${r.notes.length > 5 ? ` (and ${r.notes.length - 5} more)` : ""}` : "");

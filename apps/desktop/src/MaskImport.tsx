@@ -1,7 +1,7 @@
 // Dialogs of the mask import: remap the image colors to the palette of layers.cfg, and clean the image (snap near colors to the main colors).
 import { useEffect, useMemo, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
-import { layersCfgWrite, maskCleanPlan, maskCounts, maskGroupPlan, vanillaLayerMaterials, type CfgInfo, type CleanPlan, type ColorMove, type MaskCheck, type MaskInfo, type RGB } from "./data";
+import { layersCfgWrite, maskCleanPlan, maskCounts, maskGroupPlan, type CfgInfo, type CleanPlan, type ColorMove, type MaskCheck, type MaskInfo, type RGB } from "./data";
 import { Btn, NumInput } from "./ui";
 
 // The remap dialog shows this many unknown colors. The other unknown colors go to their nearest palette color.
@@ -154,17 +154,16 @@ export function CleanDialog({ busy, hasCfg, onApply, onCancel }: { busy: boolean
 	);
 }
 
-// New layers.cfg: group the colors of the mask image, then give each group a layer name and a material. Save writes layers.cfg. Then
+// New layers.cfg: group the colors of the mask image, then give each group a layer name. Save writes layers.cfg (each layer gets the path of
+// an RVMAT next to layers.cfg: the Ground page of the Config tab makes it from the texture that the user selects). Then
 // `onSaved` changes each image color to the main color of its group and loads layers.cfg (the tool then makes the mask).
 export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: boolean; defaultPath?: string; onSaved: (path: string, moves: ColorMove[]) => void; onCancel: () => void }) {
 	// 0 until the default is known: the number of colors with 0.05 % of the pixels or more.
 	const [groups, setGroups] = useState(0);
 	const [plan, setPlan] = useState<CleanPlan>();
-	const [rows, setRows] = useState<{ name: string; material: string }[]>([]);
-	const [mats, setMats] = useState<string[]>([]);
+	const [rows, setRows] = useState<string[]>([]);
 	const [error, setError] = useState("");
 	useEffect(() => {
-		vanillaLayerMaterials().then(setMats, (e) => setError(String(e)));
 		maskCleanPlan(0, 0.0005).then((p) => setGroups(Math.max(1, Math.min(255, p.main.length))), (e) => setError(String(e)));
 	}, []);
 	useEffect(() => {
@@ -173,7 +172,7 @@ export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: b
 		// Wait for the user to stop the change of the value.
 		const t = setTimeout(() => {
 			maskGroupPlan(groups)
-				.then((p) => live && (setPlan(p), setRows((r) => p.main.map((_, i) => r[i] ?? { name: `layer_${String(i + 1).padStart(2, "0")}`, material: "" })), setError("")))
+				.then((p) => live && (setPlan(p), setRows((r) => p.main.map((_, i) => r[i] ?? `layer_${String(i + 1).padStart(2, "0")}`)), setError("")))
 				.catch((e) => live && setError(String(e)));
 		}, 250);
 		return () => {
@@ -188,19 +187,13 @@ export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: b
 		return m;
 	}, [plan]);
 	const total = [...px.values()].reduce((a, n) => a + n, 0);
-	const setRow = (i: number, r: { name?: string; material?: string }) => setRows(rows.map((x, j) => (j === i ? { ...x, ...r } : x)));
-	// A vanilla material also gives its file name to a layer that has the default name.
-	const setMaterial = (i: number, material: string) => {
-		const stem = mats.includes(material) ? material.split("\\").pop()!.replace(/\.rvmat$/i, "") : "";
-		setRow(i, stem && /^layer_\d+$/.test(rows[i].name) ? { material, name: stem } : { material });
-	};
 	const saveCfg = async () => {
 		const path = await save({ title: "Save the new layers.cfg", defaultPath: defaultPath || "layers.cfg", filters: [{ name: "layers.cfg", extensions: ["cfg"] }] });
 		if (!path || !plan) return;
-		// An empty material: the game path of the layers.cfg folder (the path without the drive), then the layer name.
+		// The game path of the layers.cfg folder (the path without the drive).
 		const dir = path.replace(/[\\/][^\\/]*$/, "").replace(/^[A-Za-z]:[\\/]*/, "").replace(/\//g, "\\");
 		try {
-			await layersCfgWrite(path, plan.main.map(([c], i) => ({ name: rows[i].name.trim(), material: rows[i].material.trim() || `${dir}\\${rows[i].name.trim()}.rvmat`, colors: [c] })));
+			await layersCfgWrite(path, plan.main.map(([c], i) => ({ name: rows[i].trim(), material: `${dir}\\${rows[i].trim().toLowerCase()}.rvmat`, colors: [c] })));
 			onSaved(path, plan.moves);
 		} catch (e) {
 			setError(String(e));
@@ -212,11 +205,11 @@ export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: b
 				<b>New layers.cfg from the mask image</b>
 				<div className="muted">
 					The tool merges the similar colors of the mask image into groups. Each group is one layer, with the most frequent color in it as its legend color.
-					Save writes layers.cfg, changes the colors of the mask image in memory to the group colors, and makes the mask.
+					Save writes layers.cfg, changes the colors of the mask image in memory to the group colors, and makes the mask. Then the Ground page of the
+					Config tab opens: select a texture for each layer there, with the terrain as the preview.
 				</div>
 				<label className="field-row" title="Number of layers. A low number can merge a small layer (for example roads) into a near color.">Groups <NumInput value={groups} onChange={(v) => setGroups(Math.max(1, Math.min(255, Math.round(v))))} step={1} min={1} max={255} /></label>
 				{error && <div className="warn">{error}</div>}
-				<datalist id="vanilla-layer-materials">{mats.map((m) => <option key={m} value={m} />)}</datalist>
 				{plan && (
 					<table className="remap-table">
 						<thead>
@@ -224,7 +217,6 @@ export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: b
 								<th>Color</th>
 								<th>Pixels</th>
 								<th title="Class name in layers.cfg: letters, digits, and _">Layer name</th>
-								<th title="Game path of the layer RVMAT. Select a vanilla material, or type a path. Empty: the folder of layers.cfg and the layer name.">Material</th>
 							</tr>
 						</thead>
 						<tbody>
@@ -232,14 +224,12 @@ export function NewCfgDialog({ busy, defaultPath, onSaved, onCancel }: { busy: b
 								<tr key={c.join(",")}>
 									<td><Swatch c={c} /> {c.join(", ")}</td>
 									<td>{pct(px.get(c.join(",")) ?? 0, total)}</td>
-									<td><input value={rows[i]?.name ?? ""} disabled={busy} onChange={(e) => setRow(i, { name: e.target.value })} /></td>
-									<td><input list="vanilla-layer-materials" value={rows[i]?.material ?? ""} placeholder={`<layers.cfg folder>\\${rows[i]?.name ?? ""}.rvmat`} disabled={busy} onChange={(e) => setMaterial(i, e.target.value)} /></td>
+									<td><input value={rows[i] ?? ""} disabled={busy} onChange={(e) => setRows(rows.map((x, j) => (j === i ? e.target.value : x)))} /></td>
 								</tr>
 							))}
 						</tbody>
 					</table>
 				)}
-				{!mats.length && <div className="muted">No vanilla materials: add P:\a3 to the asset folders (Objects tab, Models), then scan.</div>}
 				<div className="row">
 					<button disabled={busy || !plan || rows.length !== plan.main.length} onClick={saveCfg} title="Write layers.cfg, change the colors of the mask image, then make the mask">Save</button>
 					<button disabled={busy} onClick={onCancel} title="Close the dialog. Nothing changes.">Cancel</button>

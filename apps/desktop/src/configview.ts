@@ -228,9 +228,14 @@ export class ConfigView {
 		return best?.h ?? null;
 	}
 
+	// A click on the ground without a tool. True: the click is used (the Ground page selects the layer of the point).
+	onGround?: (p: number[]) => boolean;
+
 	private down(e: PointerEvent) {
-		if (!this.enabled || e.button !== 0 || e.altKey || !this.cfg) return;
+		if (!this.enabled || e.button !== 0 || e.altKey) return;
 		const g = this.viewer.groundAt(e);
+		if (g && this.tool === "select" && this.onGround?.(g)) return;
+		if (!this.cfg) return;
 		const h = this.tool === "select" || e.shiftKey ? this.hit(e) : null;
 		if (h) {
 			this.sel = h.sel;

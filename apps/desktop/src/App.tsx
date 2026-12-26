@@ -1,4 +1,4 @@
-// Main window: the ribbon (tabs in the order of the work: Map, Terrain, Paint, Shapes, Objects, Populate, Config, Export; each tab has its file, for example TerrainTab.tsx),
+// Main window: the ribbon (tabs in the order of the work: Map, Terrain, Paint, Shapes, Objects, Config, Export; each tab has its file, for example TerrainTab.tsx),
 // the viewport panel, the 3D view, the property panel on the right (it shows the settings of the tab or the tool), and the status bar.
 // The project file saves all work (projectfile.ts). mapimports.ts has the file imports, and maskflow.ts the mask and layers.cfg.
 import { useEffect, useRef, useState } from "react";
@@ -6,17 +6,19 @@ import * as THREE from "three";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
-import { setGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, layerDetail, dirExists, maskByHeight, maskOutline, maskPolygons, satFromMask, satPaintMask, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, satExport, satOpen, satResize, heightResize, maskResize, satRegion, satTexture, type MaskInfo, type Mission, type Project, type Terrain } from "./data";
+import { setGltf, checkGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, layerDetail, dirExists, maskByHeight, maskOutline, maskPolygons, satFromMask, satPaintMask, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, satExport, satOpen, satResize, heightResize, maskResize, satRegion, satTexture, type MaskInfo, type Mission, type Project, type Terrain } from "./data";
 import { HeightBrush, type TerrainTool } from "./heightbrush";
 import { Editor } from "./editor";
 import { ObjectStore, storeFromWrp } from "./store";
 import { ddsTexture, meshGeometry, ModelLibrary } from "./models";
 import type { Catalog, Kind } from "./modeltree";
 import vanilla from "./vanilla.json";
-import { classModels, missionName } from "./mission";
+import { classFinder, classModels, missionName, type ClassFinder } from "./mission";
 import { ModelPanel, savedRoots } from "./ModelPanel";
 import { FillPanel, type Recipe } from "./FillPanel";
 import { SettleTool } from "./settletool";
+import { Hints, hintsOf } from "./hints";
+import { DeletePanel } from "./DeletePanel";
 import { SettlementPanel } from "./SettlementPanel";
 import { CliffTool } from "./clifftool";
 import { CliffPanel } from "./CliffPanel";
@@ -32,7 +34,7 @@ import { PathTool } from "./pathtool";
 import { PathPanel } from "./PathPanel";
 import { MapCheck } from "./MapCheck";
 import { ScatterBrush } from "./scatter";
-import { ShapesPanel } from "./ShapesPanel";
+import { ShapesPanel, shapeFiles } from "./ShapesPanel";
 import { GameExport, defaultSettings, type ExportResult, type GameSettings, type TileView } from "./GameExport";
 import { MapFilesPanel, pictureSources } from "./MapFilesPanel";
 import { checkMapFiles, dirOf, folderChains, gltfFolderOf, joinPath, modFolders, resolveMapFiles, samePath, type MapFiles } from "./mapfiles";
@@ -41,14 +43,14 @@ import { Viewer } from "./viewer";
 import { MaskView, stepRadius } from "./maskview";
 import { Paint3D } from "./paint3d";
 import { TileGrid } from "./tilegrid";
-import { Btn, Icon, inTauri, num, Ribbon, Sep, STAGES, Tool, type Stage } from "./ui";
+import { Btn, Icon, inTauri, Ribbon, Sep, Slide, STAGES, Tool, type Stage } from "./ui";
 import { DEFAULT_ENV, hhmm, type Environment } from "./env";
-import { BrushPanel, HeightPanel, MapRibbon, ProjectPanel, RasterPanel, TerrainRibbon } from "./TerrainTab";
-import { FencePanel, LayersPanel, RoadDecalPanel, ObjectsRibbon, ObjectProps, HistoryPanel, PopulateRibbon, MissionDialog, type ObjectPage } from "./ObjectsTab";
+import { GroundDialog, BrushPanel, HeightPanel, MapRibbon, ProjectPanel, RasterPanel, TerrainRibbon } from "./TerrainTab";
+import { FencePanel, LayersPanel, RoadDecalPanel, ObjectsRibbon, ObjectProps, HistoryPanel, MissionDialog, type ObjectPage, type Switch } from "./ObjectsTab";
 import { ImprintPanel } from "./ImprintPanel";
 import { ReplacePanel } from "./ReplacePanel";
 import { ReplaceTool } from "./replacetool";
-import { ObjectExport } from "./ObjectExport";
+import { ExportFiles } from "./ExportFiles";
 import { ObjectTools } from "./ObjectTools";
 import type { Level, Say } from "./messages";
 import { ShapesRibbon } from "./ShapesTab";
@@ -64,15 +66,18 @@ import { CleanDialog, LayerRemapDialog, NewCfgDialog, RemapDialog } from "./Mask
 import { nearMove, nearStrips } from "./satnear";
 import { ConfigDoc } from "./configdoc";
 import { ConfigView } from "./configview";
+import { NewFolderDialog } from "./NewFolder";
+import { paletteMap } from "./ground";
+import { dropThumbs, resetStudio } from "./GroundPage";
 import { ConfigBrowser, ConfigProps, ConfigRibbon, ConfigSaveDialog, type AirportPaint } from "./ConfigTab";
 import { addAirport, editAirport, outsideOf, uniqueClass, worldOf, type Airport, type LayerFiles } from "./mapconfig";
 import { OutsideTool } from "./outsidetool";
 import { parse as parseCfg } from "./cfgtext";
 import { worldLight } from "./lighting";
 import { airportRings, runwayLine, type AirportDims } from "./airport";
-import { keepFields } from "./toolstate";
+import { keepFields, remapLayers, remapToolLayers } from "./toolstate";
 import { blendShown } from "./MaskBlendPanel";
-import { is, keyText, loadLayout, moveText, tip, useKeys } from "./keys";
+import { actionFor, is, keyText, loadLayout, tip, useKeys } from "./keys";
 import { KeySheet, SettingsPage } from "./SettingsTab";
 import { setting, useSettings } from "./settings";
 
@@ -87,19 +92,24 @@ const SAT_NEAR = 4096;
 // pixel. 16384 is the largest texture of WebView2 (D3D11). shortcut: a larger mask shows each second pixel; load the full resolution
 // around the camera (as satwindow.ts) if that is not enough.
 const MASK_3D_MAX = 16384;
+// True in a field that takes text, or in a dialog: the keys belong to it.
+const typing = (t: EventTarget | null) => !!(t as HTMLElement | null)?.closest?.("input:not([type=checkbox], [type=radio], [type=range]), textarea, select, .dialog-back");
 const levelFor = (z: { width: number; height: number }, max: number) => {
 	let l = 0;
 	while (Math.max(z.width, z.height) >> l > max) l++;
 	return l;
 };
+// The classes before the first model scan: only the vanilla index.
+const NO_SCAN = classFinder(classModels([vanilla as Catalog]), []);
+
 export function App() {
 	const canvas = useRef<HTMLCanvasElement>(null);
 	const viewer = useRef<Viewer>(null);
 	const editor = useRef<Editor>(null);
 	// The model kinds of the last model scan (the editor can start after the scan).
 	const kinds = useRef(new Map<string, Kind>());
-	// The model of each class name (vanilla index, then the mod folders of the last model scan), for the mission import.
-	const classMap = useRef(classModels([vanilla as Catalog]));
+	// The model of a class name (the mod folders of the last model scan, then the vanilla index), for the mission import.
+	const findClass = useRef<ClassFinder>(NO_SCAN);
 	// The model keys of the last model scan (lower case).
 	const modelKeys = useRef(new Set<string>());
 	// Counter that makes React draw the editor state again.
@@ -129,6 +139,12 @@ export function App() {
 		say(String(e), "error");
 		if (e instanceof Error && e.stack) note(e.stack, "error");
 	};
+	// An error that no action reports (for example a file that a button cannot write) goes to the status bar too. A cancel is not an error.
+	useEffect(() => {
+		const lost = (e: PromiseRejectionEvent) => String(e.reason) !== "cancelled" && fail(e.reason);
+		window.addEventListener("unhandledrejection", lost);
+		return () => window.removeEventListener("unhandledrejection", lost);
+	}, []);
 	const [showObjects, setShowObjects] = useState(true);
 	// Object draw distance in meters (10 to 10000), kept for the next start. All objects show up to it (a hard cut).
 	const [drawDist, setDrawDist] = useState(() => Number(localStorage.getItem("terrainTool.drawDistance")) || 2500);
@@ -167,8 +183,6 @@ export function App() {
 	useKeys();
 	useSettings();
 	useEffect(() => void loadLayout(), []);
-	// Distance of "Remove objects, Near shapes" (Shapes tab).
-	const [clearDist, setClearDist] = useState(5);
 	// F5 and Ctrl+R load the page again in WebView2, which closes the open map without a question. They do nothing in the tool.
 	useEffect(() => {
 		const key = (e: KeyboardEvent) => {
@@ -246,7 +260,7 @@ export function App() {
 	const pathTool = useRef<PathTool>(null);
 	const composition = useRef<CompositionTool>(null);
 	const replace = useRef<ReplaceTool>(null);
-	// Object erase tools of the Populate tab: delete the objects inside a polygon or a lasso area.
+	// Object erase tools of the Delete page (Objects tab): delete the objects inside a polygon or a lasso area.
 	const erasePoly = useRef<EraseArea>(null);
 	const eraseLasso = useRef<EraseArea>(null);
 	const paint3d = useRef<Paint3D>(null);
@@ -257,11 +271,23 @@ export function App() {
 	// Outside page of the Config tab: the outside ground and the satout (see outsidetool.ts).
 	const outside = useRef<OutsideTool>(null);
 	const [configSave, setConfigSave] = useState(false);
-	// The layers of layers.cfg with their texture and RVMAT (for the clutter page of the Config tab).
+	const [folderOpen, setFolderOpen] = useState(false);
+	// The layers of layers.cfg with their texture and RVMAT (for the Ground page of the Config tab), and the texture repeat and the diffuse of
+	// the layer RVMAT files of the map.
 	const [layerFiles, setLayerFiles] = useState<LayerFiles[]>([]);
+	// The clutter models of the asset folders (game paths): the c_ models in a clutter folder.
+	const [clutterModels, setClutterModels] = useState<string[]>([]);
+	const [groundMat, setGroundMat] = useState({ repeat: 10, diffuse: 1 });
 	// The recipe of the fill panel (the panel sets the function).
 	const recipe = useRef<() => Recipe>(() => ({ settings: {} as FillSettings, models: [], avoid: false, avoidShapes: false }));
-	const [lastTool, setLastTool] = useState<TerrainTool>("raise");
+	// The last terrain brush (null: the user stopped it), and the tool of the Objects tab when the user left it. A tab has its last tool
+	// again when the user comes back.
+	const lastBrush = useRef<TerrainTool | null>(null);
+	const lastObjTool = useRef<Switch>(null);
+	// The active tab, the tab before it, and the quick key that is down (`used`: the user clicked in the view while it was down).
+	const stageNow = useRef<Stage>("map");
+	const stageBefore = useRef<Stage>("map");
+	const quick = useRef<{ code: string; from: Stage; used: boolean } | null>(null);
 	// Decimals of the ASC export. Empty: as in the source.
 	const [decimals, setDecimals] = useState("");
 	// Off-map ground: the mask layer whose texture shows around the map ("" for none). Kept in the project settings.
@@ -392,10 +418,26 @@ export function App() {
 		heights.current = hb;
 		hb.onChange = () => setTick((n) => n + 1);
 		hb.onError = say;
-		ed.hold = () => maskView.current!.painting() || hb.painting() || !!scatter.current?.painting();
+		ed.hold = () => maskView.current!.painting() || hb.painting() || !!scatter.current?.painting() || !!shapeEd.current?.painting();
 		const se = new ShapeEditor(v, ed, canvas.current!);
 		shapeEd.current = se;
 		se.onChange = () => setTick((n) => n + 1);
+		// The view takes the keys when the mouse goes into it, but not while the user types in a field or drags.
+		canvas.current!.addEventListener("pointerenter", (e) => {
+			const a = document.activeElement as HTMLElement | null;
+			if (!e.buttons && !a?.matches("input:not([type=checkbox], [type=radio], [type=range]), textarea, select")) canvas.current!.focus({ preventScroll: true });
+		});
+		// The brush keys, for the brush of the active tab.
+		canvas.current!.addEventListener("keydown", (e) => {
+			const id = actionFor(e, ["common"]);
+			if (id === "paint.smaller" || id === "paint.larger") return void v.onBrushSize?.(id === "paint.larger");
+			const more = id === "brush.stronger";
+			if (!more && id !== "brush.weaker") return;
+			const mv = maskView.current!;
+			if (hb.tool) hb.strength = Number((hb.strength * (more ? 1.25 : 0.8)).toPrecision(2));
+			else if (paint3d.current?.enabled) mv.opacity = Math.min(1, Math.max(0.05, Math.round((mv.opacity + (more ? 0.1 : -0.1)) * 20) / 20));
+			setTick((n) => n + 1);
+		});
 		// The focus key (F) moves the camera to the selected shape (in the Shapes tab) or to the selected objects.
 		canvas.current!.addEventListener("keydown", (e) => {
 			// The selected objects one at a time. Hold the key to go through them.
@@ -471,6 +513,7 @@ export function App() {
 		rd.onChange = () => setTick((n) => n + 1);
 		rd.onError = say;
 		const pt = new PathTool(v, se, canvas.current!);
+		pt.version = () => `${ed.version} ${mv.version}`;
 		pathTool.current = pt;
 		pt.onChange = () => setTick((n) => n + 1);
 		pt.onError = say;
@@ -482,7 +525,7 @@ export function App() {
 		rt.onChange = () => setTick((n) => n + 1);
 		// The settings of the tools that the project file keeps (see toolstate.ts).
 		keepFields("paint", mv, ["target", "tool", "satTool", "color", "polyErase", "rgb", "radius", "hardness", "opacity"]);
-		keepFields("terrain", hb, ["radius", "strength", "hardness", "flatten", "noiseSize", "follow", "blend"]);
+		keepFields("terrain", hb, ["radius", "strengths", "hardness", "flatten", "noiseSize", "follow", "blend"]);
 		keepFields("scatter", sb, ["radius"]);
 		keepFields("fence", ft, ["mode", "snap", "upright", "model"]);
 		keepFields("settlement", stl, ["settings"]);
@@ -519,6 +562,20 @@ export function App() {
 			setTick((n) => n + 1);
 		};
 		cv.onError = say;
+		// Ground page: a click on the terrain selects the layer of the mask pixel.
+		cv.onGround = (p) => {
+			const [m, t, cfg] = [maskView.current?.info, v.terrain, doc.layers];
+			if (doc.page !== "ground") return false;
+			if (!m || !t || !cfg) return true;
+			const [x, y] = [(p[0] / (t.ncols * t.cell)) * m.width, (1 - p[1] / (t.nrows * t.cell)) * m.height].map(Math.floor);
+			maskRegion(0, x, y, 1, 1).then(([i]) => {
+				const k = paletteMap(m, cfg.palette)[i];
+				if (k == null) return;
+				doc.layer = cfg.layers.findIndex((l) => l.name === cfg.palette.names[k]);
+				setTick((n) => n + 1);
+			}, fail);
+			return true;
+		};
 		cv.onChange = () => setTick((n) => n + 1);
 		cv.onEdit = (e) => doc.edit(e.label, e.f, e.sel === undefined ? undefined : () => cv.select(e.sel!));
 		// A change of the runway and taxiway sizes (not in the config: the project file keeps them) is one undo step.
@@ -594,12 +651,24 @@ export function App() {
 		viewer.current!.setTerrain(t);
 		setTerrain(t);
 		setHeightSrc(src);
+		// The undo steps of the heightmap before it are gone in the core.
+		editor.current!.dropHeightSteps();
 		coreHeights.current = true;
 		opened.current++;
 	};
-	const { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, applyClean, exportMask } = useMaskFlow({ busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev });
-	const { projectPath, projectName, savedAt, saveProject, startOver, mapOpen, mayReplace, recent, clearRecent, openProjectFile, live } = useProjectFile({ busy, setBusy, say, fail, note, checkIpc, changes, viewer, editor, maskView, shapeEd, settle, configDoc, configView, outside, coreHeights, classMap, modelKeys, scanning, scanEnd, lastLibrary, triedCfg, triedRoads, terrain, mask, sat, relative, setRelative, ground, setGround, decimals, setDecimals, offMap, setOffMap, projectRoots, setProjectRoots, mapSet, setMapSet, game, setGame, setStepProgress, useTerrain, loadSat: (...a) => loadSat(...a), useMask, goStage: (...a) => goStage(...a) });
-	const { addModelFolders, importText, openAsc, createMap, exportAsc, exportTer, offsetDh, setOffsetDh, applyOffset, importDeformer, openMission, importMission, loadStamp, loadReference, openWrp, openTv4p } = useMapImports({ setBusy, say, fail, note, checkIpc, run, viewer, editor, heights, shapeEd, tbProject, classMap, scanEnd, lastLibrary, opened, terrain, relative, setRelative, decimals, newMap, mission, setMission, projectRoots, setProjectRoots, mapSet, setMapSet, mapMods, useTerrain, loadSat: (...a) => loadSat(...a), useMask, mapOpen, mayReplace, setTick });
+	// The question about the objects on a new heightmap (its dialog is open while there is a function).
+	const [groundAsk, setGroundAsk] = useState<(how: "move" | "keep" | null) => void>();
+	const askGround = () => new Promise<"move" | "keep" | null>((done) => setGroundAsk(() => (how: "move" | "keep" | null) => (setGroundAsk(undefined), done(how))));
+	// The mask palette changed: the layer choices of the tools, of the fills, and of the settlements keep their layers.
+	const onPalette = (map: (number | null)[]) => {
+		remapToolLayers(map);
+		const stl = settle.current!;
+		stl.other.settings = remapLayers(stl.other.settings, map);
+		for (const f of editor.current!.store.fills) Object.assign(f, remapLayers({ settings: f.settings, settle: f.settle }, map));
+	};
+	const { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask } = useMaskFlow({ busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev, onPalette });
+	const { projectPath, projectName, savedAt, saveProject, startOver, mapOpen, mayReplace, recent, clearRecent, openProjectFile, live } = useProjectFile({ busy, setBusy, say, fail, note, checkIpc, changes, viewer, editor, maskView, shapeEd, settle, configDoc, configView, outside, coreHeights, findClass, modelKeys, scanning, scanEnd, lastLibrary, triedCfg, triedRoads, terrain, mask, sat, relative, setRelative, ground, setGround, decimals, setDecimals, offMap, setOffMap, projectRoots, setProjectRoots, mapSet, setMapSet, game, setGame, setStepProgress, useTerrain, loadSat: (...a) => loadSat(...a), useMask, goStage: (...a) => goStage(...a) });
+	const { addModelFolders, importText, openAsc, createMap, exportAsc, exportTer, offsetDh, setOffsetDh, applyOffset, importDeformer, openMission, importMission, loadStamp, loadReference, openWrp, openTv4p } = useMapImports({ setBusy, say, fail, note, checkIpc, run, viewer, editor, heights, shapeEd, tbProject, findClass, scanEnd, lastLibrary, opened, terrain, relative, setRelative, decimals, newMap, mission, setMission, projectRoots, setProjectRoots, mapSet, setMapSet, mapMods, useTerrain, askGround, loadSat: (...a) => loadSat(...a), useMask, mapOpen, mayReplace, setTick, goStage: (...a) => goStage(...a) });
 	// The UI size (Settings tab): the zoom of the window, as Ctrl+wheel in a browser. All parts scale, the views keep their sharpness (see
 	// Viewer.resize). WebView2 does not keep the zoom, so it is set at each start.
 	const uiScale = setting("uiScale");
@@ -620,7 +689,11 @@ export function App() {
 		if (!inTauri) return;
 		const first = !gltfSet.current;
 		gltfSet.current = true;
-		setGltf(binarizeExe, gltfFolder).then(() => !first && lastLibrary.current && onLibrary(new ModelLibrary(lastLibrary.current)), fail);
+		setGltf(binarizeExe, gltfFolder).then(() => {
+			if (!first && lastLibrary.current) onLibrary(new ModelLibrary(lastLibrary.current));
+			// A warning when the models cannot come from the export (for example an old version of the Arma 3 Tools).
+			checkGltf().catch((e) => say(String(e), "warning"));
+		}, fail);
 	}, [binarizeExe, gltfFolder]);
 	const [texture, setTexture] = useState<{ path: string; size: number; info: string }>();
 	// Show the satellite image of the core on the 3D terrain.
@@ -718,7 +791,6 @@ export function App() {
 			const cam = v.cameraState();
 			useTerrain(await heightResize(n), heightSrc);
 			v.setCameraState(cam);
-			editor.current!.dropHeightSteps();
 			say(`The heightmap now has ${n} x ${n} points, cell ${cell} m.`);
 		} catch (e) {
 			fail(e);
@@ -756,6 +828,7 @@ export function App() {
 	// Objects tab: the map check shows in the property panel.
 	// The page of the property panel of the Objects tab: the map check, the object export, or the selected objects.
 	const [objPage, setObjPage] = useState<ObjectPage>(null);
+	const [exportPage, setExportPage] = useState<"game" | "files">("game");
 	const applyAdjust = async () => {
 		setBusy("Changing the satellite image");
 		try {
@@ -792,33 +865,49 @@ export function App() {
 	// Ground detail textures: the layer RVMAT files of layers.cfg give the _co textures (found in the model folders) and the repeat.
 	// The texture covers (texture layer size / repeat) meters, with the diffuse and repeat of the first layer (as the game export).
 	const layerSize = (game ?? defaultSettings(tbProject.current)).layerSize || 64;
+	// The text of layers.cfg and the new textures of the Ground page before the save. A change of them keeps the old detail until the new
+	// one is ready. Each other change removes it first.
+	const newGround = configDoc.current?.ground;
+	const groundKey = newGround ? JSON.stringify(newGround) : "";
+	const detailKey = useRef<unknown[]>([]);
+	// Without a mask, a new layers.cfg gives the list of the Ground page.
+	const cfgOnly = mask ? undefined : cfgInfo;
 	useEffect(() => {
 		const v = viewer.current;
 		if (!v) return;
-		paletteLayer.current = null;
-		paletteCo.current = null;
-		v.setPalette(mask?.colors ?? [], null);
-		v.setDetail(null);
-		v.setClutter(null);
-		v.setWaterColor(null);
+		const key = [mask, library, layerSize, cfgRev, cfgOnly];
+		if (key.some((k, i) => k !== detailKey.current[i])) {
+			paletteLayer.current = null;
+			paletteCo.current = null;
+			v.setPalette(mask?.colors ?? [], null);
+			v.setDetail(null);
+			v.setClutter(null);
+			v.setWaterColor(null);
+		}
+		detailKey.current = key;
 		const cfg = cfgPath.current;
 		if (!cfg) setLayerFiles([]);
-		if (!mask || !library || !cfg) return;
+		if (!library || !cfg) return;
 		// Only the last run sets the detail. Each key in the texture layer field (Export page) starts a run: "40" first gives 4, and a
 		// run for 4 m that ended after the run for 40 m made the detail repeat 10 times too much.
 		let live = true;
 		(async () => {
 			const doc = configDoc.current;
-			const d = await layerDetail(cfg, doc?.path ? doc.text : undefined);
-			setLayerFiles(d.names.map((name, i) => ({ name, files: [d.co[i], d.materials[i]].filter(Boolean) })));
+			const d = await layerDetail(cfg, doc?.path ? doc.text : undefined, doc?.ground);
+			if (!live) return;
+			setLayerFiles(d.names.map((name, i) => ({ name, files: [d.target[i], d.materials[i]].filter(Boolean), picture: d.co[i] || undefined })));
+			setGroundMat({ repeat: d.repeat, diffuse: d.diffuse });
+			if (!mask) return;
+			// The mask keeps its palette until the save: find the new layer of each mask color.
+			const palette = doc?.ground && doc.layers ? paletteMap(mask, doc.layers.palette).map((k) => (k === null ? 255 : d.palette[k])) : d.palette;
 			// The texture arrays of the view need the DXT mipmaps, so the layer textures do not come from the model library (it keeps no pixels).
 			const layers = await Promise.all(d.co.map((co) => (co ? loadDds(co).catch(() => null) : null)));
 			const mid = await library.texture(d.mid);
 			if (!live) return;
 			if (typeof mid === "string") d.missing.push(`mid detail: ${d.mid} (${mid})`);
 			const used = v.setDetail({ layers, scale: d.repeat / layerSize, blend: d.blend, diffuse: d.diffuse, mid: typeof mid === "string" ? null : mid });
-			paletteLayer.current = Uint8Array.from(d.palette, (l) => (used[l] ? l : 255));
-			paletteCo.current = d.palette.map((l) => d.co[l] ?? "");
+			paletteLayer.current = Uint8Array.from(palette, (l) => (used[l] ? l : 255));
+			paletteCo.current = palette.map((l) => d.co[l] ?? "");
 			layers.forEach((x, i) => x && !used[i] && d.missing.push(`${d.names[i]}: ${d.co[i]} (no square mipmap of the size of the other layers)`));
 			v.setPalette(mask.colors, paletteLayer.current);
 			v.setClutter(d.clutter, library, clutterMissing);
@@ -826,7 +915,11 @@ export function App() {
 			if (d.missing.length) say(`Ground detail without: ${d.missing.join(", ")}`, "warning");
 		})().catch((e) => live && fail(e));
 		return () => void (live = false);
-	}, [mask, library, layerSize, cfgRev]);
+	}, [mask, library, layerSize, cfgRev, cfgOnly, groundKey]);
+	// layers.cfg of the Config tab: the file that the mask uses.
+	useEffect(() => {
+		configDoc.current?.loadLayers(cfgPath.current).catch((e) => say(`layers.cfg: ${e}`, "error"));
+	}, [cfgInfo, cfgRev]);
 	// The clutter of the config text of the Config tab, also before the save: read again 0.5 s after the last change of the text.
 	const configText = configDoc.current?.text;
 	const firstText = useRef(true);
@@ -839,7 +932,7 @@ export function App() {
 		if (!v || !mask || !library || !cfg || !doc?.path) return;
 		let live = true;
 		const timer = window.setTimeout(() => {
-			layerDetail(cfg, doc.text).then((d) => {
+			layerDetail(cfg, doc.text, doc.ground).then((d) => {
 				if (!live) return;
 				v.setClutter(d.clutter, library, clutterMissing);
 				v.setWaterColor(d.water);
@@ -900,11 +993,23 @@ export function App() {
 			setBusy("");
 		}
 	};
+	const configSaved = async (message: string) => {
+		setConfigSave(false);
+		dropThumbs();
+		try {
+			const note = await cfgSaved();
+			say([message, note].filter(Boolean).join(" "));
+		} catch (e) {
+			fail(e);
+		}
+		setCfgRev((r) => r + 1);
+	};
 	const reloadConfig = async () => {
 		const doc = configDoc.current!;
-		if (!mapConfig) return;
-		if (doc.dirty && !(await ask("config.cpp has changes that are not saved. Read the file again and lose them?", { title: "Terrain Tool", kind: "warning" }))) return;
+		if (doc.dirty && !(await ask("The Config tab has changes that are not saved. Read the files again and lose them?", { title: "Terrain Tool", kind: "warning" }))) return;
 		try {
+			if (doc.layersPath) await doc.loadLayers(doc.layersPath, true);
+			if (!mapConfig) return;
 			await doc.load(mapConfig);
 			say(doc.cfg?.doc.errors.length ? `config.cpp: ${doc.cfg.doc.errors.join(" ")}` : `Read ${doc.path}.`, doc.cfg?.doc.errors.length ? "error" : "result");
 		} catch (e) {
@@ -974,40 +1079,37 @@ export function App() {
 		}, 1000);
 		return () => window.clearTimeout(timer);
 	}, [editor.current?.version, library, shapeEd.current?.roads, shapeEd.current?.hidden.size]);
-	// Stop the tools of the Populate tab, and the building preview of the Shapes tab (`foot` false: it stays).
+	const viewTools = () => [scatter.current, fence.current, settle.current, cliff.current, ridge.current, decals.current, erasePoly.current, eraseLasso.current, pathTool.current];
+	// Stop the tools of the Objects tab, and the tools of the Shapes tab: the least-cost path and the building preview (`foot` false: it stays).
 	const stopTools = (foot = true) => {
-		for (const x of [scatter.current, fence.current, settle.current, cliff.current, ridge.current, decals.current, erasePoly.current, eraseLasso.current, pathTool.current]) if (x?.enabled && (foot || x !== settle.current || !settle.current.foot)) x.setEnabled(false);
+		for (const x of viewTools()) if (x?.enabled && (foot || x !== settle.current || !settle.current.foot)) x.setEnabled(false);
 	};
-	// Go to a tab. Terrain tab: the terrain brushes when one is selected. Only the Objects and Populate tabs give the left mouse button to the
+	// Go to a tab. Terrain tab: the terrain brushes when one is selected. Only the Objects tab gives the left mouse button to the
 	// object editor. The tools of a tab stop when the user goes to another tab.
-	const goStage = (s: Stage, brush = heights.current?.tool ?? null) => {
+	const goStage = (s: Stage, brush = s === "terrain" ? lastBrush.current : null) => {
+		const from = stageNow.current;
+		if (from !== s) stageBefore.current = from;
+		stageNow.current = s;
+		if (from === "objects" && s !== from) lastObjTool.current = [scatter.current, fence.current, settle.current, cliff.current, ridge.current, decals.current].find((x) => x?.enabled) ?? null;
 		setStage(s);
 		setSettingsOn(false);
-		if (s === "objects") stopTools();
-		// The settlement tool of the Populate tab, or its building preview in the Shapes tab.
-		if (s === "populate" && settle.current?.foot) settle.current.setEnabled(false);
-		if (s === "shapes") stopTools(false);
-		if (s === "config") stopTools();
-		showView(s === "terrain" && brush ? "terrain" : s === "shapes" ? "shapes" : "3d", s === "objects" || s === "populate", brush);
+		if (s !== "objects") stopTools(s !== "shapes");
+		// The Objects tab keeps its active tool. The tools of the Shapes tab stop.
+		else for (const x of [settle.current?.foot ? settle.current : null, pathTool.current]) if (x?.enabled) x.setEnabled(false);
+		showView(s === "terrain" && brush ? "terrain" : s === "shapes" ? "shapes" : "3d", s === "objects", brush);
 		configView.current?.setEnabled(s === "config");
+		if (s === "objects" && s !== from && lastObjTool.current) toolOn(lastObjTool.current);
 	};
 	// Select a terrain brush, or none (a second click on the brush).
 	const pickBrush = (t: TerrainTool | null) => {
-		if (t) setLastTool(t);
+		lastBrush.current = t;
 		goStage("terrain", t);
 	};
-	const showView = (v: "3d" | "terrain" | "shapes", objects = true, brush: TerrainTool | null = lastTool) => {
+	const showView = (v: "3d" | "terrain" | "shapes", objects: boolean, brush: TerrainTool | null) => {
 		heights.current!.setTool(v === "terrain" ? brush : null);
-		if (v !== "3d" || !objects) scatter.current!.setEnabled(false);
-		if ((v !== "3d" || !objects) && fence.current!.enabled) fence.current!.setEnabled(false);
-		if ((v !== "3d" || !objects) && cliff.current!.enabled) cliff.current!.setEnabled(false);
-		if ((v !== "3d" || !objects) && ridge.current!.enabled) ridge.current!.setEnabled(false);
-		for (const x of [erasePoly.current!, eraseLasso.current!]) if ((v !== "3d" || !objects) && x.enabled) x.setEnabled(false);
-		// The footprint mode of the settlement tool also works in the shapes view.
-		if (settle.current!.enabled && (settle.current!.foot ? v !== "shapes" && (v !== "3d" || !objects) : v !== "3d" || !objects)) settle.current!.setEnabled(false);
 		shapeEd.current!.setEnabled(v === "shapes");
-		// Only the object view (without the scatter brush) gives the left mouse button to the object editor.
-		editor.current!.enabled = v === "3d" && objects && !scatter.current!.enabled && !fence.current!.enabled && !settle.current!.enabled && !cliff.current!.enabled && !ridge.current!.enabled && !erasePoly.current!.enabled && !eraseLasso.current!.enabled;
+		// Only the object view without an active tool gives the left mouse button to the object editor.
+		editor.current!.enabled = v === "3d" && objects && !viewTools().some((x) => x?.enabled);
 	};
 	const ed = editor.current;
 	const st = ed?.store;
@@ -1019,7 +1121,8 @@ export function App() {
 		if (change.overlay !== undefined && ground === "both") viewer.current!.setMaskAlpha(change.overlay);
 		redraw();
 	};
-	// The tab keys (Ctrl+1 to Ctrl+8) select the tabs. The first tab works without a map. The settings key opens or closes the Settings
+	// Undo and redo work in all of the window, for example after a click on a button of a panel. A text field has its own undo.
+	// The tab keys (Ctrl+1 to Ctrl+7) select the tabs. The first tab works without a map. The settings key opens or closes the Settings
 	// tab, the sheet key the list of all keys.
 	useEffect(() => {
 		const key = (e: KeyboardEvent) => {
@@ -1027,6 +1130,13 @@ export function App() {
 				e.preventDefault();
 				if (is(e, "app.settings")) setSettingsOn(!settingsOn);
 				else setSheet(!sheet);
+				return;
+			}
+			if (is(e, "edit.undo") || is(e, "edit.redo")) {
+				if (settingsOn || sheet || !editor.current || typing(e.target)) return;
+				e.preventDefault();
+				if (is(e, "edit.undo")) editor.current.undo();
+				else editor.current.redo();
 				return;
 			}
 			const n = STAGES.findIndex((_, i) => is(e, `app.tab${i + 1}`));
@@ -1041,6 +1151,72 @@ export function App() {
 		return () => window.removeEventListener("keydown", key);
 	});
 	useEffect(() => goStage("map", null), []);
+	// The quick keys (scope "switch" in keys.ts), and the number keys of the terrain brushes and the mask layers. They work in the window,
+	// but not in a text field, a dialog, or the Settings tab.
+	useEffect(() => {
+		const selectTool = () => (toolsOff(), ed!.startPlace(null), setObjPage(null));
+		const goTo: Record<string, { stage: Stage; go: () => void }> = {
+			"go.objects": { stage: "objects", go: () => (stage === "objects" ? selectTool() : goStage("objects")) },
+			"go.terrain": { stage: "terrain", go: () => pickBrush(lastBrush.current ?? "raise") },
+			"go.paint": { stage: "imagery", go: () => goStage("imagery") },
+			"go.shapes": { stage: "shapes", go: () => goStage("shapes") },
+		};
+		const pick = () => {
+			if (stage === "imagery") return paint3d.current!.pick();
+			if (stage === "terrain") {
+				const c = viewer.current!.lastCursor;
+				if (!c) return;
+				hb!.flatten = Math.round(c.h * 100) / 100;
+				pickBrush("flatten");
+				return say(`Flatten to ${hb!.flatten} m.`);
+			}
+			if (stage !== "objects") return;
+			const m = ed!.pickModel();
+			if (!m) return say("No object under the mouse.", "warning");
+			toolsOff();
+			ed!.startPlace(m);
+		};
+		const key = (e: KeyboardEvent) => {
+			if (!terrain || settingsOn || sheet || e.repeat || typing(e.target)) return;
+			const id = actionFor(e, ["switch", ...(stage === "terrain" ? ["terrain" as const] : stage === "imagery" ? ["paint" as const] : [])]);
+			if (!id) return;
+			e.preventDefault();
+			const to = goTo[id];
+			const n = Number(id.split(".")[1]);
+			if (to) {
+				if (to.stage !== stage) quick.current = { code: e.code, from: stage, used: false };
+				to.go();
+			} else if (id === "go.back") goStage(stageBefore.current);
+			else if (id === "obj.again") {
+				goStage("objects");
+				toolsOff();
+				if (!ed!.placeAgain()) say("Click a model in the model list to place it.", "warning");
+			} else if (id === "tool.pick") pick();
+			else if (id === "view.ground") mask ? setGround(ground === "sat" ? "both" : ground === "both" ? "mask" : "sat") : say("Open a mask first.", "warning");
+			else if (id.startsWith("brush.")) pickBrush((["raise", "lower", "smooth", "flatten", "plane", "noise", "stamp", "blend"] as TerrainTool[])[n - 1]);
+			else if (mask && n <= mask.colors.length) setMv({ target: "mask", color: n - 1, tool: mv!.tool === "erase" ? "brush" : mv!.tool });
+		};
+		// Release of a quick key after a click in the view: back to the tab before.
+		const up = (e: KeyboardEvent) => {
+			const q = quick.current;
+			if (!q || q.code !== e.code) return;
+			quick.current = null;
+			if (q.used) goStage(q.from);
+		};
+		const down = () => quick.current && (quick.current.used = true);
+		const lost = () => (quick.current = null);
+		const c = canvas.current!;
+		window.addEventListener("keydown", key);
+		window.addEventListener("keyup", up);
+		window.addEventListener("blur", lost);
+		c.addEventListener("pointerdown", down);
+		return () => {
+			window.removeEventListener("keydown", key);
+			window.removeEventListener("keyup", up);
+			window.removeEventListener("blur", lost);
+			c.removeEventListener("pointerdown", down);
+		};
+	});
 	// The fence tool places the model picked in the model list (or the model shown in the preview).
 	useEffect(() => {
 		fence.current?.setModel(picked[0] ?? shown ?? "");
@@ -1053,15 +1229,19 @@ export function App() {
 	const rg = ridge.current;
 	const rd = decals.current;
 	const erase = [erasePoly.current, eraseLasso.current];
-	// The tools of the Populate tab: one at a time.
-	const toolOn = (t: { enabled: boolean; setEnabled: (on: boolean) => void } | null) => {
+	// The tools of the Objects tab: one at a time.
+	const toolOn = (t: Switch) => {
 		const on = !t?.enabled;
 		for (const x of [sb, ft, stl, cl, rg, rd, ...erase]) if (x?.enabled) x.setEnabled(false);
-		if (on) t?.setEnabled(true);
+		if (on) {
+			// The model that follows the mouse goes away.
+			editor.current!.startPlace(null);
+			t?.setEnabled(true);
+		}
 		editor.current!.enabled = !on;
 		setTick((n) => n + 1);
 	};
-	// Populate tab: stop the active tool. The property panel then shows the object fill.
+	// Objects tab: stop the active tool. The property panel then shows its page (see objPage).
 	const toolsOff = () => {
 		stopTools();
 		editor.current!.enabled = true;
@@ -1121,27 +1301,37 @@ export function App() {
 		}
 		return [...names][0] ?? "";
 	};
-	const stageHelp: Record<Stage, string> = {
-		map: `Set the map files, then make a new map or open a DEM. Then open the satellite image and the mask. Right mouse: look. ${moveText()}: move. ${keyText("app.tab1")} to ${keyText("app.tab8")}: tabs. ${keyText("cam.home")}: show the whole map. ${keyText("cam.map")}: map from above (middle click: move the camera there; ${keyText("cam.map")} again: back).`,
-		terrain: hb?.tool ? `Left mouse: paint the terrain. Ctrl+click: pick a height (flatten) or a plane point. Click the brush again to stop. Right mouse: look. ${moveText()}: move.` : `Select a brush in the ribbon. Right mouse: look. ${moveText()}: move.`,
-		objects: `Left mouse: select (drag: box, Shift: add, Ctrl: toggle). Drag a selected object: move the selection on the terrain. ${keyText("obj.move")} ${keyText("obj.rotate")} ${keyText("obj.scale")}: move, rotate, scale. ${keyText("obj.axes")}: world or local. ${keyText("view.focus")}: go to the selection (${keyText("view.focusNext")}, ${keyText("view.focusPrev")}: next or previous object). Click a model in the model list to place it. Right mouse: look. ${moveText()}: move.`,
-		populate: `Select a tool in the ribbon. Without a tool, the property panel shows the object fill, and a click in the model list picks models for the recipe. Right mouse: look. ${moveText()}: move.`,
-		shapes: pathTool.current?.enabled ? `Least-cost path: click points on the terrain (in order). ${keyText("tool.backPoint")} removes the last point. ${keyText("tool.finish")}: make the line. ${keyText("tool.cancel")}: stop. Settings in the property panel.` : shapeEd.current?.drawing !== null && shapeEd.current?.drawing !== undefined ? `Drawing: click to add points. To end: click the last point again, ${keyText("tool.finish")}, double-click, or the New button (a polygon also closes with a click on its first point). ${keyText("tool.backPoint")} removes the last point.` : `Click a shape to select it. Drag a point to move it. Ctrl+click on the selected shape adds a point there (away from it: at its nearer end). ${keyText("tool.delete")} removes the selected point. Shift+click selects more shapes, drag a box to select shapes, Ctrl+drag a box to select points (drag one to move them all, ${keyText("tool.delete")} removes them). Click a line end, then Shift+click the end of another line: Join ends. ${keyText("view.focus")}: go to the selected shape. ${keyText("cam.map")}: map from above.`,
-		imagery: `Left mouse: brush or fill on the terrain (to see mask changes, set Ground in the viewport panel to Mask or Both). Polygon: click points, double-click or ${keyText("tool.finish")} (${keyText("tool.backPoint")} removes the last point). Lasso: drag. ${keyText("paint.smaller")} ${keyText("paint.larger")}: radius. ${keyText("cam.map")}: map from above. ${keyText("tool.cancel")} cancels the area. Ctrl+click picks a color, Alt+click sets the clone source. Right mouse: look. ${moveText()}: move.`,
-		export: `Check the settings, then click Export. Around the settings: right mouse: look, ${moveText()}: move.`,
-		config: configView.current?.tool === "runway" ? `Runway: click the touchdown point, then a point down the runway (the landing direction). ${keyText("tool.cancel")}: stop.` : configView.current?.tool === "taxiIn" || configView.current?.tool === "taxiOff" ? `Click to add a point at the end of the path. Shift+drag moves a point. ${keyText("tool.delete")} removes the selected point. ${keyText("tool.cancel")}: stop.` : configView.current?.tool === "name" ? `Click on the terrain to add a name. Shift+drag moves a name. ${keyText("tool.cancel")}: stop.` : `Click a point to select it, drag it to move it. The end point of a runway turns it and sets its length. ${keyText("tool.delete")} removes the selected name or taxi point. ${keyText("view.focus")}: go to the selection. Right mouse: look. ${moveText()}: move.`,
-	};
-	const settingsHelp = `Settings of this PC. Keys: click a key button, then push the new key. ${keyText("app.settings")} or a tab: close the settings. ${keyText("app.keySheet")}: the list of all keys.`;
 	const se = shapeEd.current;
 	// The least-cost path uses the cost of each mask layer by its palette index.
 	if (pathTool.current) pathTool.current.maskNames = mask?.names ?? [];
-	// Populate tab: the object fill shows when no tool with its own settings is active (the scatter brush uses the fill recipe).
-	const fillShown = !ft?.enabled && !stl?.enabled && !cl?.enabled && !rg?.enabled && !rd?.enabled;
-	const objTab = stage === "objects" || stage === "populate";
+	// Objects tab: a tool with its own settings shows them in the property panel, else the page of the ribbon shows. The object fill shows
+	// for its page and for the scatter brush (it uses the fill recipe).
+	const objTab = stage === "objects";
+	const toolProps = !!(ft?.enabled || stl?.enabled || cl?.enabled || rg?.enabled || rd?.enabled || sb?.enabled);
+	const fillShown = !!sb?.enabled || (!toolProps && objPage === "fill");
 	// The property panel shows only when the tab or the tool has settings.
 	const hasProps = stage !== "export" && !settingsOn;
-	// The browser (left panel) holds the lists to pick from: models, layers, shapes, mask layers, config pages.
-	const hasBrowser = (objTab || stage === "map" || stage === "shapes" || stage === "imagery" || stage === "config") && !settingsOn;
+	// The browser (left panel) holds the lists to pick from: models, layers, shapes, mask layers, config pages. Each tab with a map view has it,
+	// so that the view does not move when the tab changes.
+	const hasBrowser = stage !== "export" && !settingsOn;
+	// The tool names for the hints of the status bar.
+	const cv = configView.current;
+	const hints = hintsOf({
+		stage,
+		settings: settingsOn,
+		brush: hb?.tool ?? null,
+		paint: mv ? `${mv.target} ${mv.target === "mask" ? mv.tool : mv.satTool}` : "",
+		tool: sb?.enabled ? "scatter" : ft?.enabled ? "fence" : rd?.enabled ? "road decals" : stl?.enabled || cl?.enabled || rg?.enabled ? "plan" : erase[0]?.enabled ? "polygon" : erase[1]?.enabled ? "lasso" : ed?.measuring ? "measure" : ed?.placing ? "place" : "",
+		shape: pathTool.current?.enabled ? "path" : se && se.drawing !== null ? "draw" : "",
+		config: configDoc.current?.page === "ground" && cv?.tool === "select" ? "ground" : cv?.tool === "taxiIn" || cv?.tool === "taxiOff" ? "taxi" : (cv?.tool ?? ""),
+	});
+	const shpFiles = se && shapeFiles(se, terrain, say, setBusy, redraw);
+	const exportHead = (
+		<div className="pages">
+			<button className={exportPage === "game" ? "on" : ""} onClick={() => setExportPage("game")} title="The files for the game: tiles, RVMAT files, WRP, and roads.shp"><Icon name="gamepad-line" /> Game</button>
+			<button className={exportPage === "files" ? "on" : ""} onClick={() => setExportPage("files")} title="Each part of the map as its own file, for TB and other programs: heightmap, mask, satellite image, shapes, and objects"><Icon name="file-download-line" /> Single files</button>
+		</div>
+	);
 	const showModels = (objTab && objBrowse === "models") || (stage === "shapes" && shapeBrowse === "models");
 	return (
 		<div className="app">
@@ -1189,29 +1379,40 @@ export function App() {
 				</button>
 			</div>
 			{remap && cfgInfo && <RemapDialog key={remapRev.current} check={remap} cfg={cfgInfo} busy={!!busy} onApply={applyRemap} onGroup={applyGroup} onCancel={() => (setRemap(undefined), say("The mask is not made again. To compare the colors again, open the mask image again (Map tab, Open, Mask).", "warning"))} onClean={() => (setRemap(undefined), setCleanOpen(true))} />}
-			{configSave && configDoc.current && <ConfigSaveDialog doc={configDoc.current} onCancel={() => setConfigSave(false)} onDone={(m) => (setConfigSave(false), say(m), setCfgRev((r) => r + 1))} />}
+			{folderOpen && configDoc.current && <NewFolderDialog doc={configDoc.current} size={terrain ? terrain.ncols * terrain.cell : newMap.cells * newMap.cell} onCancel={() => setFolderOpen(false)} onDone={(config, message) => {
+				setFolderOpen(false);
+				changeMapSet({ config });
+				say(message);
+			}} />}
+			{configSave && configDoc.current && <ConfigSaveDialog doc={configDoc.current} onCancel={() => setConfigSave(false)} onDone={configSaved} />}
+			{groundAsk && <GroundDialog count={ed!.store.count} onSelect={groundAsk} />}
 			{mission && <MissionDialog m={mission.m} name={missionName(mission.path)} onImport={importMission} onCancel={() => setMission(undefined)} />}
 			{layerRemapOpen && mask && <LayerRemapDialog mask={mask} busy={!!busy} onApply={applyLayerRemap} onCancel={() => setLayerRemapOpen(false)} />}
-			{newCfgOpen && <NewCfgDialog busy={!!busy} defaultPath={mapRes.files.layersCfg} onSaved={newCfgSaved} onCancel={() => setNewCfgOpen(false)} />}
+			{newCfgOpen && <NewCfgDialog busy={!!busy} defaultPath={mapRes.files.layersCfg} onSaved={(path, moves) => void newCfgSaved(path, moves).then(() => ((configDoc.current!.page = "ground"), goStage("config")))} onCancel={() => setNewCfgOpen(false)} />}
 			{cleanOpen && <CleanDialog busy={!!busy} hasCfg={!!cfgInfo} onApply={applyClean} onCancel={() => setCleanOpen(false)} />}
 			{/* The Export tab has no ribbon: its settings are on the page. The empty element keeps the grid row of the ribbon. */}
 			{stage === "export" || settingsOn ? <div /> : <Ribbon>
 				{stage === "map" && (
 					<MapRibbon
 						busy={busy}
+						terrain={terrain}
 						startOver={startOver}
 						openAsc={openAsc}
 						openTv4p={openTv4p}
 						openWrp={openWrp}
 						openSat={openSat}
 						openMaskImage={openMaskImage}
+						importText={importText}
+						importMission={openMission}
+						importDeformer={importDeformer}
+						importShp={() => shpFiles?.importShp(() => goStage("shapes"))}
+						importFootprints={() => shpFiles?.importFootprints((group) => (goStage("shapes"), startFoot(group)))}
 					/>
 				)}
-				{stage === "terrain" && <TerrainRibbon busy={busy} terrain={terrain} hb={hb} hasAsc={coreHeights.current} pickBrush={pickBrush} importDeformer={importDeformer} exportAsc={exportAsc} exportTer={exportTer} />}
-				{stage === "imagery" && mv && <PaintRibbon mv={mv} mask={mask} hasMaskSrc={!!maskSrc} sat={sat} busy={busy} setMv={setMv} reloadCfg={reloadCfg} hasCfg={!!cfgInfo} openRemap={() => setLayerRemapOpen(true)} openClean={() => setCleanOpen(true)} openNewCfg={() => setNewCfgOpen(true)} exportMask={exportMask} exportSat={exportSat} />}
-				{stage === "shapes" && se && <ShapesRibbon se={se} stl={stl} pt={pathTool.current} onFoot={startFoot} terrain={terrain} hasMask={!!mask} clearDist={clearDist} setClearDist={setClearDist} setError={say} setBusy={setBusy} redraw={redraw} focus={() => canvas.current!.focus()} />}
-				{stage === "objects" && ed && <ObjectsRibbon ed={ed} ct={composition.current} busy={busy} terrain={terrain} relative={relative} setRelative={setRelative} importText={importText} importMission={openMission} page={objPage} setPage={setObjPage} onMessage={say} />}
-				{stage === "populate" && ed && <PopulateRibbon terrain={terrain} sb={sb} ft={ft} stl={stl} cl={cl} rg={rg} rd={rd} erase={erase} toolOn={toolOn} toolsOff={toolsOff} focus={() => canvas.current!.focus()} />}
+				{stage === "terrain" && <TerrainRibbon terrain={terrain} hb={hb} pickBrush={pickBrush} />}
+				{stage === "imagery" && mv && <PaintRibbon mv={mv} mask={mask} hasMaskSrc={!!maskSrc} sat={sat} busy={busy} setMv={setMv} reloadCfg={reloadCfg} hasCfg={!!cfgInfo} openRemap={() => setLayerRemapOpen(true)} openClean={() => setCleanOpen(true)} openNewCfg={() => setNewCfgOpen(true)} />}
+				{stage === "shapes" && se && <ShapesRibbon se={se} stl={stl} pt={pathTool.current} onFoot={startFoot} terrain={terrain} hasMask={!!mask} setError={say} redraw={redraw} focus={() => canvas.current!.focus()} />}
+				{stage === "objects" && ed && <ObjectsRibbon ed={ed} ct={composition.current} sb={sb} ft={ft} stl={stl} cl={cl} rg={rg} rd={rd} toolOn={toolOn} toolsOff={toolsOff} busy={busy} terrain={terrain} page={objPage} setPage={setObjPage} onMessage={say} />}
 				{stage === "config" && configDoc.current && configView.current && <ConfigRibbon doc={configDoc.current} cv={configView.current} busy={busy} mapConfig={mapConfig} reload={reloadConfig} openSave={() => setConfigSave(true)} redraw={redraw} />}
 			</Ribbon>}
 			<div className="main" style={{ gridTemplateColumns: `${left && hasBrowser ? "270px" : "0"} 1fr ${right && hasProps ? "320px" : "0"}` }}>
@@ -1228,34 +1429,37 @@ export function App() {
 						<button className={shapeBrowse === "models" ? "on" : ""} onClick={() => setShapeBrowse("models")}><Icon name="box-3-line" /> Models</button>
 					</div>}
 					<div className="page" style={{ display: showModels ? "flex" : "none" }}>
-						<ModelPanel enabled={inTauri} onKeys={(k, mods) => {
+						<ModelPanel enabled={inTauri} onKeys={(k, mods, paths) => {
+							setClutterModels(paths.filter((p) => /\\clutter\\(.*\\)?c_[^\\]*\.p3d$/i.test(p)));
+							resetStudio();
 							if (settle.current) settle.current.fenceNames = k.filter((n) => /fence/i.test(n));
 							cliff.current?.setModels(k, mods);
 							ridge.current?.setModels(k, mods);
-							classMap.current = classModels([mods, vanilla as Catalog]);
+							findClass.current = classFinder(classModels([mods, vanilla as Catalog]), k);
 							modelKeys.current = new Set(k.map((x) => x.toLowerCase()));
-							const n = editor.current?.resolveClasses(classMap.current, modelKeys.current);
+							const n = editor.current?.resolveClasses(findClass.current, modelKeys.current);
 							if (n) say(`${n.toLocaleString()} mission objects got the model of their class (the model list now has the class).`);
 						}} onKinds={(k) => {
 							kinds.current = k;
 							if (editor.current) editor.current.kinds = k;
 						}} onLibrary={onLibrary} onScan={onScan} onShow={setShown} onPick={setPicked} projectRoots={projectRoots} onProjectRoots={(r) => (setProjectRoots(r), opened.current++)} foldersOpen={foldersOpen} onCloseFolders={() => setFoldersOpen(false)} onTml={(m) => addModelFolders(m, false)} mapRoots={mapMods} onPlace={(md) => {
-							// Only in the Objects tab. In the other tabs, a click picks models for the tool or the fill.
-							if (stage !== "objects") return;
+							// In the Objects tab without an active tool. In the other tabs and with a tool, a click only picks models.
+							if (stage !== "objects" || !ed!.enabled) return;
 							ed!.startPlace(md);
 							canvas.current!.focus();
 						}} />
 					</div>
 					{objTab && objBrowse === "history" && ed && <div className="panel layers page"><HistoryPanel ed={ed} /></div>}
 					<div className="panel layers page" style={{ display: objTab && objBrowse === "layers" ? "flex" : "none" }}>{ed && <LayersPanel ed={ed} redraw={redraw} onEditSettlement={(k) => {
-						if (stage !== "populate") goStage("populate");
+						if (stage !== "objects") goStage("objects");
 						if (!stl?.enabled) toolOn(stl);
 						stl?.edit(k);
 					}} />}</div>
 					<div className="panel layers page" style={{ display: stage === "shapes" && shapeBrowse === "shapes" ? "flex" : "none" }}>{ed && se && hb && mv && <ShapesPanel part="list" se={se} ed={ed} hb={hb} mv={mv} mask={mask} terrain={terrain} shown={shown} recipe={recipe} onError={say} onBusy={setBusy} />}</div>
 					{stage === "map" && <div className="panel layers page"><RasterPanel terrain={terrain} heightSrc={heightSrc} sat={sat} satSrc={satSrc} mask={mask} maskSrc={maskSrc} layersCfg={cfgPath.current ?? undefined} ground={ground} setGround={setGround} busy={busy} resize={resizeRaster} resizeHeights={resizeHeights} /></div>}
+					{stage === "terrain" && <div className="panel layers page"><HeightPanel busy={busy} terrain={terrain} version={ed?.version} offsetDh={offsetDh} setOffsetDh={setOffsetDh} applyOffset={applyOffset} /></div>}
 					{stage === "imagery" && <div className="panel layers page">{mv && <MaskBrowser mv={mv} mask={mask} setMv={setMv} />}</div>}
-					{stage === "config" && configDoc.current && configView.current && <ConfigBrowser doc={configDoc.current} cv={configView.current} layers={layerFiles} terrain={terrain} redraw={redraw} />}
+					{stage === "config" && configDoc.current && configView.current && <ConfigBrowser doc={configDoc.current} cv={configView.current} layers={layerFiles} terrain={terrain} mask={mask} redraw={redraw} />}
 				</div>
 				<div className="viewbox" style={{ gridColumn: 2 }}>
 					<canvas ref={canvas} className="view" />
@@ -1277,41 +1481,40 @@ export function App() {
 						</div>
 					)}
 					{settingsOn && <SettingsPage theme={theme} setTheme={setTheme} recent={recent.length} clearRecent={clearRecent} mayDiscard={() => live.current.mayDiscard()} onMessage={say} />}
-					{stage === "export" && game && ed && shapeEd.current && <GameExport settings={game} paths={{ wrp: mapRes.files.wrp, layersDir: mapRes.files.layersDir, prefix: mapRes.prefix, roadsDir: mapRes.files.roadsDir, satout: mapRes.files.satout }} onChange={setGame} store={ed.store} shapes={shapeEd.current.shapes} terrain={terrain} layersCfg={cfgPath.current} searchRoots={[...savedRoots(), ...projectRoots]} mask={mask} sat={sat} frame={tbProject.current?.mapFrame} tileView={tileView} version={ed.version} busy={busy} onBusy={setBusy} result={gameResult} setResult={setGameResult} trash={projectPath.current && joinPath(dirOf(projectPath.current), "_to_delete")} />}
+					{stage === "export" && ed && shpFiles && exportPage === "files" && <div className="export-page"><div className="dialog game-export layers">{exportHead}<ExportFiles ed={ed} terrain={terrain} hasAsc={coreHeights.current} mask={mask} hasMaskSrc={!!maskSrc} sat={sat} hasShapes={shapeEd.current!.shapes.some((x) => !x.deleted)} decimals={decimals} setDecimals={setDecimals} exportAsc={exportAsc} exportTer={exportTer} exportMask={exportMask} exportSat={exportSat} exportShp={shpFiles.exportShp} relative={relative} setRelative={setRelative} busy={busy} onBusy={setBusy} onError={say} /></div></div>}
+					{stage === "export" && exportPage === "game" && game && ed && shapeEd.current && <GameExport head={exportHead} settings={game} paths={{ wrp: mapRes.files.wrp, layersDir: mapRes.files.layersDir, prefix: mapRes.prefix, roadsDir: mapRes.files.roadsDir, satout: mapRes.files.satout }} onChange={setGame} store={ed.store} shapes={shapeEd.current.shapes} terrain={terrain} layersCfg={cfgPath.current} searchRoots={[...savedRoots(), ...projectRoots]} mask={mask} sat={sat} frame={tbProject.current?.mapFrame} tileView={tileView} version={ed.version} busy={busy} onBusy={setBusy} result={gameResult} setResult={setGameResult} trash={projectPath.current && joinPath(dirOf(projectPath.current), "_to_delete")} />}
 				</div>
 				{/* Properties: the settings of the tab, the selected item, or the active tool. */}
 				<div className="side props" style={{ display: right && hasProps ? "flex" : "none", gridColumn: 3 }}>
-					{stage === "map" && <div className="panel layers"><MapFilesPanel busy={busy} set={mapSet} res={mapRes} exists={mapExists} onSet={changeMapSet} notes={mapNotes} /><ProjectPanel busy={busy} newMap={newMap} setNewMap={setNewMap} mask={mask} st={st} offMap={offMap} setOffMap={setOffMap} createMap={createMap} /></div>}
+					{stage === "map" && <div className="panel layers"><MapFilesPanel busy={busy} set={mapSet} res={mapRes} exists={mapExists} onSet={changeMapSet} onNewFolder={() => setFolderOpen(true)} notes={mapNotes} /><ProjectPanel busy={busy} newMap={newMap} setNewMap={setNewMap} mask={mask} st={st} offMap={offMap} setOffMap={setOffMap} createMap={createMap} /></div>}
 					{stage === "terrain" && <div className="panel layers">
 						{hb && <BrushPanel hb={hb} redraw={redraw} loadStamp={loadStamp} loadReference={loadReference} />}
-						<HeightPanel busy={busy} terrain={terrain} version={ed?.version} offsetDh={offsetDh} setOffsetDh={setOffsetDh} decimals={decimals} setDecimals={setDecimals} applyOffset={applyOffset} />
 					</div>}
 					{stage === "imagery" && <div className="panel layers">{mv && <PaintPanel mv={mv} setMv={setMv} mask={mask} sat={sat} terrain={terrain} busy={busy} adj={adj} setAdj={setAdj} applyAdjust={applyAdjust} texture={texture} openTexture={openTexture} loadTexture={loadTexture} satFollow={satFollow} setSatFollow={setSatFollow} hasTextures={!!paletteCo.current?.some(Boolean)} byHeight={byHeight} setByHeight={setByHeight} paintByHeight={paintByHeight} satFromMaskAll={satFromMaskAll} textures={paletteCo.current ?? []} onError={say} />}</div>}
 					<div className="panel layers" style={{ display: stage === "shapes" ? "flex" : "none" }}>{stage === "shapes" && pathTool.current?.enabled ? <PathPanel pt={pathTool.current} mask={mask} redraw={redraw} onError={say} /> : stage === "shapes" && stl?.enabled && stl.foot ? <SettlementPanel st={stl} mask={mask} picked={picked} shown={shown} redraw={redraw} onError={say} /> : ed && se && hb && mv && <ShapesPanel part="props" se={se} ed={ed} hb={hb} mv={mv} mask={mask} terrain={terrain} shown={shown} recipe={recipe} onError={say} onBusy={setBusy} />}</div>
-					{stage === "config" && configDoc.current && configView.current && viewer.current && <div className="panel layers"><ConfigProps doc={configDoc.current} cv={configView.current} viewer={viewer.current} layers={layerFiles} terrain={terrain} shown={shown} mask={mask} hasSat={!!sat} paint={paintAirport} outside={outside.current!} satout={mapRes.files.satout} paaExe={(game ?? defaultSettings(tbProject.current)).imageToPaa} redraw={redraw} /></div>}
-					{stage === "objects" && <div className="panel layers">
-						{objPage === "export" ? ed && <ObjectExport ed={ed} relative={relative} onError={say} onBusy={setBusy} />
-							: objPage === "imprint" ? ed && mv && <ImprintPanel ed={ed} mv={mv} hb={heights.current} mask={mask} terrain={terrain} redraw={redraw} onError={say} onBusy={setBusy} />
-							: objPage === "replace" ? replace.current && <ReplacePanel rt={replace.current} picked={picked} shown={shown} redraw={redraw} onError={say} />
-							: objPage === "check" ? ed && viewer.current && <MapCheck ed={ed} viewer={viewer.current} shapes={shapeEd.current} terrain={terrain} onError={say} onBusy={setBusy} />
-							: objPage === "composition" ? composition.current && <CompositionPanel ct={composition.current} redraw={redraw} onMessage={say} />
-							: ed && <>
-								{ed.selection.size ? <ObjectProps ed={ed} relative={relative} /> : <div className="muted">Select objects in the view (click, or drag a box) to see and change their position, angles, and scale here. Click a model in the model list to place it.</div>}
-								<ObjectTools ed={ed} busy={busy} terrain={terrain} shown={shown} onMessage={say} />
-							</>}
-					</div>}
-					{/* Populate tab: the settings of the active tool, else the object fill. The fill panel stays mounted (the Shapes tab uses its recipe). */}
-					<div className="panel layers" style={{ display: stage === "populate" ? "flex" : "none" }}>
+					{stage === "config" && configDoc.current && configView.current && viewer.current && <div className="panel layers"><ConfigProps doc={configDoc.current} cv={configView.current} viewer={viewer.current} layers={layerFiles} terrain={terrain} shown={shown} mask={mask} ground={{ ...groundMat, meters: layerSize / groundMat.repeat }} clutterModels={clutterModels} hasSat={!!sat} paint={paintAirport} outside={outside.current!} satout={mapRes.files.satout} paaExe={(game ?? defaultSettings(tbProject.current)).imageToPaa} redraw={redraw} /></div>}
+					{stage === "objects" && !fillShown && <div className="panel layers">
 						{stl?.enabled && !stl.foot && <SettlementPanel st={stl} mask={mask} picked={picked} shown={shown} redraw={redraw} onError={say} />}
 						{cl?.enabled && <CliffPanel ct={cl} mask={mask} hasSat={!!sat} redraw={redraw} onError={say} />}
 						{rg?.enabled && <CliffPanel key="ridge" ct={rg} mask={mask} hasSat={!!sat} redraw={redraw} onError={say} />}
 						{ft?.enabled && <FencePanel ft={ft} redraw={redraw} />}
 						{rd?.enabled && <RoadDecalPanel rd={rd} redraw={redraw} />}
-						<div style={{ display: fillShown ? "contents" : "none" }}>
-							<b>Object fill and scatter brush</b>
-							{sb?.enabled && <label className="field-row" title="Scatter brush radius in meters">Brush radius m {num(sb.radius, (v) => ((sb.radius = Math.max(1, v)), redraw()), 5, 1)}</label>}
-							{ed && <FillPanel ed={ed} se={se} viewer={viewer.current!} mask={mask} shown={shown} picked={picked} onError={say} onDone={() => setTick((n) => n + 1)} recipe={recipe} />}
-						</div>
+						{toolProps ? null
+							: objPage === "delete" ? ed && <DeletePanel ed={ed} se={se} erase={erase} toolOn={(x) => (toolOn(x), canvas.current!.focus())} busy={busy} onMessage={say} />
+							: objPage === "imprint" ? ed && mv && <ImprintPanel ed={ed} mv={mv} hb={heights.current} mask={mask} terrain={terrain} redraw={redraw} onError={say} onBusy={setBusy} />
+							: objPage === "replace" ? replace.current && <ReplacePanel rt={replace.current} picked={picked} shown={shown} redraw={redraw} onError={say} />
+							: objPage === "check" ? ed && viewer.current && <MapCheck ed={ed} viewer={viewer.current} shapes={shapeEd.current} terrain={terrain} onError={say} onBusy={setBusy} />
+							: objPage === "composition" ? composition.current && <CompositionPanel ct={composition.current} redraw={redraw} onMessage={say} />
+							: ed && <>
+								{ed.selection.size ? <ObjectProps ed={ed} relative={relative} setRelative={setRelative} /> : <div className="muted">Select objects in the view (click, or drag a box) to see and change their position, angles, and scale here. Click a model in the model list to place it.</div>}
+								<ObjectTools ed={ed} terrain={terrain} shown={shown} onMessage={say} />
+							</>}
+					</div>}
+					{/* Object fill page and scatter brush. The panel stays mounted (the Shapes tab uses its recipe). */}
+					<div className="panel layers" style={{ display: stage === "objects" && fillShown ? "flex" : "none" }}>
+						<b>{sb?.enabled ? "Scatter brush" : "Object fill"}</b>
+						{sb?.enabled && <Slide label="Brush radius m" title="Scatter brush radius in meters. Ctrl+wheel in the view changes it too." value={sb.radius} from={1} to={200} step={1} min={1} curve={2} onChange={(v) => ((sb.radius = v), redraw())} />}
+						{ed && <FillPanel ed={ed} se={se} viewer={viewer.current!} mask={mask} shown={shown} picked={picked} modelKeys={modelKeys} active={stage === "objects" && fillShown && !settingsOn && !!ed.enabled} onError={say} onDone={() => setTick((n) => n + 1)} recipe={recipe} />}
 					</div>
 				</div>
 			</div>
@@ -1326,7 +1529,7 @@ export function App() {
 			</div>
 			<div className="status">
 				<div className="status-info"><ViewStatus terrain={terrain} ed={ed} model={selectedModel} layer={stage === "imagery" && mask ? (x, y) => mask.names[viewer.current!.maskAt(x, y)] : undefined} /></div>
-				<span className="help" title={settingsOn ? settingsHelp : stageHelp[stage]}>{settingsOn ? settingsHelp : stageHelp[stage]}</span>
+				<Hints list={hints} />
 			</div>
 			{sheet && <KeySheet onClose={() => setSheet(false)} />}
 		</div>

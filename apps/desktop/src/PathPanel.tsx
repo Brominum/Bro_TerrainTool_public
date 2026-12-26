@@ -5,6 +5,7 @@ import type { MaskInfo } from "./data";
 import { DEFAULT_PATH, PathTool, type PathToolSettings } from "./pathtool";
 import { keyText } from "./keys";
 import type { Say } from "./messages";
+import { NumInput } from "./ui";
 
 export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: MaskInfo; redraw: () => void; onError: Say }) {
 	const [, setTick] = useState(0);
@@ -22,7 +23,7 @@ export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: 
 	const field = (label: string, k: keyof PathToolSettings, title: string, step = 1, min = 0) => (
 		<label className="field-row" title={title}>
 			{label}
-			<input type="number" step={step} min={min} value={s[k] as number} onChange={(e) => set({ [k]: Math.max(min, Number(e.target.value) || 0) })} />
+			<NumInput step={step} min={min} value={s[k] as number} onChange={(v) => set({ [k]: v })} />
 		</label>
 	);
 	const j = PathTool.join(pt.parts);
@@ -42,7 +43,7 @@ export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: 
 			</label>
 			{s.bridges && field("Water cost ×", "water", "The cost of water: this many times its length.", 0.5, 0.1)}
 			<label className="field-row" title="The water level in meters. The nodes below it are water.">Sea level m
-				<input type="number" step={0.5} value={s.sea} onChange={(e) => set({ sea: Number(e.target.value) || 0 })} />
+				<NumInput step={0.5} value={s.sea} onChange={(v) => set({ sea: v })} />
 			</label>
 			<b>Mask layer costs</b>
 			{!mask ? <div className="muted">Open a mask (Map tab) for the layer costs.</div> : (
@@ -51,7 +52,7 @@ export function PathPanel({ pt, mask, redraw, onError }: { pt: PathTool; mask?: 
 					{[...new Set(mask.names)].map((n) => (
 						<label key={n} className="field-row" title={`The cost factor of ${n}`}>
 							{n}
-							<input type="number" step={0.5} min={0} value={s.layerCosts[n] ?? 1} onChange={(e) => set({ layerCosts: { ...s.layerCosts, [n]: Math.max(0, Number(e.target.value) || 0) } })} />
+							<NumInput step={0.5} min={0} value={s.layerCosts[n] ?? 1} onChange={(v) => set({ layerCosts: { ...s.layerCosts, [n]: v } })} />
 						</label>
 					))}
 				</>

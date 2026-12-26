@@ -12,6 +12,11 @@ pub struct Catalog {
 	pub subs: BTreeMap<String, String>,
 	/// One row for each class: class name, display name, category key, subcategory key, model game path (lower case, `.p3d`).
 	pub entries: Vec<[String; 5]>,
+	/// The CfgVehicles classes that are not in `entries` (hidden classes, units, vehicles, and classes without an editor category), for
+	/// the class names of a mission: class name, model game path, and base class. The model is empty when these configs do not have it.
+	/// Then the base class is the last known class of the inheritance: its model is in other configs (a mod class of a vanilla class).
+	#[serde(default)]
+	pub classes: Vec<[String; 3]>,
 }
 
 /// The texts of a string table (XML), by lower-case key.
@@ -57,14 +62,45 @@ fn readable(s: &str) -> String {
 	c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
+/// The configs in the load order of the game: a config goes after the configs of its `requiredAddons` (CfgPatches).
+fn load_order(roots: &[Class]) -> Vec<&Class> {
+	let patches: Vec<Vec<&Class>> = roots.iter().map(|r| r.class("CfgPatches").into_iter().flat_map(|p| p.classes()).collect()).collect();
+	let mut owner = HashMap::new();
+	for (i, list) in patches.iter().enumerate() {
+		for p in list {
+			owner.entry(p.name.to_ascii_lowercase()).or_insert(i);
+		}
+	}
+	let needs = |i: usize| -> Vec<usize> {
+		let names = patches[i].iter().filter_map(|p| p.value("requiredAddons")).flat_map(|v| if let Value::Array(a) = v { a.clone() } else { Vec::new() });
+		names.filter_map(|v| if let Value::Str(s) = v { owner.get(&s.to_ascii_lowercase()).copied() } else { None }).collect()
+	};
+	let mut out = Vec::new();
+	let mut seen = vec![false; roots.len()];
+	for start in 0..roots.len() {
+		// Each item: a config, and true when its required configs are in the result.
+		let mut stack = vec![(start, false)];
+		while let Some((i, ready)) = stack.pop() {
+			if ready {
+				out.push(&roots[i]);
+			} else if !std::mem::replace(&mut seen[i], true) {
+				stack.push((i, true));
+				stack.extend(needs(i).into_iter().rev().filter(|&k| !seen[k]).map(|k| (k, false)));
+			}
+		}
+	}
+	out
+}
+
 /// The catalog of the config files (name for the warnings, and the bytes: text or binarized). A file that does not parse gives a
-/// warning. A later file changes an earlier class (as the load order of the game).
+/// warning. When more than one file has a class, a later file adds to it or changes its values (as in the game).
 pub fn catalog(files: &[(String, Vec<u8>)], strings: &HashMap<String, String>) -> (Catalog, Vec<String>) {
 	let mut warnings = Vec::new();
 	let roots: Vec<Class> = files.iter().filter_map(|(name, b)| cfg::parse_bytes(b).map_err(|e| warnings.push(format!("{name}: {e}"))).ok()).collect();
 	let mut out = Catalog::default();
-	let mut all: HashMap<String, &Class> = HashMap::new();
-	for r in &roots {
+	// The definitions of each class, in the order of the files.
+	let mut all: HashMap<String, Vec<&Class>> = HashMap::new();
+	for r in load_order(&roots) {
 		for (section, map) in [("CfgEditorCategories", &mut out.cats), ("CfgEditorSubcategories", &mut out.subs)] {
 			for c in r.class(section).into_iter().flat_map(|s| s.classes()) {
 				if let Some(n) = c.str("displayName") {
@@ -73,22 +109,31 @@ pub fn catalog(files: &[(String, Vec<u8>)], strings: &HashMap<String, String>) -
 			}
 		}
 		for c in r.class("CfgVehicles").into_iter().flat_map(|v| v.classes()) {
-			// A declaration without a body (`class House_F;`) does not replace the class.
-			let k = c.name.to_ascii_lowercase();
-			if !all.contains_key(&k) || !c.entries.is_empty() || !c.parent.is_empty() {
-				all.insert(k, c);
-			}
+			all.entry(c.name.to_ascii_lowercase()).or_default().push(c);
 		}
 	}
+	// The parent of a class: the last definition that has one (a declaration such as `class House_F;` has none).
+	let parent = |defs: &[&Class]| defs.iter().rev().map(|c| c.parent.to_ascii_lowercase()).find(|p| !p.is_empty());
 	let get = |name: &str, key: &str| -> Option<&Value> {
-		let mut c = all.get(&name.to_ascii_lowercase())?;
+		let mut defs = all.get(&name.to_ascii_lowercase())?;
 		for _ in 0..64 {
-			if let Some(v) = c.value(key) {
+			if let Some(v) = defs.iter().rev().find_map(|c| c.value(key)) {
 				return Some(v);
 			}
-			c = all.get(&c.parent.to_ascii_lowercase())?;
+			defs = all.get(&parent(defs)?)?;
 		}
 		None
+	};
+	// The last class of the inheritance: it has no parent in these configs.
+	let base = |name: &str| {
+		let mut k = name.to_ascii_lowercase();
+		for _ in 0..64 {
+			match all.get(&k).and_then(|d| parent(d)) {
+				Some(p) => k = p,
+				None => break,
+			}
+		}
+		k
 	};
 	let text = |name: &str, key: &str| match get(name, key) {
 		Some(Value::Str(s)) => s.clone(),
@@ -102,13 +147,17 @@ pub fn catalog(files: &[(String, Vec<u8>)], strings: &HashMap<String, String>) -
 	let mut names: Vec<&String> = all.keys().collect();
 	names.sort();
 	for n in names {
-		let c = all[n];
+		let c = all[n].last().unwrap();
 		let model = text(&c.name, "model").trim().trim_start_matches('\\').to_ascii_lowercase();
 		let cat = text(&c.name, "editorCategory").to_ascii_lowercase();
+		let model = if model.is_empty() || model.ends_with(".p3d") { model } else { format!("{model}.p3d") };
 		if model.is_empty() || cat.is_empty() || scope(&c.name) != 2.0 {
+			let base = if model.is_empty() { base(n) } else { String::new() };
+			if !model.is_empty() || base != *n {
+				out.classes.push([c.name.clone(), model, base]);
+			}
 			continue;
 		}
-		let model = if model.ends_with(".p3d") { model } else { format!("{model}.p3d") };
 		let display = resolve(&text(&c.name, "displayName"), strings).filter(|d| !d.is_empty()).unwrap_or_else(|| c.name.clone());
 		out.entries.push([c.name.clone(), display, cat, text(&c.name, "editorSubcategory").to_ascii_lowercase(), model]);
 	}
@@ -127,7 +176,9 @@ pub fn of_db(db: &crate::objdb::Db, skip: Option<&str>) -> (Catalog, Vec<String>
 			Err(e) => warnings.push(format!("{}: {e}", p.display())),
 		}
 	}
-	let files: Vec<(String, Vec<u8>)> = db.configs.iter().filter(|p| keep(p)).filter_map(|p| std::fs::read(p).map_err(|e| warnings.push(format!("{}: {e}", p.display()))).ok().map(|b| (p.display().to_string(), b))).collect();
+	let mut files: Vec<(String, Vec<u8>)> = db.configs.iter().filter(|p| keep(p)).filter_map(|p| std::fs::read(p).map_err(|e| warnings.push(format!("{}: {e}", p.display()))).ok().map(|b| (p.display().to_string(), b))).collect();
+	// The order of the scan is not the same on each drive.
+	files.sort();
 	let (c, w) = catalog(&files, &s);
 	warnings.extend(w);
 	(c, warnings)
@@ -169,7 +220,7 @@ pub fn of_db_cached(db: &crate::objdb::Db, skip: Option<&str>, cache_file: &std:
 }
 
 /// Change this number when the catalog of the same files changes (a change of this file or of the config parser).
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CatalogCache {
@@ -228,7 +279,9 @@ class CfgVehicles {
 	class B_Soldier: House { scope = 2; model = "\A3\man.p3d"; };
 	class Land_Lost: House_F { scope = 2; model = "\A3\x\lost.p3d"; displayName = "$STR_Missing"; };
 };"#;
-		let b = br#"class CfgVehicles { class Land_Shed; class Land_Shed2: Land_Shed { displayName = "Shed 2"; }; };"#;
+		// The second file declares a class, adds a value to a class, and has a class with its base class in no file.
+		let b = br#"class CfgVehicles { class Land_Shed; class House_F; class Land_Shed2: Land_Shed { displayName = "Shed 2"; };
+	class Land_Lost: House_F { mapSize = 5; }; class Land_Mod_Red: Land_Mod_F { scope = 2; }; };"#;
 		let (c, w) = catalog(&[("a".into(), a.to_vec()), ("b".into(), b.to_vec())], &s);
 		assert!(w.is_empty(), "{w:?}");
 		assert_eq!(c.cats.get("edcat_structures").map(String::as_str), Some("Structures"));
@@ -243,6 +296,28 @@ class CfgVehicles {
 				row(&["Land_Shed2", "Shed 2", "edcat_structures", "edsubcat_industrial", "a3\\x\\shed.p3d"]),
 			]
 		);
+		// The other classes: hidden, without a category, and with a base class that these files do not have.
+		let other = |x: &[&str; 3]| x.map(String::from);
+		assert_eq!(
+			c.classes,
+			vec![
+				other(&["B_Soldier", "a3\\man.p3d", ""]),
+				other(&["House_F", "", "house"]),
+				other(&["Land_Mod_Red", "", "land_mod_f"]),
+				other(&["Land_NoModel", "", "house"]),
+				other(&["Land_Shed_dam", "a3\\x\\shed.p3d", ""]),
+			]
+		);
 		assert_eq!(readable("$STR_DN_STRUCTURES"), "Structures");
+	}
+	#[test]
+	fn configs_go_in_the_load_order_of_the_game() {
+		// The first file needs the second one, so its value is the last.
+		let a = br#"class CfgPatches { class Late { requiredAddons[] = {"Early", "Not_There"}; }; }; class CfgVehicles { class House; class Land_X: House { scope = 1; }; };"#;
+		let b = br#"class CfgPatches { class early { requiredAddons[] = {"Late"}; }; };
+class CfgVehicles { class House; class Land_X: House { scope = 2; model = "x"; editorCategory = "EdCat_A"; }; };"#;
+		let (c, _) = catalog(&[("a".into(), a.to_vec()), ("b".into(), b.to_vec())], &HashMap::new());
+		assert!(c.entries.is_empty());
+		assert_eq!(c.classes, vec![["Land_X".to_string(), "x.p3d".into(), String::new()]]);
 	}
 }

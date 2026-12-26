@@ -10,7 +10,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
 
 # Parse large files fast also in debug builds (tauri dev): the core and the crates that read and write the PNG files. The other

@@ -21,13 +21,13 @@ pub struct LayerClutter {
 	pub grid: Option<f64>,
 }
 
-/// A surface `files` pattern: `gdt_strdirt*` matches every file name that starts with `gdt_strdirt`. Case does not matter.
+/// A surface `files` pattern: `*` at the end is any text, and `?` is any character. `gdt_strdirt*` matches every file name that starts
+/// with `gdt_strdirt`. Case does not matter.
 fn matches(pattern: &str, file: &str) -> bool {
 	let (p, f) = (pattern.to_ascii_lowercase(), file.to_ascii_lowercase());
-	match p.strip_suffix('*') {
-		Some(prefix) => f.starts_with(prefix),
-		None => f == p || f.split('.').next() == Some(p.as_str()),
-	}
+	let (head, any) = p.strip_suffix('*').map_or((p.as_str(), false), |h| (h, true));
+	let at = |t: &str| (t.len() == head.len() || any && t.len() > head.len()) && head.bytes().zip(t.bytes()).all(|(a, b)| a == b'?' || a == b);
+	!p.is_empty() && (at(&f) || !any && f.split('.').next().is_some_and(at))
 }
 
 fn strings(c: &Class, name: &str) -> Vec<String> {
@@ -69,16 +69,23 @@ fn items<'a>(ch: &Class, clutter: impl Fn(&str) -> Option<&'a Class>) -> Vec<Ite
 
 /// The clutter of each layer from a map config. `files` holds the file paths of each layer that a surface can match: the `_co` texture
 /// and the RVMAT. None: no surface of the config matches the layer. Also the clutterGrid of the world.
-pub fn layer_surfaces(root: &Class, files: &[Vec<String>]) -> (Vec<Option<Vec<Item>>>, Option<f64>) {
-	let none = Class::default();
-	let characters = root.class("CfgSurfaceCharacters").unwrap_or(&none);
+/// `vanilla`: a character that the config does not have comes from the vanilla configs, and also the clutter classes when the world has
+/// no class Clutter (it gets the clutter of its parent world).
+/// shortcut: the clutter classes come from any vanilla world, not only from the parents of the world. A class name is the same class in
+/// each vanilla world. The Config tab uses the correct parent (worldClutter in mapconfig.ts), and shows the classes that are missing.
+pub fn layer_surfaces(root: &Class, files: &[Vec<String>], vanilla: &[Vanilla]) -> (Vec<Option<Vec<Item>>>, Option<f64>) {
 	let world = world_of(root);
-	let clutter = world.and_then(|w| w.class("Clutter")).unwrap_or(&none);
+	let own = world.and_then(|w| w.class("Clutter"));
+	let character = |n: &str| std::iter::once(root).chain(vanilla.iter().map(|v| &v.root)).find_map(|r| r.class("CfgSurfaceCharacters")?.class(n));
+	let clutter = |n: &str| match own {
+		Some(c) => c.class(n),
+		None => vanilla.iter().find_map(|v| v.root.class("CfgWorlds")?.classes().find_map(|w| w.class("Clutter")?.class(n))),
+	};
 	let layers = files
 		.iter()
 		.map(|paths| {
 			let s = surface(root, paths)?;
-			Some(s.str("character").and_then(|n| characters.class(n)).map(|ch| items(ch, |n| clutter.class(n))).unwrap_or_default())
+			Some(s.str("character").and_then(character).map(|ch| items(ch, clutter)).unwrap_or_default())
 		})
 		.collect();
 	(layers, world.and_then(|w| w.nums("clutterGrid")).and_then(|v| v.first().copied()))
@@ -86,7 +93,7 @@ pub fn layer_surfaces(root: &Class, files: &[Vec<String>]) -> (Vec<Option<Vec<It
 
 /// The clutter of each layer from the text of a map config. A layer without a surface has no clutter.
 pub fn layer_clutter(config_text: &str, files: &[Vec<String>]) -> Result<LayerClutter, String> {
-	let (layers, grid) = layer_surfaces(&cfg::parse(config_text)?, files);
+	let (layers, grid) = layer_surfaces(&cfg::parse(config_text)?, files, &[]);
 	Ok(LayerClutter { layers: layers.into_iter().map(Option::unwrap_or_default).collect(), grid })
 }
 
@@ -193,6 +200,21 @@ class CfgSurfaceCharacters {
 		assert_eq!(c.layers[0], vec![Item { model: "A3\\plants_f\\Clutter\\c_StrGrassDry.p3d".into(), probability: 0.1, scale_min: 0.8, scale_max: 1.2 }]);
 		assert_eq!((c.layers[1].len(), c.layers[1][0].probability), (1, 0.025));
 		assert!(c.layers[2].is_empty() && c.layers[3].is_empty());
+	}
+
+	#[test]
+	fn a_pattern_has_a_star_at_the_end_and_question_marks() {
+		assert!(matches("gdt_?irt_*", "GDT_Dirt_co.paa") && matches("gdt_dirt_co", "gdt_dirt_co.paa") && matches("gdt_dirt_*", "gdt_dirt_co.paa"));
+		assert!(!matches("gdt_dirt_*", "gdt_dirt2_co.paa") && !matches("", "gdt_dirt_co.paa") && !matches("gdt_dirt", "gdt_dirt_co.paa"));
+	}
+
+	#[test]
+	fn a_world_without_a_class_clutter_gets_the_clutter_of_its_parent() {
+		let v = Vanilla { folder: "map_data".into(), root: cfg::parse(r#"class CfgWorlds { class CAWorld { class Clutter { class GrassA { model="a.p3d"; }; }; }; }; class CfgSurfaceCharacters { class CharA { probability[]={0.2}; names[]={"GrassA"}; }; };"#).unwrap() };
+		let map = |clutter: &str| cfg::parse(&format!(r#"class CfgWorlds {{ class CAWorld; class M: CAWorld {{ {clutter} }}; }}; class CfgSurfaces {{ class S {{ files="m_dirt_*"; character="CharA"; }}; }};"#)).unwrap();
+		let files = [vec!["m\\m_dirt_co.paa".to_string()]];
+		let n = |clutter: &str| layer_surfaces(&map(clutter), &files, std::slice::from_ref(&v)).0[0].as_ref().unwrap().len();
+		assert_eq!((n(""), n(r#"class Clutter { class GrassB { model="b.p3d"; }; };"#)), (1, 0));
 	}
 
 	#[test]
