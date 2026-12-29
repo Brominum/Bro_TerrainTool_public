@@ -112,7 +112,7 @@ export function ViewportGroups({ env, setEnv, terrain, viewer, redraw, drawDist,
 			<Group label="Ground detail">
 				<Stack>
 					<SBtn icon="grid-line" label="Show" on={env.detail} onClick={() => envSet({ detail: !env.detail })} title="Ground detail: the ground textures of layers.cfg near the camera (from the mask), the satellite image further away. Needs the mask and the layer RVMAT files in the asset folders." />
-					<SBtn icon="palette-line" label="Satellite color" on={env.detailTint} onClick={() => envSet({ detailTint: !env.detailTint })} title="Satellite color. On: the satellite image gives the color, the ground textures give only the detail (light and dark), as in Arma 3. Off: the colors of the ground textures show near the camera." />
+					<SBtn icon="palette-line" label="Satellite color" on={env.detailTint} onClick={() => envSet({ detailTint: !env.detailTint })} title="Satellite color. Off: as in Arma 3, the ground textures show near the camera, and the satellite image only makes them darker or brighter. On: the satellite image gives the color near the camera, and the ground textures give only the detail (light and dark). Use it when you paint the satellite image." />
 				</Stack>
 				<Stack>
 					<label title="The ground detail textures are full up to this distance (meters), then fade to the satellite image">From m <NumInput value={env.detailStart} onChange={(x) => envSet({ detailStart: Math.max(0, x) })} step={5} min={0} /></label>

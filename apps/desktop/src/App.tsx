@@ -675,7 +675,7 @@ export function App() {
 		if (stl.result) stl.result.from = remapLayers(stl.result.from, map);
 		for (const f of editor.current!.store.fills) Object.assign(f, remapLayers({ settings: f.settings, settle: f.settle }, map));
 	};
-	const { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask } = useMaskFlow({ busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev, onPalette });
+	const { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask, cancelRemap, cancelClean } = useMaskFlow({ busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev, onPalette });
 	const { projectPath, projectName, savedAt, saveProject, startOver, mapOpen, mayReplace, recent, clearRecent, openProjectFile, live } = useProjectFile({ busy, setBusy, say, fail, note, checkIpc, changes, viewer, editor, maskView, shapeEd, settle, configDoc, configView, outside, coreHeights, findClass, modelKeys, scanning, scanEnd, lastLibrary, triedCfg, triedRoads, terrain, mask, sat, relative, setRelative, ground, setGround, decimals, setDecimals, offMap, setOffMap, projectRoots, setProjectRoots, mapSet, setMapSet, game, setGame, setStepProgress, useTerrain, loadSat: (...a) => loadSat(...a), useMask, goStage: (...a) => goStage(...a) });
 	const { addModelFolders, importText, openAsc, createMap, exportAsc, exportTer, offsetDh, setOffsetDh, applyOffset, importDeformer, openMission, importMission, loadStamp, loadReference, openWrp, openTv4p } = useMapImports({ setBusy, say, fail, note, checkIpc, run, viewer, editor, heights, shapeEd, tbProject, findClass, scanEnd, lastLibrary, opened, terrain, relative, setRelative, decimals, newMap, mission, setMission, projectRoots, setProjectRoots, mapSet, setMapSet, mapMods, useTerrain, askGround, loadSat: (...a) => loadSat(...a), useMask, mapOpen, mayReplace, setTick, goStage: (...a) => goStage(...a) });
 	// The UI size (Settings tab): the zoom of the window, as Ctrl+wheel in a browser. All parts scale, the views keep their sharpness (see
@@ -1390,7 +1390,7 @@ export function App() {
 					<Icon name="settings-3-line" /> Settings
 				</button>
 			</div>
-			{remap && cfgInfo && <RemapDialog key={remapRev.current} check={remap} cfg={cfgInfo} busy={!!busy} onApply={applyRemap} onGroup={applyGroup} onCancel={() => (setRemap(undefined), say("The mask is not made again. To compare the colors again, open the mask image again (Map tab, Open, Mask).", "warning"))} onClean={() => (setRemap(undefined), setCleanOpen(true))} />}
+			{remap && cfgInfo && <RemapDialog key={remapRev.current} check={remap} cfg={cfgInfo} busy={!!busy} onApply={applyRemap} onGroup={applyGroup} onCancel={cancelRemap} onClean={() => (setRemap(undefined), setCleanOpen(true))} />}
 			{folderOpen && configDoc.current && <NewFolderDialog doc={configDoc.current} size={terrain ? terrain.ncols * terrain.cell : newMap.cells * newMap.cell} onCancel={() => setFolderOpen(false)} onDone={(config, message) => {
 				setFolderOpen(false);
 				changeMapSet({ config });
@@ -1401,7 +1401,7 @@ export function App() {
 			{mission && <MissionDialog m={mission.m} name={missionName(mission.path)} onImport={importMission} onCancel={() => setMission(undefined)} />}
 			{layerRemapOpen && mask && <LayerRemapDialog mask={mask} busy={!!busy} onApply={applyLayerRemap} onCancel={() => setLayerRemapOpen(false)} />}
 			{newCfgOpen && <NewCfgDialog busy={!!busy} defaultPath={mapRes.files.layersCfg} onSaved={(path, moves) => void newCfgSaved(path, moves).then(() => ((configDoc.current!.page = "ground"), goStage("config")))} onCancel={() => setNewCfgOpen(false)} />}
-			{cleanOpen && <CleanDialog busy={!!busy} hasCfg={!!cfgInfo} onApply={applyClean} onCancel={() => setCleanOpen(false)} />}
+			{cleanOpen && <CleanDialog busy={!!busy} hasCfg={!!cfgInfo} onApply={applyClean} onCancel={cancelClean} />}
 			{/* The Export tab has no ribbon: its settings are on the page. The empty element keeps the grid row of the ribbon. */}
 			{stage === "export" || settingsOn ? <div /> : <Ribbon>
 				{stage === "map" && (

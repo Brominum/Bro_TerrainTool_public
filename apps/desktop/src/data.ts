@@ -288,6 +288,8 @@ export interface CleanPlan {
 }
 export const maskLoadCfg = (path: string) => invoke<CfgInfo>("mask_load_cfg", { path });
 export const maskLoadImage = (path: string) => invoke<{ width: number; height: number; colors: number }>("mask_load_image", { path });
+// Take the image of maskLoadImage away again. The source image is then the open mask.
+export const maskDropImage = () => invoke<void>("mask_drop_image");
 export const maskCheck = () => invoke<MaskCheck>("mask_check");
 export const maskRemap = (moves: ColorMove[]) => invoke<number>("mask_remap", { moves });
 export const maskCleanPlan = (tolerance: number, minShare: number) => invoke<CleanPlan>("mask_clean_plan", { tolerance, minShare });

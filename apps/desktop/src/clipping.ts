@@ -49,6 +49,8 @@ export function samples(f: FacePoints, count = POINTS): Float32Array {
 // roadway (an MLOD gives none) counts too.
 const onGround = (i: Pick<BuildingInfo, "roadwayH" | "pos" | "map">) => (i.roadwayH.length ? Math.min(...i.pos.map((p) => p[1])) < Math.min(...i.roadwayH.flat()) - 1 : i.map === "house");
 
+// The values of the named property `map` for a wall or a fence.
+export const WALL = /wall|fence/;
 // name: the model name or path.
 const ROCK = /(lime|sharp|blunt|sand)stones?_|[\\/]rocks/i;
 const POST = /(^|[\\/_])(pole|pillar|post)/i;
@@ -60,7 +62,7 @@ export function clipModel(name: string, f: FacePoints, info: Pick<BuildingInfo, 
 	const size = box.getSize(p);
 	// Plates on the ground: decals (all points "On surface"), pavements. They go under houses.
 	const map = info?.map ?? "";
-	const wall = /wall|fence/.test(map) || POST.test(name);
+	const wall = WALL.test(map) || POST.test(name);
 	const rock = !wall && (kind === "rock" || map === "rock" || ROCK.test(name));
 	const plate = f.p[f.p.length - 1] > 0 || (size.y < 0.5 && size.y * 4 < Math.min(size.x, size.z));
 	return {

@@ -144,6 +144,14 @@ pub(crate) async fn mask_load_image(path: String, input: State<'_, MaskInput>) -
 	.map_err(|e| e.to_string())?
 }
 
+/// Take the source image of `mask_load_image` away again. The source image comes from the open mask when a tool needs it (see `mask_source`).
+#[tauri::command(async)]
+pub(crate) fn mask_drop_image(input: State<'_, MaskInput>) {
+	let mut i = input.0.lock().unwrap_or_else(PoisonError::into_inner);
+	i.0 = None;
+	i.2 = true;
+}
+
 /// Compare the colors of the source mask image with the palette of layers.cfg.
 #[tauri::command]
 pub(crate) async fn mask_check(input: State<'_, MaskInput>, state: State<'_, MaskState>) -> Result<mask_src::Check, String> {

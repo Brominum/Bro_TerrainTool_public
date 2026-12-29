@@ -257,6 +257,7 @@ fn main() {
 			mask::mask_open,
 			mask::mask_load_cfg,
 			mask::mask_load_image,
+			mask::mask_drop_image,
 			mask::mask_check,
 			mask::mask_remap,
 			mask::mask_clean_plan,

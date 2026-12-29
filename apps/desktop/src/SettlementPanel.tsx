@@ -179,7 +179,7 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 				{check("Street lamps", "lamps", "Lamps along the roads with plots")}
 				{num("Random turn ± °", "turn", "Most houses are parallel to the road. The others turn by this angle at most", 1)}
 				{num("Max slope °", "maxSlope", "No building on steeper ground", 1)}
-				{check("Fences: no tilt or roll", "fenceUpright", "The fence pieces stand straight up. Clear it to turn the pieces to the slope of the terrain along their length.")}
+				{check("Fences: no tilt or roll", "fenceUpright", "The fence pieces stand straight up. Clear it to turn the pieces to the slope of the terrain along their length. Models that the game skews to the terrain (LandContact, slope) always stay upright.")}
 			</Fold>
 			<Fold id="settle.ground" label="Terrain and mask">
 				{num("Flat margin m", "margin", "The ground is nearly flat up to this distance from the footprint. Between near buildings it is a slope", 0.5)}

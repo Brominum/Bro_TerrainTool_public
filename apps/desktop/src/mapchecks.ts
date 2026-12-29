@@ -2,7 +2,7 @@
 // the first object of a model) and a place, so that the UI can go there and select it.
 import * as THREE from "three";
 import { exportIds } from "./GameExport";
-import { clipped, type ClipModel } from "./clipping";
+import { clipped, WALL, type ClipModel } from "./clipping";
 import { barycentric } from "./cutter";
 import type { BuildingInfo } from "./data";
 import { modelKinds, type Catalog } from "./modeltree";
@@ -69,14 +69,15 @@ export interface CheckInput {
 // The floor of a building (model space: x, up, z forward), as a grid of points FLOOR_STEP meters apart. The floor is the roadway LOD near
 // the AI positions of the Paths LOD: not more than FLOOR_NEAR meters from one of them, and at its height (FLOOR_DY). So the porches and
 // the foundation, which go into the ground, are not the floor. Where floors are above each other, the lowest one counts. Undefined for a
-// model without AI positions (rocks, walls) or without a floor at them.
+// model without AI positions (rocks, walls) or without a floor at them, and for a wall or a fence: a damaged panel has AI positions and a
+// roadway LOD at its opening, but no room.
 const FLOOR_STEP = 0.25;
 const FLOOR_NEAR = 3;
 const FLOOR_DY = 0.5;
 // The ground covers a floor point when it is higher than this above it (meters).
 const FLOOR_OVER = 0.05;
-export function floorPoints(i: Pick<BuildingInfo, "roadway" | "roadwayH" | "pos">): number[][] | undefined {
-	if (!i.pos.length) return undefined;
+export function floorPoints(i: Pick<BuildingInfo, "roadway" | "roadwayH" | "pos" | "map">): number[][] | undefined {
+	if (!i.pos.length || WALL.test(i.map ?? "")) return undefined;
 	const low = new Map<string, number[]>();
 	i.roadway.forEach((tri, k) => {
 		const h = i.roadwayH[k];
@@ -316,7 +317,7 @@ export function checkMap(st: ObjectStore, c: CheckInput): CheckGroup[] {
 		{ key: "floating", title: "Floating", help: "Higher above the ground than the tolerance (TB relative z). Wires and bridges are not in this list. Objects on roofs and bridges are correct here.", items: floating },
 		{ key: "sunk", title: "Sunk", help: "Lower than the ground by more than the tolerance (TB relative z). Bridges and rocks are not in this list.", items: sunk },
 		{ key: "buried", title: "Buried", help: "No part of the object shows, or only the buried tolerance: its faces are under the terrain (the real faces, not the bounding box). All the models are in this test, also rocks and bridges. Faces that the game puts onto the terrain (land decals, 'On surface' vertices) always show. Models that the game skews to the terrain (LandContact, slope) use the ground at their origin. Select all, then Delete.", items: under },
-		{ key: "floors", title: "Ground in buildings", help: "The terrain comes through the floor of the building. The floor is the roadway LOD near the AI positions (posN) of the Paths LOD, so the porches and the foundation do not count. A building without these positions, or without a roadway LOD, is not in this test. Move the building up, or make the ground lower.", items: floors },
+		{ key: "floors", title: "Ground in buildings", help: "The terrain comes through the floor of the building. The floor is the roadway LOD near the AI positions (posN) of the Paths LOD, so the porches and the foundation do not count. A building without these positions, or without a roadway LOD, is not in this test. Walls and fences are not in this test. Move the building up, or make the ground lower.", items: floors },
 		{ key: "tilted", title: "Tilted LandContact objects", help: "Models with placement = slopelandcontact, landcontact, or slope (for example fences) must stay upright: the game skews them to the terrain. A pitch or roll tilts them a second time. Make upright sets the pitch and roll to 0, and keeps the yaw, the scale, and the height above the ground.", items: tilted, fix: "upright" },
 		{ key: "sea", title: "In the sea", help: "The ground under the object is below 0 m. Piers and boats are correct here.", items: sea },
 	];

@@ -425,10 +425,12 @@ export class SettleTool {
 			const changes: Change[] = [];
 			const all: Item[] = [...r.houses, ...r.sheds, ...items];
 			const offs = new Map(await Promise.all([...new Set(all.map((v) => st.modelId(v.model)))].map(async (m) => [m, await ed.offset(m)] as const)));
+			// The game skews these models to the terrain (LandContact, slope). They stay upright: a pitch or roll tilts them a second time.
+			const skewed = new Set((await Promise.all([...offs.keys()].map(async (m) => ((await ed.skewOf(m)) ? [m] : [])))).flat());
 			for (const v of all) {
 				const m = st.modelId(v.model);
 				// The ground has its new heights here: a decal is flat on it, and a fence piece can follow it along its length.
-				let [pitch, roll] = v.fit === "flat" || (v.fit && !s.fenceUpright) ? slope(v.x, v.y, v.yaw, g, v.reach) : [0, 0];
+				let [pitch, roll] = !skewed.has(m) && (v.fit === "flat" || (v.fit && !s.fenceUpright)) ? slope(v.x, v.y, v.yaw, g, v.reach) : [0, 0];
 				if (v.fit === "along") {
 					const f = wallInfo(ed.infos.get(v.model)!).footprint;
 					if (f[2] - f[0] >= f[3] - f[1]) pitch = 0;

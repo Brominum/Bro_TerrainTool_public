@@ -41,7 +41,7 @@ export function MapRibbon({ busy, terrain, startOver, openAsc, openTv4p, openWrp
 		<>
 			<Group label="Start a map">
 				<RBtn icon="file-add-line" label="New map" disabled={busyOrNo} onClick={startOver} title="Close the open map and start again (the tool asks first when a map is open). Then set the grid, the cell size, and the corner in the property panel, and click 'Make the map'." />
-				<RBtn icon="folder-open-line" label="TB project" disabled={busyOrNo} onClick={openTv4p} title="Read a TB project (TV4P): its heightmap, satellite image, mask, and the objects of its exported WRP. A message then tells what loaded." />
+				<RBtn icon="folder-open-line" label="TB project" disabled={busyOrNo} onClick={openTv4p} title="Read a TB project (TV4P): its heightmap, satellite image, mask, object layers, and shape layers. Without objects in the layers, the objects come from the exported WRP. A message then tells what loaded." />
 				<RBtn icon="map-2-line" label="WRP" disabled={busyOrNo} onClick={openWrp} title="Read a WRP: the heights and the objects. To write a WRP, use the Export tab." />
 			</Group>
 			<Group label="Rasters">

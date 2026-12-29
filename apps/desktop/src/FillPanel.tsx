@@ -99,7 +99,7 @@ export function FillPanel({ ed, se, viewer, mask, shown, picked = [], active, mo
 	const [colors, setColors] = useToolState<number[]>("fill.colors", []);
 	const [rules, setRules] = useToolState<Rules>("fill.rules", DEFAULTS);
 	const [avoid, setAvoid] = useToolState("fill.avoid", true);
-	const [avoidShapes, setAvoidShapes] = useToolState("fill.avoidShapes", false);
+	const [avoidShapes, setAvoidShapes] = useToolState("fill.avoidShapes", true);
 	const [target, setTarget] = useToolState<"new" | "current">("fill.target", "new");
 	// The shown preview. live: the rectangle of the live preview, else it is the full fill.
 	const [preview, setPreview] = useState<{ r: FillResult; s: FillSettings; counts: number[]; live?: number[] } | null>(null);

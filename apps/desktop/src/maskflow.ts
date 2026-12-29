@@ -2,7 +2,7 @@
 // The app gives its state and its functions (MaskFlowApp).
 import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
-import { pathsExist, maskExport, maskBuild, maskCheck, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskSetPalette, readText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Project } from "./data";
+import { pathsExist, maskExport, maskBuild, maskCheck, maskDropImage, maskEdited, maskLoadCfg, maskLoadImage, maskRemap, maskRemapLayers, maskSetPalette, readText, type CfgInfo, type ColorMove, type MaskCheck, type MaskInfo, type Project } from "./data";
 import type { ShapeEditor } from "./shapeview";
 import { expandIncludes } from "./cfginclude";
 import { resolveMapFiles, samePath, type MapFiles, type Resolved } from "./mapfiles";
@@ -60,6 +60,8 @@ export function useMaskFlow(app: MaskFlowApp) {
 	// Goes up with each color check, so that the remap dialog starts again with the new colors.
 	const remapRev = useRef(0);
 	const [cleanOpen, setCleanOpen] = useState(false);
+	// A new mask image is in the core, and the mask is not made from it yet: the source of the open mask, to go back to it.
+	const back = useRef<{ src: typeof maskSrc } | undefined>(undefined);
 	const [newCfgOpen, setNewCfgOpen] = useState(false);
 	const [layerRemapOpen, setLayerRemapOpen] = useState(false);
 	// The layers of a new palette can have other indices: the settings of the tools follow them.
@@ -67,12 +69,21 @@ export function useMaskFlow(app: MaskFlowApp) {
 		const map = mask ? paletteMap(mask, now) : [];
 		if (map.some((m, i) => m !== i)) onPalette(map);
 	};
+	// The user stops before the mask is made from a new mask image (Cancel): the open mask stays, and its source image is the source again.
+	const dropImage = async () => {
+		const b = back.current;
+		if (!b) return;
+		back.current = undefined;
+		setMaskSrc(b.src);
+		await maskDropImage();
+	};
 	// Make the mask of the painter from the source image and layers.cfg. Paint changes of the open mask go away, so the user agrees first.
 	const buildMask = async () => {
 		if (await maskEdited()) {
-			if (!(await ask("The open mask has paint changes. Make the mask again from the mask image? The paint changes go away.", { title: "Terrain Tool", kind: "warning" }))) return;
+			if (!(await ask("The open mask has paint changes. Make the mask again from the mask image? The paint changes go away.", { title: "Terrain Tool", kind: "warning" }))) return dropImage();
 		}
 		const info = await maskBuild();
+		back.current = undefined;
 		paletteChanged(info);
 		setMask(info);
 		maskView.current!.setMask(info);
@@ -159,11 +170,26 @@ export function useMaskFlow(app: MaskFlowApp) {
 		const path = await pickFile("Select the source mask", "Mask image", ["png", "bmp"], tbProject.current?.mask || undefined);
 		if (!path) return;
 		await job("Loading mask image", async () => {
-			const info = await maskLoadImage(path);
-			setMaskSrc({ path, width: info.width, height: info.height });
-			if (cfgInfo) await checkMask();
-			else say(`The mask image has ${info.colors} colors. Set layers.cfg on the Map tab (Map files), or make a new layers.cfg (Paint tab, layers.cfg, New), to make the mask.`, "warning");
+			if (mask) back.current ??= { src: maskSrc };
+			try {
+				const info = await maskLoadImage(path);
+				setMaskSrc({ path, width: info.width, height: info.height });
+				if (cfgInfo) return await checkMask();
+				say(`The mask image has ${info.colors} colors. Set layers.cfg on the Map tab (Map files), or make a new layers.cfg (Paint tab, layers.cfg, New), to make the mask.`, "warning");
+			} catch (e) {
+				await dropImage();
+				throw e;
+			}
 		});
+	};
+	const cancelRemap = () => {
+		setRemap(undefined);
+		say(`${mask ? "The open mask stays" : "The mask is not made"}. To compare the colors again, open the mask image again (Map tab, Mask).`, "warning");
+		dropImage().catch(fail);
+	};
+	const cancelClean = () => {
+		setCleanOpen(false);
+		dropImage().catch(fail);
 	};
 	const applyRemap = (moves: ColorMove[]) =>
 		job("Changing the mask colors", async () => {
@@ -219,7 +245,7 @@ export function useMaskFlow(app: MaskFlowApp) {
 			const n = await maskRemap(moves);
 			setCleanOpen(false);
 			if (cfgInfo) await checkMask();
-			else say(`${n} pixels changed. The mask image is in memory. To save it, use Mask PNG in the Paint tab.`);
+			else say(`${n} pixels changed. The mask image is in memory. To save it, use Mask PNG in the Export tab (Single files).`);
 		});
 	const exportMask = async () => {
 		const path = await save({ defaultPath: "mask.png", filters: [{ name: "PNG", extensions: ["png"] }] });
@@ -233,5 +259,5 @@ export function useMaskFlow(app: MaskFlowApp) {
 			setBusy("");
 		}
 	};
-	return { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask };
+	return { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask, cancelRemap, cancelClean };
 }

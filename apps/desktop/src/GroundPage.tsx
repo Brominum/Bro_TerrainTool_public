@@ -100,7 +100,7 @@ export function GroundBrowser({ doc, layers, mask, redraw }: { doc: ConfigDoc; l
 			>
 				Add layer
 			</Btn>
-			<div className="muted">{mask ? "Click the terrain to select the layer of that point. Save before you paint a new layer." : "No mask is open (Map tab, Open, Mask)."}</div>
+			<div className="muted">{mask ? "Click the terrain to select the layer of that point. Save before you paint a new layer." : "No mask is open (Map tab, Mask)."}</div>
 		</>
 	);
 }
