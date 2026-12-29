@@ -1,13 +1,14 @@
 // Shapes tab: the ribbon (draw, select, roads, footprints), and the dialog of the line join.
 import { useState } from "react";
 import { useToolState } from "./toolstate";
-import type { Terrain } from "./data";
+import { waterCourses, type Terrain } from "./data";
 import type { PathTool } from "./pathtool";
 import type { SettleTool } from "./settletool";
 import type { ShapeEditor } from "./shapeview";
 import { Group, NumInput, RBtn, SBtn, Stack } from "./ui";
 import { keyText } from "./keys";
 import type { Say } from "./messages";
+import { DEFAULT_WATER, putCourses, WATER_LAYER, WATER_PROP } from "./watercourses";
 
 export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, setError, redraw, focus }: {
 	se: ShapeEditor;
@@ -42,6 +43,25 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, setError, 
 		focus();
 	};
 	const routeLine = () => routeTarget && pt?.routeLine(routeTarget).then(redraw, (e) => setError(String(e), "error"));
+	// Water courses: the smallest ground (hectares) and the shortest length (meters).
+	const [water, setWater] = useToolState("shapes.water", DEFAULT_WATER);
+	const [finding, setFinding] = useState(false);
+	const findWater = async () => {
+		if (se.locked.has(WATER_LAYER)) return setError(`The shape layer ${WATER_LAYER} is locked.`, "warning");
+		setFinding(true);
+		setError("Finding the water courses");
+		try {
+			const list = await waterCourses(water.hectares, water.length);
+			if (!list.length) return setError("No water courses: use a smaller start or a smaller length.", "warning");
+			await se.edit((all) => putCourses(all, list));
+			setError(`${list.length} water course(s), ${(list.reduce((n, c) => n + c.length, 0) / 1000).toFixed(1)} km (${keyText("edit.undo")} removes them).`);
+			redraw();
+		} catch (e) {
+			setError(String(e), "error");
+		} finally {
+			setFinding(false);
+		}
+	};
 	// Join ends: the properties that are not the same, and the value to keep for each (open dialog), or null.
 	const [join, setJoin] = useState<{ list: { key: string; a?: string; b?: string }[]; pick: Record<string, string | undefined> } | null>(null);
 	const pair = se.joinPair();
@@ -74,6 +94,13 @@ export function ShapesRibbon({ se, stl, pt, onFoot, terrain, hasMask, setError, 
 			<Group label="Path">
 				<RBtn icon="signpost-line" label="Least-cost" on={!!pt?.enabled} disabled={!terrain || !pt} onClick={togglePath} title={`Click two or more points on the terrain: the path with the lowest cost goes from point 1 to point 2, then to point 3, and so on. The costs (grade, slope, turns, water, mask layers) are in the property panel. ${keyText("tool.finish")} or Commit makes a new line. ${keyText("tool.cancel")} stops.`} />
 				<RBtn icon="guide-line" label="Route line" disabled={!terrain || !pt || !canRoute || !!pt?.busy} onClick={routeLine} title={canRoute ? "Put the selected line on the least-cost path through its points, in order. The line keeps its properties. Uses the settings of the least-cost path tool. One undo step." : "Select a line with two points at least (draw it with New line). Then the line goes on the least-cost path through its points."} />
+			</Group>
+			<Group label="Water">
+				<RBtn icon="drop-line" label="Water courses" disabled={!terrain || finding} onClick={findWater} title={`Find the lines along which the water runs on the terrain, and put them into the shape layer ${WATER_LAYER}. Each line goes down to the sea, to the map edge, or to a larger water course. The property ${WATER_PROP} is the ground that drains to its end (hectares). The lines of the last run go away. One undo step.`} />
+				<Stack>
+					<label title="A water course starts where this many hectares of ground drain over a point. Smaller: more and longer lines.">Start at ha <NumInput value={water.hectares} onChange={(v) => setWater({ ...water, hectares: v })} step={5} min={0.5} /></label>
+					<label title="Shorter water courses go away, but not when a longer one ends at them.">Shortest m <NumInput value={water.length} onChange={(v) => setWater({ ...water, length: v })} step={50} min={0} /></label>
+				</Stack>
 			</Group>
 			<Group label="Select">
 				<Stack>

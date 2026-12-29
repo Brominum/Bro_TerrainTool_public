@@ -374,17 +374,98 @@ pub(crate) async fn mask_region(level: u32, x: u32, y: u32, w: u32, h: u32, stat
 	with_mask(&state, move |m| Ok(Response::new(m.region(level, x, y, w, h)))).await
 }
 
+/// The game tiles for the limit of 6 layers.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TileLimit {
+	tile_px: u32,
+	overlap_px: u32,
+	layers_cfg: String,
+}
+
+/// Set the limits for the next paint step of the mask (see limits.rs): the rules of the ground, the lines of the distance rule, and the
+/// tiles that can have 6 layers. `lines`: null keeps the lines of the last call. The UI calls it before each step. An erase has no limits.
+#[tauri::command]
+pub(crate) async fn mask_limits(
+	rules: Option<limits::Rules>,
+	lines: Option<Vec<limits::Line>>,
+	tiles: Option<TileLimit>,
+	limits: State<'_, LimitState>,
+	mask: State<'_, MaskState>,
+	sat: State<'_, SatState>,
+	terrain: State<'_, TerrainState>,
+) -> Result<(), String> {
+	let (l, m, s, t) = (limits.0.clone(), mask.0.clone(), sat.0.clone(), terrain.0.clone());
+	tauri::async_runtime::spawn_blocking(move || {
+		let cfg = tiles.as_ref().map(|t| read_cfg(&t.layers_cfg)).transpose()?;
+		let m = m.lock().unwrap_or_else(PoisonError::into_inner);
+		let m = m.as_ref().ok_or("no mask is open")?;
+		let mut l = l.lock().unwrap_or_else(PoisonError::into_inner);
+		let tiles = match (tiles, cfg) {
+			(Some(t), Some(c)) => Some((tile_layout(m, &s, t.tile_px, t.overlap_px)?, palette_layers(m, &c))),
+			_ => None,
+		};
+		l.set(rules, lines, tiles, m, t.lock().unwrap_or_else(PoisonError::into_inner).as_ref())
+	})
+	.await
+	.map_err(|e| e.to_string())?
+}
+
+/// The tiles (column, row) that already have 6 layers, so the paint since `mask_limits` did not go into them.
+#[tauri::command(async)]
+pub(crate) fn mask_refused(limits: State<'_, LimitState>) -> Vec<[u32; 2]> {
+	limits.0.lock().unwrap_or_else(PoisonError::into_inner).refused()
+}
+
+/// Run a paint step with the limits of `mask_limits`. `area`: the pixels that the step can change.
+async fn limited(
+	limits: &LimitState,
+	mask: &MaskState,
+	terrain: &TerrainState,
+	paint: Paint,
+	area: impl FnOnce(&Mask) -> [i64; 4] + Send + 'static,
+	f: impl FnOnce(&mut Mask, terrain_core::mask::Allow) -> Option<Rect> + Send + 'static,
+) -> Result<Option<Rect>, String> {
+	let (l, t) = (limits.0.clone(), terrain.0.clone());
+	with_mask(mask, move |m| {
+		let Paint::Color(color) = paint else { return Ok(f(m, terrain_core::mask::ALL)) };
+		let mut l = l.lock().unwrap_or_else(PoisonError::into_inner);
+		let r = area(m);
+		l.prepare(m, r, color);
+		let t = t.lock().unwrap_or_else(PoisonError::into_inner);
+		let (l, t, size) = (&*l, t.as_ref(), (m.width, m.height));
+		Ok(f(m, &|x, y| l.allows(t, size, x, y)))
+	})
+	.await
+}
+
+/// All pixels of the mask.
+fn everywhere(m: &Mask) -> [i64; 4] {
+	[0, 0, m.width as i64, m.height as i64]
+}
+
 /// Paint lines of dabs through the points. The result is the changed area or null.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn mask_paint(points: Vec<[f64; 2]>, radius: f64, hardness: f64, opacity: f64, color: i32, seed: u32, state: State<'_, MaskState>) -> Result<Option<Rect>, String> {
+pub(crate) async fn mask_paint(
+	points: Vec<[f64; 2]>,
+	radius: f64,
+	hardness: f64,
+	opacity: f64,
+	color: i32,
+	seed: u32,
+	state: State<'_, MaskState>,
+	limits: State<'_, LimitState>,
+	terrain: State<'_, TerrainState>,
+) -> Result<Option<Rect>, String> {
 	let b = Brush {
 		radius,
 		hardness,
 		opacity,
 		paint: paint(color),
 	};
-	with_mask(&state, move |m| Ok(polyline(&points, |a, z| m.line(a, z, &b, seed)))).await
+	let area = points.iter().map(|&p| line_box(p, p, &b)).reduce(|a, r| [a[0].min(r[0]), a[1].min(r[1]), a[2].max(r[2]), a[3].max(r[3])]).unwrap_or_default();
+	limited(&limits, &state, &terrain, b.paint, move |_| area, move |m, allow| polyline(&points, |a, z| m.line(a, z, &b, seed, allow))).await
 }
 
 /// End the brush stroke. The stroke is one undo step.
@@ -404,31 +485,19 @@ pub(crate) async fn mask_outline(x: u32, y: u32, state: State<'_, MaskState>) ->
 }
 
 #[tauri::command]
-pub(crate) async fn mask_fill(x: u32, y: u32, color: i32, state: State<'_, MaskState>) -> Result<Option<Rect>, String> {
-	with_mask(&state, move |m| Ok(m.fill(x, y, paint(color)))).await
+pub(crate) async fn mask_fill(x: u32, y: u32, color: i32, state: State<'_, MaskState>, limits: State<'_, LimitState>, terrain: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	limited(&limits, &state, &terrain, paint(color), everywhere, move |m, allow| m.fill(x, y, paint(color), allow)).await
 }
 
 #[tauri::command]
-pub(crate) async fn mask_polygon(points: Vec<[f64; 2]>, color: i32, state: State<'_, MaskState>) -> Result<Option<Rect>, String> {
-	with_mask(&state, move |m| Ok(m.polygon(&points, paint(color)))).await
+pub(crate) async fn mask_polygon(points: Vec<[f64; 2]>, color: i32, state: State<'_, MaskState>, limits: State<'_, LimitState>, terrain: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	limited(&limits, &state, &terrain, paint(color), everywhere, move |m, allow| m.polygon(&points, paint(color), allow)).await
 }
 
-/// Paint the mask where the terrain (at the center of each mask pixel) is at `height` or above (`above`), or below it. One undo step.
+/// Paint each pixel of the mask that the limits allow (see `mask_limits`). One undo step.
 #[tauri::command]
-pub(crate) async fn mask_by_height(height: f64, above: bool, color: i32, mask: State<'_, MaskState>, terrain: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
-	let (m, t) = (mask.0.clone(), terrain.0.clone());
-	tauri::async_runtime::spawn_blocking(move || {
-		// The lock order of all jobs: mask, satellite image, terrain.
-		let mut m = m.lock().unwrap_or_else(PoisonError::into_inner);
-		let m = m.as_mut().ok_or("open a mask first")?;
-		let t = t.lock().unwrap_or_else(PoisonError::into_inner);
-		let t = t.as_ref().ok_or("open a heightmap first")?;
-		let top = t.nrows as f64 * t.cellsize;
-		let (kx, ky) = (t.ncols as f64 * t.cellsize / m.width as f64, top / m.height as f64);
-		Ok(m.paint_where(paint(color), |x, y| (t.at((x as f64 + 0.5) * kx, top - (y as f64 + 0.5) * ky) >= height) == above))
-	})
-	.await
-	.map_err(|e| e.to_string())?
+pub(crate) async fn mask_by_rules(color: u8, state: State<'_, MaskState>, limits: State<'_, LimitState>, terrain: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	limited(&limits, &state, &terrain, Paint::Color(color), everywhere, move |m, allow| m.paint_where(Paint::Color(color), allow)).await
 }
 
 /// Paint the inside of each polygon (pixel coordinates), as one undo step.

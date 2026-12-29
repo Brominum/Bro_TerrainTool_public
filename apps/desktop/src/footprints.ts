@@ -6,7 +6,7 @@
 // With `gap`, a new building moves away from the buildings near it (see nudge).
 import type { BuildingInfo } from "./data";
 import { toWorld, overlap, type Placement } from "./buildings";
-import { weighted, type Weighted } from "./settlement";
+import { byWeight } from "./plotframe";
 import { random } from "./shapes";
 
 export interface FootSettings {
@@ -31,6 +31,13 @@ export interface FootSettings {
 
 // With faceRoad, a road can be farther than `reach`, up to this distance (meters).
 const FACE_REACH = 500;
+
+// A building model of the list, with its weight.
+interface House {
+	model: string;
+	weight: number;
+	info: BuildingInfo;
+}
 
 // A turned rectangle: the center, the unit vector of the long side, the length (long side) and the width.
 export interface Rect {
@@ -125,7 +132,7 @@ export function sizeError(info: BuildingInfo, len: number, wid: number): number 
 
 // The models for a rectangle: the best size error, and all the models within the tolerance, for a weighted random pick. A larger
 // tolerance gives more different models.
-function fits(houses: Weighted<BuildingInfo>[], r: Rect, tolerance: number): { err: number; list: Weighted<BuildingInfo>[] } {
+function fits(houses: House[], r: Rect, tolerance: number): { err: number; list: House[] } {
 	const errs = houses.map((h) => sizeError(h.info, r.len, r.wid));
 	const err = Math.min(Infinity, ...errs);
 	return { err, list: houses.filter((_, i) => errs[i] <= tolerance) };
@@ -216,7 +223,7 @@ export function padOf(info: BuildingInfo, offset: ArrayLike<number>, t: ArrayLik
 }
 
 // The plan: a model in each footprint (or in each part of it). `existing` are the outlines of the buildings that are there.
-export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], roadLines: number[][][], s: FootSettings, existing: number[][][]): FootPlan {
+export function footPlan(polys: number[][][], houses: House[], roadLines: number[][][], s: FootSettings, existing: number[][][]): FootPlan {
 	const rnd = random(s.seed);
 	const out: FootPlan = { houses: [], missed: [], poor: [], skipped: 0 };
 	const list = houses.filter((h) => h.weight > 0);
@@ -255,7 +262,7 @@ export function footPlan(polys: number[][][], houses: Weighted<BuildingInfo>[], 
 			let found: { pl: Placement; ring: number[][] } | undefined;
 			// A model that overlaps a building: try an other model of the list, so that a dense area gets a smaller model, not none.
 			while (!found && pool.length) {
-				const pick = weighted(pool, rnd);
+				const pick = byWeight(pool, rnd);
 				if (!pick) break;
 				pool = pool.filter((h) => h !== pick);
 				const options = yaws(pick.info, p.u).map((yaw) => placeAt(pick.model, pick.info, p.c, yaw));

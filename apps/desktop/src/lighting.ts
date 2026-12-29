@@ -136,8 +136,9 @@ export function worldLight(name: string | undefined, docs: CfgDoc[]): WorldLight
 }
 
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-// Interpolate in the EV (log) space: the table values go from 0.1 to 150000.
-const lerpLog = (a: number[], b: number[], t: number) => a.map((x, i) => Math.exp(lerp(Math.log(Math.max(x, 1e-6)), Math.log(Math.max(b[i], 1e-6)), t)));
+// The game mixes the table values linearly between two sun angles. A captured frame of the game (CAWorld table, sun at 20 degrees) gives
+// the five light colors of the linear mix to 0.01 %; a mix in EV (log) space does not.
+const lerp3 = (a: number[], b: number[], t: number) => a.map((x, i) => lerp(x, b[i], t));
 
 // The light at a sun angle (degrees).
 export function lightAt(w: WorldLight, angle: number): LightKey {
@@ -151,61 +152,62 @@ export function lightAt(w: WorldLight, angle: number): LightKey {
 	if (t >= 1) return b;
 	return {
 		angle,
-		diffuse: lerpLog(a.diffuse, b.diffuse, t),
-		ambient: lerpLog(a.ambient, b.ambient, t),
-		mid: lerpLog(a.mid, b.mid, t),
-		ground: lerpLog(a.ground, b.ground, t),
-		fog: lerpLog(a.fog, b.fog, t),
-		sky: lerpLog(a.sky, b.sky, t),
-		rayleigh: a.rayleigh.map((x, j) => lerp(x, b.rayleigh[j], t)),
+		diffuse: lerp3(a.diffuse, b.diffuse, t),
+		ambient: lerp3(a.ambient, b.ambient, t),
+		mid: lerp3(a.mid, b.mid, t),
+		ground: lerp3(a.ground, b.ground, t),
+		fog: lerp3(a.fog, b.fog, t),
+		sky: lerp3(a.sky, b.sky, t),
+		rayleigh: lerp3(a.rayleigh, b.rayleigh, t),
 		apStd: lerp(a.apStd, b.apStd, t),
 	};
 }
 
 export const luminance = (c: number[]) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
 
-// Exposure of the view (a multiplier of the table values) for a light key. As the eye adaptation of Arma 3: the aperture is the
-// apertureStandard of the table, the same for all views (the game does not measure the frame), and the screen value before the tone
-// curve is the light x EXPOSURE_K / aperture^2. Measured in game screenshots of Livonia at 10 sun heights (Dec 2026), with panels of
-// known gray values (procedural textures) and the aperture of apertureParams: the auto aperture was apertureStandard at each sun height
-// (within 0.15 EV). With SKY_LIGHT, the panels fit this to 11 % RMS and the terrain of 3 views to 13 %.
+// Exposure of the view (a multiplier of the table values) for a light key: the scene value before the tone curve is the light x
+// EXPOSURE_K / aperture^2, with the apertureStandard of the table. In 7 captured day frames of the game (CAWorld, sun at 20 degrees), the
+// value was 0.53 to 0.68: the eye adaptation of the game moves it a little with the picture. The tool uses one value for all pictures.
 const EXPOSURE_K = 0.6;
 export const exposure = (k: LightKey) => EXPOSURE_K / k.apStd ** 2;
 
-// The sky light of the game (ambient, ambientMid, groundReflection) is this many times the table values, relative to the sun. Without
-// it the terrain at a sun of 3 to 6 degrees was 2.5 x too dark for the noon brightness, and the sun at its height did not explain it
-// (Lambert, half Lambert, wrap). shortcut: one map (Livonia); check it with Altis (CAWorld).
-export const SKY_LIGHT = 3.75;
+// The sky light of the game (ambient on a face that points up, ambientMid to the side, groundReflection down) is this many times the
+// table values, relative to the sun. Read from the shader constants of the captured day frames (see EXPOSURE_K).
+// shortcut: one table (CAWorld) at one sun height (20 degrees), in the weather of the captures. Check it at noon and at dawn.
+export const SKY_LIGHT = { up: 1.55, side: 1.49, down: 1.37 };
 
 // The strength of the shadows (0 to 1) at a sun height in degrees. In the game screenshots the shadows start at a sun of 12 degrees,
 // are soft at 15, clear at 19, and full at 24.
 export const shadowStrength = (deg: number) => Math.max(0, Math.min(1, (deg - 12) / 12));
 
-// The sky of the game, before the exposure (game screenshots of Livonia, Dec 2026). The colors come from the table: fogColor at the horizon,
-// sky at the zenith. The brightness comes from the sky light, because the maps scale fogColor and sky in other ways (fogColor of
-// CAWorld is about 5 x brighter for its ambient than the one of Livonia, which made a white sky): up to 20 degrees up the sky is
-// SKY_HORIZON x the sky light on flat ground (0.6 to 0.8 in the screenshots from a sun of 3 degrees), from 20 to 45 degrees up it goes
-// to half of that in the sky color (0.8 at 30 degrees in the screenshots, as this blend). shortcut: the zenith is extrapolated from 32 degrees.
+// The sky of the game, before the exposure. The colors come from the table: fogColor at the horizon, sky at the zenith. The brightness
+// comes from the sky light, because the maps scale fogColor and sky in other ways (fogColor of CAWorld is about 5 x brighter for its
+// ambient than the one of Livonia, which made a white sky): up to 20 degrees up the sky is SKY_HORIZON x the sky light on flat ground
+// (the fog color of the captured day frames), from 20 to 45 degrees up it goes to half of that in the sky color.
+// shortcut: the zenith comes from screenshots of Livonia to 32 degrees up.
 export const SKY_FROM = 20;
 export const SKY_TO = 45;
-const SKY_HORIZON = 0.69;
-// The far haze goes to this part of the horizon color. With fogColor x 0.5 (the old value) the far hills of Livonia were 0.3 EV too
-// dark; this is about 1.3 x that on Livonia and 0.8 x on CAWorld, where 0.5 matched Oregon (Nov 2026).
-export const HAZE = 0.125;
+const SKY_HORIZON = 1.26;
+// The far haze goes to this part of the horizon color. With fogColor x 0.5 (the first value) the far hills of Oregon matched (Nov 2026).
+export const HAZE = 0.166;
 export function skyColors(k: LightKey): { horizon: number[]; zenith: number[] } {
-	const y = SKY_HORIZON * SKY_LIGHT * luminance(k.ambient);
+	const y = SKY_HORIZON * SKY_LIGHT.up * luminance(k.ambient);
 	const hue = (c: number[], v: number) => c.map((x) => (x * v) / Math.max(luminance(c), 1e-9));
 	return { horizon: hue(k.fog, y), zenith: hue(k.sky, y / 2) };
 }
 
-// The tone curve of Arma 3: the filmic curve with the values that the game uses for terrains (BI wiki, setToneMappingParams). It fit
-// the gray panels in the game screenshots better than no curve (12 % against 22 % RMS). Input: the light on the screen (linear), output 0 to 1.
-export const TONE = { a: 0.22, b: 0.3, c: 0.1, d: 0.2, e: 0.01, f: 0.3, w: 11.2 };
+// The tone curve of Arma 3: the filmic curve with the values of HDRNewPars (CfgWorlds >> world >> Weather), the same in all vanilla
+// maps but VR. The post process shader of the game uses this formula for each color, then the power 1 / GAMMA for the screen (not the
+// sRGB curve). Read from a captured frame; its horizon color agrees with this to 2 %. Input: the light on the screen (linear), output 0 to 1.
+// shortcut: not read from the map config. Read it when a map has its own HDRNewPars.
+export const TONE = { a: 0.22, b: 0.12, c: 0.1, d: 0.2, e: 0.022, f: 0.2, w: 11.2 };
+export const GAMMA = 2.2;
 const hable = (x: number) => {
 	const { a, b, c, d, e, f } = TONE;
 	return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f;
 };
-export const tone = (x: number) => Math.min(1, hable(Math.max(0, x)) / hable(TONE.w));
+// The curve is a little below 0 for very dark values: they are black.
+export const tone = (x: number) => Math.max(0, Math.min(1, hable(Math.max(0, x)) / hable(TONE.w)));
 // The input of the tone curve that gives the output y (for example a screen value as the bloom threshold).
 export function untone(y: number): number {
 	const { a, b, c, d, e, f } = TONE;

@@ -3,7 +3,7 @@
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { gameExport, layersPaa, moveFiles, satoutPreview, maskTileCheck, maskTileFix, readBytes, shpWrite, writeBytes, type GameReport, type Project, type Rect, type Terrain, type TileCheck, type TileLayers } from "./data";
-import type { TileGridData } from "./tilegrid";
+import { tileName, type TileGridData } from "./tilegrid";
 import type { ObjectStore } from "./store";
 import { roadId, shpPoints, type Shape } from "./shapes";
 import { keyText } from "./keys";
@@ -22,7 +22,9 @@ export interface GameSettings {
 	satoutFade: number;
 	roads: boolean;
 	paa: boolean;
-	// The PAA converter: Pal2PacE.exe (TexView2) or ImageToPAA.exe of the Arma 3 Tools. The key name stays for old project files.
+	// Convert with the writer of the tool (paawrite.rs), not with a program.
+	paaOwn: boolean;
+	// The converter program: Pal2PacE.exe (TexView2) or ImageToPAA.exe of the Arma 3 Tools. The key name stays for old project files.
 	imageToPaa: string;
 	// Convert all tile PNG files again. Off: only the PNG files without a PAA or with an older PAA.
 	paaForce: boolean;
@@ -44,6 +46,7 @@ export function defaultSettings(tb: Project | null): GameSettings {
 		paa: false,
 		skipOutside: true,
 		autoOverlap: true,
+		paaOwn: true,
 		imageToPaa: "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Arma 3 Tools\\TexView2\\Pal2PacE.exe",
 		paaForce: false,
 	};
@@ -51,10 +54,14 @@ export function defaultSettings(tb: Project | null): GameSettings {
 
 // The settings of a project file. Older files have the WRP, layers, and roads paths too: the map files have them now.
 export function settingsOf(g: Partial<GameSettings>): GameSettings {
-	const s: Record<string, unknown> = { ...defaultSettings(null), ...g };
+	// A project from before the built-in converter keeps its program.
+	const s: Record<string, unknown> = { ...defaultSettings(null), paaOwn: false, ...g };
 	for (const k of ["wrp", "layersDir", "prefix", "roadsDir"]) delete s[k];
 	return s as unknown as GameSettings;
 }
+
+// The converter for the core: the path of the program, or an empty text for the writer of the tool. Null: the program has no path.
+export const paaConverter = (s: GameSettings): string | null => (s.paaOwn ? "" : s.imageToPaa.trim() || null);
 
 // The objects of the shown layers, and the ones of them outside the map (w x h meters). Binarize stops on an object outside the map.
 export function exportIds(st: ObjectStore, w: number, h: number): { ids: number[]; outside: number[] } {
@@ -84,6 +91,15 @@ export function lowestOverlap(image: number, tile: number, cell: number): number
 		if (fit) return o;
 	}
 	return null;
+}
+
+// The size of a texture layer cell in pixels of the tiles. `mpp`: meters for each pixel.
+const cellPixels = (layerSize: number, mpp: number) => Math.round((layerSize / mpp) * 1e6) / 1e6;
+
+// The tile size and the overlap of the export, for an image of `px` pixels on a map of `size` meters. Null: no overlap fits.
+export function exportTiles(s: GameSettings, px: number, size: number): { tilePx: number; overlapPx: number } | null {
+	const o = s.autoOverlap ? lowestOverlap(px, s.tilePx, cellPixels(s.layerSize, size / px)) : s.overlapPx;
+	return o === null || o >= s.tilePx ? null : { tilePx: s.tilePx, overlapPx: o };
 }
 
 // The size of the satout border preview in pixels.
@@ -116,9 +132,6 @@ export interface TileView {
 	show: (t: TileLayers, all: TileLayers[]) => void;
 	changed: (r: Rect) => void;
 }
-
-// File name part of a tile: M_001_004 is column 1 from the west, row 4 from the north.
-export const tileName = (t: { tx: number; ty: number }) => `M_${String(t.tx).padStart(3, "0")}_${String(t.ty).padStart(3, "0")}`;
 
 // The output paths from the map files. prefix: the game path of the layers folder, for the RVMAT files and the WRP.
 export interface ExportPaths {
@@ -192,7 +205,7 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 		}, 300);
 		return () => clearTimeout(id);
 	}, [border, mpp, paths.satout, s.satoutFade]);
-	const cellPx = mpp ? Math.round((s.layerSize / mpp) * 1e6) / 1e6 : 0;
+	const cellPx = mpp ? cellPixels(s.layerSize, mpp) : 0;
 	// The lowest overlap of each tile size. Null: no overlap fits.
 	const low = (t: number) => (mask && Number.isInteger(cellPx) ? lowestOverlap(px, t, cellPx) : null);
 	const tile = s.tilePx;
@@ -260,7 +273,7 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 		setResult(null);
 		try {
 			const r: GameReport = await gameExport(
-				{ wrp: paths.wrp, layersDir: paths.layersDir, prefix: paths.prefix, tilePx: tile, overlapPx: overlap!, layerSize: s.layerSize, layersCfg: layersCfg!, searchRoots, satellite: s.satellite && hasSat, satout: border ? paths.satout : null, satoutFade: Math.max(0, s.satoutFade), imageToPaa: s.paa ? s.imageToPaa : null, paaForce: s.paaForce },
+				{ wrp: paths.wrp, layersDir: paths.layersDir, prefix: paths.prefix, tilePx: tile, overlapPx: overlap!, layerSize: s.layerSize, layersCfg: layersCfg!, searchRoots, satellite: s.satellite && hasSat, satout: border ? paths.satout : null, satoutFade: Math.max(0, s.satoutFade), imageToPaa: s.paa ? paaConverter(s) : null, paaForce: s.paaForce },
 				objectBytes(store, s.skipOutside ? ids.filter((id) => !skip.has(id)) : ids),
 			);
 			const lines = [...r.lines];
@@ -296,7 +309,7 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 		onBusy("Converting to PAA");
 		setResult(null);
 		try {
-			const r = await layersPaa(s.imageToPaa, paths.layersDir, s.paaForce);
+			const r = await layersPaa(paaConverter(s) ?? "", paths.layersDir, s.paaForce);
 			const t = `${Math.floor(r.seconds / 60)}:${String(Math.floor(r.seconds % 60)).padStart(2, "0")}`;
 			const lines = [`${r.found} tile PNG files: ${r.converted} converted, ${r.skipped} up to date (${t}).`];
 			if (r.failed.length) lines.push(`${r.failed.length} PAA files are missing:`, ...r.failed);
@@ -364,15 +377,21 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 				<label title="Lines with an ID property, as roads.shp with the ID field"><input type="checkbox" checked={s.roads} onChange={(e) => set({ roads: e.target.checked })} />Write roads.shp</label>
 				{s.roads && mapPath("Roads folder", paths.roadsDir, "roads.shp, roads.shx, roads.dbf and roads.cpg go here")}
 				<label title="After the export, convert the S_, M_, and N_ tile PNG files of the layers folder to PAA. Only the PNG files without a PAA or with an older PAA convert, the largest first, with all CPU threads less 2. The PNG files stay. An export does not change the time of a tile PNG that is the same as before, so only the changed tiles convert again."><input type="checkbox" checked={s.paa} onChange={(e) => set({ paa: e.target.checked })} />Convert tiles to PAA</label>
-				<label className="field-row" title="Pal2PacE.exe (Arma 3 Tools, TexView2) or ImageToPAA.exe. Pal2PacE gets only the PNG and writes the PAA next to it.">
-					PAA converter <input value={s.imageToPaa} onChange={(e) => set({ imageToPaa: e.target.value })} />
-					<button onClick={pickExe}>…</button>
+				<label className="field-row" title="Built-in: the tool writes the PAA files itself (DXT1 for S_ tiles, DXT5 for M_ tiles, with all mipmaps). It does not need the Arma 3 Tools, and it does not make normal maps (N_ tiles). Program: Pal2PacE.exe or ImageToPAA.exe of the Arma 3 Tools. After a change of the converter, use Convert all again.">
+					PAA converter <select value={s.paaOwn ? "own" : "exe"} onChange={(e) => set({ paaOwn: e.target.value === "own" })}>
+						<option value="own">Built-in</option>
+						<option value="exe">Program (Arma 3 Tools)</option>
+					</select>
 				</label>
+				{!s.paaOwn && <label className="field-row" title="Pal2PacE.exe (Arma 3 Tools, TexView2) or ImageToPAA.exe. Pal2PacE gets only the PNG and writes the PAA next to it.">
+					Program <input value={s.imageToPaa} onChange={(e) => set({ imageToPaa: e.target.value })} />
+					<button onClick={pickExe}>…</button>
+				</label>}
 				<label title="Convert all tile PNG files again, also the files with an up-to-date PAA"><input type="checkbox" checked={s.paaForce} onChange={(e) => set({ paaForce: e.target.checked })} />Convert all again</label>
 				{missing.length > 0 && <div className="muted">Needs: {missing.join(", ")}.</div>}
 				<div className="row">
 					<button disabled={!!busy || missing.length > 0} onClick={run}>{busy ? "Working…" : "Export"}</button>
-					<button disabled={!!busy || !paths.layersDir || !s.imageToPaa} onClick={runPaa} title="Convert the tile PNG files of the layers folder to PAA now, without an export">Convert to PAA</button>
+					<button disabled={!!busy || !paths.layersDir || paaConverter(s) === null} onClick={runPaa} title="Convert the tile PNG files of the layers folder to PAA now, without an export">Convert to PAA</button>
 				</div>
 				{result && <pre className={result.ok ? "report" : "report error"}>{result.lines.join("\n")}</pre>}
 				<b className="sub">Tile layers</b>

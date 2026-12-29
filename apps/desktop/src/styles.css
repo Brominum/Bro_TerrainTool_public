@@ -688,6 +688,20 @@ button i {
 .panel .field-row input[type="number"] {
 	width: 80px;
 }
+.panel .field-row.rule > span {
+	flex: 1;
+}
+/* The sliders of the Colors panel (Paint tab): name, slider, and number. */
+.panel .field-row.colors > span {
+	width: 86px;
+	white-space: nowrap;
+}
+.panel .field-row.colors input[type="number"] {
+	width: 52px;
+}
+.panel .field-row.rule input[type="number"] {
+	width: 62px;
+}
 .mapfile {
 	display: flex;
 	flex-direction: column;

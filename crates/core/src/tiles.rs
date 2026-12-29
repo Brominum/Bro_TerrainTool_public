@@ -8,8 +8,54 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Mask tile code (R, G, B, A) for each slot.
+/// Mask tile code (R, G, B, A) for each slot. Slots 3 to 5 are all blue: only the alpha tells them apart (see `spread_alpha`).
 pub const SLOT_CODES: [[u8; 4]; 6] = [[0, 0, 0, 255], [255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 255, 128], [0, 0, 255, 0]];
+
+/// The distance in pixels that `spread_alpha` reaches. Verified with the TB tiles of bro_msi (7 and 9 do not agree).
+const ALPHA_REACH: usize = 8;
+
+/// Give the pixels near a blue area (slots 3 to 5) the alpha of the nearest blue pixel, as TB does. The color does not change.
+/// The game filters the mask: a mix of alpha 255 (next to it) and alpha 0 (slot 5) is the alpha of slot 4, so without this step a line
+/// of a wrong layer can show at the border. Distance: the larger of the distances in x and y. Equal distance: the lower alpha.
+fn spread_alpha(rgba: &mut [u8], size: usize) {
+	let mut alpha: Vec<u8> = rgba.chunks_exact(4).map(|p| if p[2] == 255 { p[3] } else { 255 }).collect();
+	// The step that reached a pixel. 0: blue.
+	let mut step: Vec<u8> = rgba.chunks_exact(4).map(|p| if p[2] == 255 { 0 } else { u8::MAX }).collect();
+	let near = |i: usize| {
+		let (x, y) = (i % size, i / size);
+		(y.saturating_sub(1)..(y + 2).min(size)).flat_map(move |v| (x.saturating_sub(1)..(x + 2).min(size)).map(move |u| v * size + u))
+	};
+	let mut edge: Vec<usize> = (0..step.len()).filter(|&i| step[i] == 0 && near(i).any(|j| step[j] != 0)).collect();
+	for s in 1..=ALPHA_REACH as u8 {
+		let mut next = Vec::new();
+		for &i in &edge {
+			for j in near(i) {
+				if step[j] == u8::MAX {
+					step[j] = s;
+					alpha[j] = alpha[i];
+					next.push(j);
+				} else if step[j] == s {
+					alpha[j] = alpha[j].min(alpha[i]);
+				}
+			}
+		}
+		edge = next;
+	}
+	for (p, a) in rgba.chunks_exact_mut(4).zip(alpha) {
+		p[3] = a;
+	}
+}
+
+/// Put the layers of a tile (ascending layer numbers) in the order of their slots. With 5 or 6 layers, the 3 layers with the most pixels
+/// get slots 0 to 2 (ascending layer number), as in the TB tiles of bro_msi: these slots do not use the alpha. The other layers follow,
+/// the most pixels first, so that the rarest layers have the alpha codes. `count`: the pixels of each layer number.
+/// shortcut: the order of TB in slots 3 to 5 is not known. Any order is correct when the mask tile and the RVMAT agree.
+fn slot_order(layers: &mut [u8], count: &[u64; 256]) {
+	if layers.len() > 4 {
+		layers.sort_by_key(|&i| (std::cmp::Reverse(count[i as usize]), i));
+		layers[..3].sort();
+	}
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Layout {
@@ -66,6 +112,16 @@ impl Layout {
 	}
 }
 
+impl Layout {
+	/// The pixels of a tile in a mask of `size` x `size` pixels: x0, y0, x1, y1 (see `TileLayers::rect`).
+	pub fn rect_in(&self, size: u32, tx: u32, ty: u32) -> [u32; 4] {
+		let px = |o: u32| crate::mask::nearest(o, self.image_px, size);
+		let span = |t: u32| [px(self.origin(t).max(0) as u32), px((self.origin(t) + self.tile_px as i64).min(self.image_px as i64) as u32 - 1) + 1];
+		let ([x0, x1], [y0, y1]) = (span(tx), span(ty));
+		[x0, y0, x1, y1]
+	}
+}
+
 /// The layers of one tile.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct TileLayers {
@@ -83,11 +139,9 @@ pub struct TileLayers {
 /// pixels: when the tiles are for an image of another size, the export scales the mask to it (nearest neighbor), and the result here has
 /// the mask pixels that a tile then uses. shortcut: with a mask larger than the image, this also counts mask pixels that the scale skips.
 pub fn tile_layers(l: &Layout, size: u32, layer: impl Fn(u32, u32) -> u8 + Sync) -> Vec<TileLayers> {
-	let px = |o: u32| crate::mask::nearest(o, l.image_px, size);
-	let span = |t: u32| [px(l.origin(t).max(0) as u32), px((l.origin(t) + l.tile_px as i64).min(l.image_px as i64) as u32 - 1) + 1];
 	crate::par_map((l.n * l.n) as usize, |t| {
 		let (tx, ty) = (t as u32 % l.n, t as u32 / l.n);
-		let ([x0, x1], [y0, y1]) = (span(tx), span(ty));
+		let [x0, y0, x1, y1] = l.rect_in(size, tx, ty);
 		let mut count = [0u64; 256];
 		for y in y0..y1 {
 			for x in x0..x1 {
@@ -438,17 +492,21 @@ pub fn mask_tiles_from(mut rows: Rows, job: &MaskJob, out: &Path, progress: crat
 					ids[r * tp + c] = id;
 				}
 			}
-			// Slot list: the layers in the tile, in ascending layer number. Assumed rule, see the build brief.
-			let present: Vec<u8> = (0..=255u8).filter(|&i| count[i as usize] > 0).collect();
+			let mut present: Vec<u8> = (0..=255u8).filter(|&i| count[i as usize] > 0).collect();
 			if present.len() > 6 {
 				return Ok(Err(too_many_layers(tx, ty, &present, job.layers)));
 			}
+			slot_order(&mut present, &count);
 			let mut slot = [0u8; 256];
 			for (s, &i) in present.iter().enumerate() {
 				slot[i as usize] = s as u8;
 			}
 			for (px, &id) in rgba.chunks_exact_mut(4).zip(&ids) {
 				px.copy_from_slice(&SLOT_CODES[slot[id as usize] as usize]);
+			}
+			// Only slots 4 and 5 have an alpha below 255.
+			if present.len() > 4 {
+				spread_alpha(&mut rgba, tp);
 			}
 			write_png(&out.join(format!("M_{tx:03}_{ty:03}_lca.png")), l.tile_px, l.tile_px, png::ColorType::Rgba, &rgba)?;
 			// Combinations: the set of slots in each texture layer cell that this tile owns.
@@ -564,6 +622,34 @@ mod tests {
 		assert_eq!((t[3].tx, t[3].ty, t[3].rect), (3, 0, [4, 0, 8, 4]));
 		assert_eq!(t[3].layers, vec![(2, 8), (3, 4), (9, 4)]);
 		assert_eq!((t[4].tx, t[4].ty), (0, 1));
+	}
+	#[test]
+	fn the_rarest_layers_get_the_alpha_slots() {
+		let mut count = [0u64; 256];
+		for (i, n) in [(0, 900), (1, 80), (2, 55), (3, 170), (4, 400), (5, 46)] {
+			count[i] = n;
+		}
+		let mut l = [0, 1, 2, 3, 4, 5];
+		slot_order(&mut l, &count);
+		assert_eq!(l, [0, 3, 4, 1, 2, 5]);
+		// 4 layers or less do not use the alpha: the order of layers.cfg.
+		let mut l = [1, 2, 3, 4];
+		slot_order(&mut l, &count);
+		assert_eq!(l, [1, 2, 3, 4]);
+	}
+	#[test]
+	fn alpha_of_the_blue_slots_goes_into_the_near_pixels() {
+		// One row of 32 px (in a 32 px tile): slot 5 at x 0 to 3, slot 2 at x 4 to 27, slot 4 at x 28 to 31.
+		let mut t: Vec<u8> = (0..32 * 32).flat_map(|i| SLOT_CODES[match i % 32 { 0..=3 => 5, 28.. => 4, _ => 2 }]).collect();
+		spread_alpha(&mut t, 32);
+		let a = |x: usize| t[(5 * 32 + x) * 4 + 3];
+		assert_eq!((a(0), a(4), a(11), a(12), a(19), a(20), a(27), a(28)), (0, 0, 0, 255, 255, 128, 128, 128));
+		// The color stays.
+		assert_eq!(&t[4 * 4..4 * 4 + 3], &SLOT_CODES[2][..3]);
+		// Between two blue areas: the nearest one, and the lower alpha at the same distance (x 4 is 1 px from the two).
+		let mut t: Vec<u8> = (0..16 * 16).flat_map(|i| SLOT_CODES[match i % 16 { 0..=3 => 3, 4 => 0, 5 => 5, _ => 0 }]).collect();
+		spread_alpha(&mut t, 16);
+		assert_eq!(t[4 * 4 + 3], 0);
 	}
 	#[test]
 	fn lowest_overlap_keeps_cells_in_their_tiles() {

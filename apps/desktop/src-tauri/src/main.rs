@@ -11,11 +11,11 @@ use tauri::ipc::Response;
 use tauri::State;
 use terrain_core::height::{self, Heights};
 use terrain_core::layers_cfg::LayersCfg;
-use terrain_core::mask::{Brush, Mask, Paint, Rect};
+use terrain_core::mask::{line_box, Brush, Mask, Paint, Rect};
 use terrain_core::mask_src::{self, Source};
 use terrain_core::sat::{self, Sat};
 use terrain_core::tilestore::{self, polyline, write_atomic};
-use terrain_core::{alb, asc, building, catalog, clutter, deformer, fill, game, gltf, imprint, layers_cfg, lcp, maskblend, mission, objdb, p3d, paa, paaconv, roads, rvmat, saveset, shp, ter, tiles, wrp};
+use terrain_core::{alb, asc, building, catalog, clutter, deformer, fill, flow, game, gltf, imprint, layers_cfg, lcp, limits, maskblend, mission, objdb, p3d, paa, paaconv, roads, rvmat, saveset, shp, ter, tiles, wrp};
 
 /// The object database of the open session.
 #[derive(Default)]
@@ -39,6 +39,10 @@ struct Saved(Mutex<HashMap<(&'static str, PathBuf), u64>>);
 #[derive(Default)]
 struct MaskState(Arc<Mutex<Option<Mask>>>);
 
+/// The limits of the paint steps of the mask (see limits.rs). Lock order: the mask, then this state, then the satellite image and the terrain.
+#[derive(Default)]
+struct LimitState(Arc<Mutex<limits::Limits>>);
+
 /// The source mask image (RGB) and layers.cfg, before they become the mask of the mask painter (see mask_src.rs in the core library).
 /// The third value is true for a project: its source image is the imported mask, and it is made only when a tool needs it (see `mask_source`).
 /// Lock order: this state first, then the mask.
@@ -57,6 +61,11 @@ struct ShadeState(Arc<Mutex<Option<imprint::Shade>>>);
 /// The satellite blend staging layer (Paint tab, see maskblend.rs). Lock order: this state, then the mask, then the satellite image.
 #[derive(Default)]
 struct BlendState(Arc<Mutex<Option<maskblend::MaskBlend>>>);
+
+/// The preview of a color change of the satellite image (Paint tab, see maskblend::LayerColors). Lock order: the shade, this state, the
+/// satellite blend, the mask, then the satellite image.
+#[derive(Default)]
+struct ColorState(Arc<Mutex<Option<maskblend::LayerColors>>>);
 
 /// The data folder next to the exe (`TerrainTool_data`): the WebView2 data and the scan cache of the model folders.
 struct DataDir(PathBuf);
@@ -212,10 +221,12 @@ fn main() {
 		.manage(TextureTimes::default())
 		.manage(MaskInput::default())
 		.manage(MaskState::default())
+		.manage(LimitState::default())
 		.manage(Saved::default())
 		.manage(SatState::default())
 		.manage(ShadeState::default())
 		.manage(BlendState::default())
+		.manage(ColorState::default())
 		.manage(TerrainState::default())
 		.manage(LayerTextures::default())
 		.manage(ExportParts::default())
@@ -267,7 +278,10 @@ fn main() {
 			mask::mask_polygons,
 			mask::mask_outline,
 			heights::path_segment,
-			mask::mask_by_height,
+			heights::water_courses,
+			mask::mask_by_rules,
+			mask::mask_limits,
+			mask::mask_refused,
 			mask::mask_tile_check,
 			mask::mask_tile_fix,
 			satellite::sat_from_mask,
@@ -314,8 +328,8 @@ fn main() {
 			project::project_finish,
 			files::file_times,
 			mask::mask_band,
-			heights::height_flatten_polygon,
 			heights::height_flatten_polygons,
+			heights::height_flatten_buildings,
 			heights::height_pads,
 			heights::height_road,
 			heights::height_offset,
@@ -336,7 +350,8 @@ fn main() {
 			export::layers_paa,
 			export::png_to_paa,
 			cancel_job,
-			satellite::sat_adjust,
+			satellite::sat_colors_set,
+			satellite::sat_colors_apply,
 			project::reset_state,
 			heights::new_terrain,
 			heights::height_resize,

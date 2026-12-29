@@ -20,6 +20,12 @@ pub(crate) async fn path_segment(app: tauri::AppHandle, a: [f64; 2], b: [f64; 2]
 	r
 }
 
+/// The water courses of the open heights (see flow.rs): they start where `min_ha` hectares drain over a point. The sea is below 0 m.
+#[tauri::command]
+pub(crate) async fn water_courses(min_ha: f64, min_length: f64, terrain: State<'_, TerrainState>) -> Result<Vec<flow::Course>, String> {
+	with_heights(&terrain, move |h| Ok(flow::Flow::new(flow::Field::heights(h, flow::MAX_NODES), 0.0).courses(min_ha, min_length))).await
+}
+
 /// Run a job with the open heights on a worker thread.
 pub(crate) async fn with_heights<T: Send + 'static>(t: &TerrainState, f: impl FnOnce(&mut Heights) -> Result<T, String> + Send + 'static) -> Result<T, String> {
 	let h = t.0.clone();
@@ -171,22 +177,24 @@ pub(crate) async fn height_export_ter(path: String, state: State<'_, TerrainStat
 	with_heights(&state, move |h| h.export_ter(Path::new(&path))).await
 }
 
-/// Flatten inside a polygon (local meters) to a height (null: the mean inside), with a feather outside.
+/// Flatten each polygon (local meters) to a height (null: the mean inside it), with a feather outside, as one undo step.
 #[tauri::command]
-pub(crate) async fn height_flatten_polygon(points: Vec<[f64; 2]>, target: Option<f64>, feather: f64, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
-	with_heights(&state, move |h| Ok(h.flatten_polygon(&points, target, feather))).await
+pub(crate) async fn height_flatten_polygons(rings: Vec<Vec<[f64; 2]>>, target: Option<f64>, feather: f64, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	with_heights(&state, move |h| Ok(h.flatten_polygons(&rings, target, feather))).await
 }
 
-/// Flatten each polygon (local meters) to the mean height inside it, with a feather outside (building pads), as one undo step.
+/// Flatten the ground under new buildings (convex outlines, local meters), as one undo step. The ground on the roads does not change.
+/// See Heights::flatten_buildings.
 #[tauri::command]
-pub(crate) async fn height_flatten_polygons(rings: Vec<Vec<[f64; 2]>>, feather: f64, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
-	with_heights(&state, move |h| Ok(h.flatten_polygons(&rings, feather))).await
+pub(crate) async fn height_flatten_buildings(rings: Vec<Vec<[f64; 2]>>, margin: f64, feather: f64, roads: Vec<height::Road>, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	with_heights(&state, move |h| Ok(h.flatten_buildings(&rings, margin, feather, &roads))).await
 }
 
-/// Put the ground at the level of objects: a flat pad under each outline, as one undo step. See Heights::pads.
+/// Put the ground at the level of objects: a flat pad under each outline, as one undo step. The ground on the roads does not change.
+/// With `free`, the levels can move too. The result has the changed area and the level of each pad. See Heights::pads.
 #[tauri::command]
-pub(crate) async fn height_pads(pads: Vec<height::Pad>, grow: f64, feather: f64, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
-	with_heights(&state, move |h| Ok(h.pads(&pads, grow, feather))).await
+pub(crate) async fn height_pads(pads: Vec<height::Pad>, grow: f64, feather: f64, free: bool, roads: Vec<height::Road>, state: State<'_, TerrainState>) -> Result<(Option<Rect>, Vec<f64>), String> {
+	with_heights(&state, move |h| Ok(h.pads(&pads, grow, feather, free, &roads))).await
 }
 
 /// Raise (or lower, with a negative value) all heights by `dh` meters.
@@ -195,11 +203,12 @@ pub(crate) async fn height_offset(dh: f32, state: State<'_, TerrainState>) -> Re
 	with_heights(&state, move |h| Ok(h.offset(dh))).await
 }
 
-/// Cut or fill along lines (local meters): roads or runways, as one undo step. See Heights::road.
+/// Cut or fill along lines (local meters): roads or runways, as one undo step. The ground in the outlines `keep` (buildings) does not
+/// change. See Heights::roads.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn height_road(lines: Vec<Vec<[f64; 2]>>, width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
-	with_heights(&state, move |h| Ok(h.roads(&lines, width, feather, smooth, max_slope, max_tilt))).await
+pub(crate) async fn height_road(lines: Vec<Vec<[f64; 2]>>, width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: Vec<Vec<[f64; 2]>>, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	with_heights(&state, move |h| Ok(h.roads(&lines, width, feather, smooth, max_slope, max_tilt, &keep))).await
 }
 
 /// Set the heights of the Deformer edits in a mission.sqm (text or binarized), as one undo step.

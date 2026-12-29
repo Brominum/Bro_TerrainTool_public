@@ -32,7 +32,7 @@ export interface Environment {
 	detail: boolean;
 	detailStart: number;
 	detailEnd: number;
-	// The satellite image colors the ground detail textures (as Arma 3). Off: the layer texture colors show.
+	// The satellite image gives the color of the ground detail near the camera (not as Arma 3). Off: the layer textures, as Arma 3.
 	detailTint: boolean;
 	// Clutter of the ground detail layers (CfgSurfaces in the map config.cpp) to this distance in meters. It shows with the ground detail.
 	clutterEnd: number;
@@ -219,7 +219,8 @@ export function withFog<T extends THREE.Material>(m: T): T {
 			.replace("#include <common>", `#include <common>${FOG_COMMON}${FAR_COMMON}`)
 			.replace("#include <lights_fragment_begin>", THREE.ShaderChunk.lights_fragment_begin)
 			.replace("getDirectionalLightInfo( directionalLight, directLight );", "getDirectionalLightInfo( directionalLight, directLight );\n\t\tdirectLight.color *= farShadow(vFogWorld);")
-			.replace("#include <fog_fragment>", `#include <fog_fragment>${FOG_FRAGMENT}`);
+			// Before the tone curve: without the post effects, three.js puts the tone curve and the screen encode into the material.
+			.replace("#include <tonemapping_fragment>", `${FOG_FRAGMENT}\n#include <tonemapping_fragment>`);
 	};
 	return m;
 }

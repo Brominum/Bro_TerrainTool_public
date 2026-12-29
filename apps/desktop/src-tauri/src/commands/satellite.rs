@@ -59,9 +59,9 @@ pub(crate) async fn mask_blend_apply(blend: State<'_, BlendState>, mask: State<'
 }
 
 /// Paint the satellite image with the ground texture of the mask layer of each pixel: inside the polygons (pixel coordinates), or the
-/// whole image without polygons. One undo step.
+/// whole image without polygons. `ragged`: the borders between the layers go in and out by this number of image pixels. One undo step.
 #[tauri::command]
-pub(crate) async fn sat_paint_mask(textures: Vec<String>, repeat: f64, rings: Option<Vec<Vec<[f64; 2]>>>, mask: State<'_, MaskState>, sat: State<'_, SatState>, models: State<'_, Models>, cache: State<'_, LayerTextures>) -> Result<Option<Rect>, String> {
+pub(crate) async fn sat_paint_mask(textures: Vec<String>, repeat: f64, ragged: f64, rings: Option<Vec<Vec<[f64; 2]>>>, mask: State<'_, MaskState>, sat: State<'_, SatState>, models: State<'_, Models>, cache: State<'_, LayerTextures>) -> Result<Option<Rect>, String> {
 	let tex = layer_textures(&textures, repeat, &models, &cache).await?;
 	if tex.iter().all(Option::is_none) {
 		return Err("no ground textures: select the map folder (layers.cfg) and scan the model folders with the layer RVMAT files".into());
@@ -71,7 +71,7 @@ pub(crate) async fn sat_paint_mask(textures: Vec<String>, repeat: f64, rings: Op
 		let m = m.lock().unwrap_or_else(PoisonError::into_inner);
 		let m = m.as_ref().ok_or("open a mask first")?;
 		let mut s = s.lock().unwrap_or_else(PoisonError::into_inner);
-		Ok(s.as_mut().ok_or("open a satellite image first")?.paint_from_mask(m, &tex, repeat, rings.as_deref()))
+		Ok(s.as_mut().ok_or("open a satellite image first")?.paint_from_mask(m, &tex, repeat, ragged, rings.as_deref()))
 	})
 	.await
 	.map_err(|e| e.to_string())?
@@ -153,15 +153,20 @@ pub(crate) async fn sat_resize(size: u32, state: State<'_, SatState>, shade: Sta
 
 /// Binary result: w x h RGBA pixels at a level of the mip pyramid. Alpha 0 is outside the image. See `Sat::region`.
 #[tauri::command]
-pub(crate) async fn sat_region(level: u32, x: u32, y: u32, w: u32, h: u32, state: State<'_, SatState>, shade: State<'_, ShadeState>, blend: State<'_, BlendState>, mask: State<'_, MaskState>) -> Result<Response, String> {
+pub(crate) async fn sat_region(level: u32, x: u32, y: u32, w: u32, h: u32, state: State<'_, SatState>, shade: State<'_, ShadeState>, colors: State<'_, ColorState>, blend: State<'_, BlendState>, mask: State<'_, MaskState>) -> Result<Response, String> {
 	let (mut px, size) = with_sat(&state, move |s| Ok((s.region(level, x, y, w, h), (s.width, s.height)))).await?;
-	// The previews of the satellite blend (Paint tab) and of the shade layer (Objects tab, Imprint) over the image, the shade on top.
+	// The previews over the image, from the bottom up: the color change and the satellite blend (Paint tab), and the shade layer (Objects
+	// tab, Imprint).
 	// The satellite lock is free here (see ShadeState).
-	let (shade, blend, mask) = (shade.0.clone(), blend.0.clone(), mask.0.clone());
+	let (shade, colors, blend, mask) = (shade.0.clone(), colors.0.clone(), blend.0.clone(), mask.0.clone());
 	tauri::async_runtime::spawn_blocking(move || {
 		let sh = shade.lock().unwrap_or_else(PoisonError::into_inner);
+		let co = colors.lock().unwrap_or_else(PoisonError::into_inner);
 		let bl = blend.lock().unwrap_or_else(PoisonError::into_inner);
 		let m = mask.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(c) = co.as_ref() {
+			c.composite(&mut px, level, x, y, w, h, [size.0, size.1], m.as_ref());
+		}
 		if let (Some(b), Some(m)) = (bl.as_ref(), m.as_ref()) {
 			b.composite(&mut px, level, x, y, w, h, [size.0, size.1], m);
 		}
@@ -248,10 +253,30 @@ pub(crate) async fn sat_end_stroke(state: State<'_, SatState>) -> Result<(), Str
 	.await
 }
 
-/// Change the colors of the whole satellite image: hue, saturation, lightness, brightness, contrast (see sat::Adjust). One undo step.
+/// Set the preview of a color change (see maskblend::LayerColors): `all` for the whole image, and one value for each palette index.
+/// `soft`: the soft border between the layers in image pixels. The result is the area of the preview to show again (the whole image), or None when there was no preview and no value changes a color.
 #[tauri::command]
-pub(crate) async fn sat_adjust(adjust: sat::Adjust, state: State<'_, SatState>) -> Result<Option<Rect>, String> {
-	with_sat(&state, move |s| Ok(s.adjust(&adjust))).await
+pub(crate) async fn sat_colors_set(all: sat::Adjust, layers: Vec<sat::Adjust>, soft: f32, colors: State<'_, ColorState>, sat: State<'_, SatState>) -> Result<Option<Rect>, String> {
+	let new = maskblend::LayerColors::new(all, layers, soft);
+	let on = new.is_some();
+	let was = std::mem::replace(&mut *colors.0.lock().unwrap_or_else(PoisonError::into_inner), new).is_some();
+	with_sat(&sat, move |s| Ok((was || on).then_some([0, 0, s.width, s.height]))).await
+}
+
+/// Paint a color change into the satellite image (one undo step), and remove its preview. The result is the changed area.
+#[tauri::command]
+pub(crate) async fn sat_colors_apply(all: sat::Adjust, layers: Vec<sat::Adjust>, soft: f32, colors: State<'_, ColorState>, mask: State<'_, MaskState>, sat: State<'_, SatState>) -> Result<Option<Rect>, String> {
+	let (colors, mask, sat) = (colors.0.clone(), mask.0.clone(), sat.0.clone());
+	tauri::async_runtime::spawn_blocking(move || {
+		let mut c = colors.lock().unwrap_or_else(PoisonError::into_inner);
+		let m = mask.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut s = sat.lock().unwrap_or_else(PoisonError::into_inner);
+		let s = s.as_mut().ok_or("open a satellite image first")?;
+		*c = None;
+		Ok(maskblend::LayerColors::new(all, layers, soft).and_then(|l| l.apply(s, m.as_ref())))
+	})
+	.await
+	.map_err(|e| e.to_string())?
 }
 
 /// Undo or redo in the satellite image.

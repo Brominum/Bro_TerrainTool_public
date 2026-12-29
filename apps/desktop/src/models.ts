@@ -46,14 +46,102 @@ const failMaterial = new THREE.MeshLambertMaterial({ color: 0xff2020 });
 const greyTexture = new THREE.DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
 greyTexture.needsUpdate = true;
 
-// Multimaterial (pixel shader Multi): stages 0 to 3 are tiled layers, stage 4 is the mask, stage 9 is the macro color (_mc).
-// Mask: black selects layer 0, red layer 1, green layer 2, blue layer 3. Found from the user test with IndustrialShed_01_F.
-// Layers and macro map as the Multi shader code on the BI wiki page "Multimaterial": layer 0, then a lerp to layer 1, 2, and 3 with
-// the mask red, green, and blue. The macro map does not replace the layers. It changes only their mean color: the macro color
-// divided by the mean color of the masked layers (smallest mipmap), limited to 0 to 2, times the layers, lerped with the macro alpha.
-// Before, the macro map was lerped over the layers. Livonia macro maps (barn_w_01_mc.paa) have alpha 1, so only the macro map showed.
-// shortcut: the normal maps, the specular maps, and the ambient shadow (_ads) are not used. The uvTransform uses only scale and offset.
-function multiMaterial(mat: Material, tex: THREE.Texture[]): THREE.Material {
+// The surface of an object material, as in the pixel shaders of the game (read from its shader code, Dec 2026):
+// - ambient[] and diffuse[] of the RVMAT are the gain of the sky light and of the sun light, forcedDiffuse[] is sun light on all sides.
+// - Shadow map (_as, _ads, _adshq): green is the gain of the sky light. Blue (the sun) is only for objects past the shadow distance.
+// - Super: the macro map (_mc) replaces the color by its alpha, then the color x 2 x the detail map (_dt).
+// - Trunks of trees (TreeAdvTrunk): the color x MCA_GAIN x the macro map (_mca), and its alpha is the gain of the sky light.
+// _co, _mc, and _mca are colors (sRGB). _as, _ads, _dt, and the Multi mask are data: the sRGB decode of the texture is taken back.
+// shortcut: no normal maps, no specular light, and no DTSMDI detail textures (only a constant DTSMDI color).
+interface Stage {
+	tex: THREE.Texture;
+	// 0: the first UV set, 1: the second. xf: the uvTransform.
+	uv: number;
+	xf: THREE.Matrix3;
+}
+interface Surface {
+	ambient: number[];
+	diffuse: number[];
+	forced: number[];
+	shade?: Stage;
+	macro?: Stage;
+	detail?: Stage;
+	mca?: Stage;
+}
+// The gain of an _mca macro map: 2 ^ 2.2, so that a texture of 0.5 (raw) does not change the color.
+const MCA_GAIN = 4.5948;
+// The color of a procedural texture "#(argb,8,8,3)color(r,g,b,a,TYPE)", or null.
+export function proceduralColor(texture: string): number[] | null {
+	const m = /^#\([^)]*\)\s*color\(([^)]*)\)/i.exec(texture.trim());
+	if (!m) return null;
+	const v = m[1].split(",").slice(0, 4).map(Number);
+	if (v.length === 3 || Number.isNaN(v[3])) v[3] = 1;
+	return v.length >= 3 && v.every(Number.isFinite) ? v.slice(0, 4) : null;
+}
+const constants = new Map<string, THREE.DataTexture>();
+function constantTexture(c: number[]): THREE.DataTexture {
+	const b = c.map((x) => Math.round(Math.max(0, Math.min(1, x)) * 255));
+	let t = constants.get(b.join());
+	if (!t) {
+		t = new THREE.DataTexture(new Uint8Array(b), 1, 1);
+		t.colorSpace = THREE.SRGBColorSpace;
+		t.needsUpdate = true;
+		constants.set(b.join(), t);
+	}
+	return t;
+}
+const NEUTRAL: Record<"macro" | "shade" | "detail" | "mca", number[]> = { macro: [0, 0, 0, 0], shade: [1, 1, 1, 1], detail: [0.5, 0.5, 0.5, 0.5], mca: [0.5, 0.5, 0.5, 1] };
+const PARTS = ["macro", "shade", "detail", "mca"] as const;
+const surfaceUniforms = (s: Surface) => ({
+	sfAmbient: { value: new THREE.Vector3(...s.ambient) },
+	sfDiffuse: { value: new THREE.Vector3(...s.diffuse) },
+	sfForced: { value: new THREE.Vector3(...s.forced) },
+	...Object.fromEntries(PARTS.flatMap((k) => (s[k] ? [[`sf_${k}`, { value: s[k].tex }], [`sf_${k}Uv`, { value: s[k].uv }], [`sf_${k}Xf`, { value: s[k].xf }]] : []))),
+});
+const surfaceCommon = (s: Surface) => `
+uniform vec3 sfAmbient, sfDiffuse, sfForced;
+varying vec2 vUvA, vUvB;
+${PARTS.filter((k) => s[k]).map((k) => `uniform sampler2D sf_${k};\nuniform float sf_${k}Uv;\nuniform mat3 sf_${k}Xf;`).join("\n")}
+float sfShade = 1.0;
+vec3 sfRaw(vec4 c) { return sRGBTransferOETF(vec4(c.rgb, 1.0)).rgb; }`;
+const readStage = (k: string) => `texture2D(sf_${k}, (sf_${k}Xf * vec3(mix(vUvA, vUvB, sf_${k}Uv), 1.0)).xy)`;
+const SHADE_CODE = `\nvec4 sfS = ${readStage("shade")};\nvec3 sfSr = sfRaw(sfS);\nsfShade = mix(pow(sfS.a, 2.2), sfSr.g, sfSr.r);`;
+const surfaceColor = (s: Surface) =>
+	`${s.macro ? `\nvec4 sfM = ${readStage("macro")};\ndiffuseColor.rgb = mix(diffuseColor.rgb, sfM.rgb, sfM.a);` : ""}${s.detail ? `\ndiffuseColor.rgb *= 2.0 * sfRaw(${readStage("detail")});` : ""}${s.shade ? SHADE_CODE : ""}${
+		s.mca ? `\nvec4 sfC = ${readStage("mca")};\ndiffuseColor.rgb *= sfC.rgb * ${MCA_GAIN};\nsfShade = sfC.a;` : ""
+	}`;
+const UV_VERTEX = (v: string) => v.replace("#include <common>", "#include <common>\nattribute vec2 uvA;\nattribute vec2 uvB;\nvarying vec2 vUvA;\nvarying vec2 vUvB;").replace("#include <begin_vertex>", "#include <begin_vertex>\nvUvA = uvA;\nvUvB = uvB;");
+const swap = (text: string, a: string, b: string) => {
+	if (!text.includes(a)) throw new Error(`three.js shader text not found: ${a}`);
+	return text.replace(a, b);
+};
+const SURFACE_LIGHT = swap(
+	swap(THREE.ShaderChunk.lights_lambert_pars_fragment, "vec3 irradiance = dotNL * directLight.color;", "vec3 irradiance = (dotNL * sfDiffuse + sfForced) * directLight.color;"),
+	"reflectedLight.indirectDiffuse += irradiance *",
+	"reflectedLight.indirectDiffuse += sfAmbient * sfShade * irradiance *",
+);
+// Add the surface to a material with a color texture.
+function withSurface(m: THREE.MeshLambertMaterial, s: Surface | undefined): THREE.MeshLambertMaterial {
+	if (!s) return m;
+	m.onBeforeCompile = (sh) => {
+		Object.assign(sh.uniforms, surfaceUniforms(s));
+		sh.vertexShader = UV_VERTEX(sh.vertexShader);
+		sh.fragmentShader = sh.fragmentShader
+			.replace("#include <common>", `#include <common>${surfaceCommon(s)}`)
+			.replace("#include <map_fragment>", `#include <map_fragment>${surfaceColor(s)}`)
+			.replace("#include <lights_lambert_pars_fragment>", SURFACE_LIGHT);
+	};
+	const key = PARTS.filter((k) => s[k]).join();
+	m.customProgramCacheKey = () => `surface|${key}`;
+	return m;
+}
+
+// Multimaterial (pixel shader Multi): stages 0 to 3 are tiled layers, stage 4 is the mask, stage 9 is the macro color (_mc), and
+// stage 10 the shadow map (_ads). Mask: black selects layer 0, red layer 1, green layer 2, blue layer 3.
+// As the shader of the game: layer 0, then a lerp to layer 1, 2, and 3 with the mask red, green, and blue. The macro map changes only
+// the mean color of the layers: the macro color divided by the mean color of the masked layers (smallest mipmap), limited to 0 to 2,
+// times the layers, lerped with the macro alpha. Then the color x 2 x the red of the DTSMDI stages 5 to 8, mixed by the mask.
+function multiMaterial(mat: Material, tex: THREE.Texture[], s: Surface): THREE.Material {
 	const xf = mat.stages.slice(0, 4).map((s) => new THREE.Vector4(s.aside[0], s.up[1], s.pos[0], s.pos[1]));
 	while (xf.length < 4) xf.push(new THREE.Vector4(1, 1, 0, 0));
 	const second = (i: number) => (mat.stages[i]?.uvSource === "tex1" ? 1 : 0);
@@ -68,21 +156,21 @@ function multiMaterial(mat: Material, tex: THREE.Texture[]): THREE.Material {
 		mXf: { value: xf },
 		mMaskUv: { value: second(4) },
 		mMacroUv: { value: second(9) },
+		mDt: { value: new THREE.Vector4(...[5, 6, 7, 8].map((i) => 2 * (proceduralColor(mat.stages[i]?.texture ?? "")?.[0] ?? 0.5))) },
+		...surfaceUniforms(s),
 	};
 	const m = new THREE.MeshLambertMaterial({ shadowSide: THREE.DoubleSide });
 	m.onBeforeCompile = (sh) => {
 		Object.assign(sh.uniforms, uniforms);
-		sh.vertexShader = sh.vertexShader
-			.replace("#include <common>", "#include <common>\nattribute vec2 uvA;\nattribute vec2 uvB;\nvarying vec2 vUvA;\nvarying vec2 vUvB;")
-			.replace("#include <begin_vertex>", "#include <begin_vertex>\nvUvA = uvA;\nvUvB = uvB;");
+		sh.vertexShader = UV_VERTEX(sh.vertexShader);
 		sh.fragmentShader = sh.fragmentShader
 			.replace(
 				"#include <common>",
-				"#include <common>\nuniform sampler2D mL0, mL1, mL2, mL3, mMask, mMacro;\nuniform vec4 mXf[4];\nuniform float mHasMacro, mMaskUv, mMacroUv;\nvarying vec2 vUvA;\nvarying vec2 vUvB;\nvec2 mUv(int i) { return vUvA * mXf[i].xy + mXf[i].zw; }",
+				`#include <common>${surfaceCommon(s)}\nuniform sampler2D mL0, mL1, mL2, mL3, mMask, mMacro;\nuniform vec4 mXf[4], mDt;\nuniform float mHasMacro, mMaskUv, mMacroUv;\nvec2 mUv(int i) { return vUvA * mXf[i].xy + mXf[i].zw; }`,
 			)
 			.replace(
 				"#include <map_fragment>",
-				`vec3 mk = texture2D(mMask, mix(vUvA, vUvB, mMaskUv)).rgb;
+				`vec3 mk = sfRaw(texture2D(mMask, mix(vUvA, vUvB, mMaskUv)));
 				vec3 col = texture2D(mL0, mUv(0)).rgb;
 				col = mix(col, texture2D(mL1, mUv(1)).rgb, mk.r);
 				col = mix(col, texture2D(mL2, mUv(2)).rgb, mk.g);
@@ -94,48 +182,94 @@ function multiMaterial(mat: Material, tex: THREE.Texture[]): THREE.Material {
 				vec4 mc = texture2D(mMacro, mix(vUvA, vUvB, mMacroUv));
 				vec3 adjust = clamp(mc.rgb / max(avg, vec3(0.001)), 0.0, 2.0);
 				col = mix(col, col * adjust, mc.a * mHasMacro);
-				diffuseColor.rgb *= col;`,
-			);
+				diffuseColor.rgb *= col * mix(mix(mix(mDt.x, mDt.y, mk.r), mDt.z, mk.g), mDt.w, mk.b);${surfaceColor(s)}`,
+			)
+			.replace("#include <lights_lambert_pars_fragment>", SURFACE_LIGHT);
 	};
-	m.customProgramCacheKey = () => "multi";
+	m.customProgramCacheKey = () => `multi${s.shade ? "|shade" : ""}`;
 	return withFog(m);
 }
-// Foliage (leaves of trees and bushes). The normals of the leaf cards point in random directions, so the sun lights only some of the cards
-// and the crown is dark. Arma lights a crown almost evenly. This material uses a normal that points out from the center of the crown
-// (and a little up), the same normal on the two sides of a card, and FOLIAGE_SHADOW of the shadow strength (the crown bleed of TreeAdv).
-// As the TreeAdv shader of Arma 3, the light goes through the leaves: FOLIAGE_FORCED of the sun light comes to all leaves, the rest
-// follows a wrapped cosine (also some light on the far side of the crown). The sky light is FOLIAGE_AMBIENT times stronger.
-// The leaf textures are used as linear values (no sRGB decode), times FOLIAGE_GAIN. The Livonia leaf textures are very dark (the mean
-// of t_piceaabies_leaves_ca.paa is 12, 15, 10 of 255). With the sRGB decode they had to be 11 times brighter than the ground light to
-// match the game. As linear values, the needles near the camera and the far LOD (t_piceaabies_3s_lod4_ca.paa) both match the game
-// with the same factor. So TreeAdv does not decode the texture as sRGB.
-// shortcut: the values are set to the spruces of an Arma 3 screenshot (the user, Nov 2026), not taken from the RVMAT (TreeAdv keeps
-// other data in ambient[], forcedDiffuse[], and emmisive[]). Check them with other tree packs (plants_f, Tanoa).
-const FOLIAGE_FORCED = 0.6;
-const FOLIAGE_WRAP = 0.5;
-const FOLIAGE_AMBIENT = 1.3;
-const FOLIAGE_SHADOW = 0.3;
-const FOLIAGE_GAIN = 0.22;
-const FOLIAGE_LIGHT = THREE.ShaderChunk.lights_lambert_pars_fragment.replace(
-	"float dotNL = saturate( dot( geometryNormal, directLight.direction ) );",
-	`float dotNL = mix(saturate((dot(geometryNormal, directLight.direction) + ${FOLIAGE_WRAP.toFixed(2)}) / ${(1 + FOLIAGE_WRAP).toFixed(2)}), 1.0, ${FOLIAGE_FORCED.toFixed(2)});`,
+// Foliage (leaves of trees and bushes), as the TreeAdv shader of the game (read from its shader code, Dec 2026). The RVMAT values are
+// packed parameters (BI wiki, Arma 3 Trees). The rules below give the shader constants of captured frames:
+// - Color: the texture (sRGB) x MCA_GAIN x the macro map (_mca) x diffuse[]. The leaf textures of Livonia are very dark, and their
+//   macro map is white, so they get 4.6 x.
+// - Sun light: the lit side (bleed: ambient[2, 3]) and the light through the leaves (forcedDiffuse[0, 1], in the color emmisive[] x 2 x
+//   emmisive[3]), times the shade of the crown (ambient[0, 1]).
+// - Sky light: on the leaf, and through it from the other side, in the color emmisive[].
+// - The two lights x the alpha of the macro map (forcedDiffuse[2, 3]).
+// - The alpha of the texture x 2 x diffuse[3], cut at 0.5: a higher value makes a full crown.
+// The normals of the leaf cards point in random directions, so this material uses a normal that points out from the center of the crown
+// (and a little up), the same on the two sides of a card.
+// shortcut: FOLIAGE_SHADOW is a part of the shadow strength, because the shadow map has each leaf card. The specular light is not used.
+const FOLIAGE_SHADOW = 0.5;
+export interface Foliage {
+	color: number[];
+	// Multiplier and offset: the crown shade and the lit side (cosine of the sun angle), the light through the leaf, the macro alpha.
+	crown: number[];
+	lit: number[];
+	through: number[];
+	shade: number[];
+	sky: number[];
+	sun: number[];
+	alphaTest: number;
+}
+type LightValues = Pick<Material, "ambient" | "diffuse" | "forced" | "emissive">;
+// The usual values of the A3 pines and of the CUP plants, for leaves without a TreeAdv RVMAT.
+const USUAL_LEAVES: LightValues = { ambient: [0.3, 0.48, 0.35, 0.35], diffuse: [0.5, 0.5, 0.5, 0.5], forced: [0.35, 0.35, 0.5, 1], emissive: [1, 1, 1, 0.5] };
+// The light values of an RVMAT below ca\, as in CUP Terrains Core. A work drive often has the files of Arma 2 there, with values for
+// the light of Arma 2 (ambient[] 1 to 2, diffuse[] 1), but the game loads the files of CUP. CUP sets the two to 0.5 in almost all of its
+// RVMATs (measured on 2,100 pairs, Dec 2026), so without this rule the Arma 2 buildings are two times too bright.
+// The files of CUP already have 0.5: the rule does not change them.
+// shortcut: 17 of the pairs keep a higher value in CUP. CUP gives each tree its own values, the rule gives the leaves of Arma 2
+// (emmisive[] above 1) the usual ones. Unpack CUP Terrains Core to ca\ for the exact values.
+export function cupLight<T extends LightValues & { pixelShader: string }>(path: string, m: T): T {
+	if (!/^\\?ca[\\/]/i.test(path)) return m;
+	if (/^treeadv$/i.test(m.pixelShader)) return Math.max(...m.emissive.slice(0, 3)) > 1 ? { ...m, ...USUAL_LEAVES, diffuse: [...m.diffuse.slice(0, 3).map((x) => Math.min(x, 0.5)), m.diffuse[3]] } : m;
+	if (!/^(super|multi|normal|detail|treeadvtrunk)/i.test(m.pixelShader)) return m;
+	const cap = (v: number[]) => (Math.max(...v.slice(0, 3)) > 0.5 ? [0.5, 0.5, 0.5, v[3]] : v);
+	return { ...m, ambient: cap(m.ambient), diffuse: cap(m.diffuse) };
+}
+export function foliageValues(m: LightValues | undefined): Foliage {
+	const { ambient: a, diffuse: d, forced: f, emissive: e } = m ?? USUAL_LEAVES;
+	return {
+		color: d.slice(0, 3).map((x) => x * MCA_GAIN),
+		crown: [10 * a[0], 10 * a[1] - 5],
+		lit: [1 - a[2], a[2] + a[3]],
+		through: [-2 * f[0], 2 * f[1] - 1],
+		shade: [10 * f[2], 5 * f[3] - 2.5],
+		sky: e.slice(0, 3),
+		sun: e.slice(0, 3).map((x) => x * 2 * e[3]),
+		alphaTest: Math.max(0.05, Math.min(0.95, 0.25 / Math.max(d[3], 1e-3))),
+	};
+}
+const FOLIAGE_LIGHT = swap(
+	swap(
+		THREE.ShaderChunk.lights_lambert_pars_fragment,
+		"float dotNL = saturate( dot( geometryNormal, directLight.direction ) );",
+		"float tN = dot(geometryNormal, directLight.direction);\n\tvec2 tLit = saturate(tN * vec2(tLt.x, tTh.x) + vec2(tLt.y, tTh.y));",
+	),
+	"vec3 irradiance = dotNL * directLight.color;",
+	"vec3 irradiance = (tLit.x + tLit.y * tSun) * saturate(tN * tCr.x + tCr.y) * tShade * directLight.color;",
 );
-function foliageMaterial(t: THREE.Texture, crown: THREE.Vector3): THREE.Material {
-	const m = new THREE.MeshLambertMaterial({ map: t, alphaTest: 0.5, side: THREE.DoubleSide });
+function foliageMaterial(t: THREE.Texture, crown: THREE.Vector3, v: Foliage, mca: Stage): THREE.Material {
+	const m = new THREE.MeshLambertMaterial({ map: t, alphaTest: v.alphaTest, side: THREE.DoubleSide });
+	const v2 = (a: number[]) => ({ value: new THREE.Vector2(...a) });
+	const v3 = (a: number[]) => ({ value: new THREE.Vector3(...a) });
 	m.onBeforeCompile = (sh) => {
-		sh.uniforms.uCrown = { value: crown };
-		sh.vertexShader = sh.vertexShader
+		Object.assign(sh.uniforms, { uCrown: { value: crown }, tCo: v3(v.color), tCr: v2(v.crown), tLt: v2(v.lit), tTh: v2(v.through), tSh: v2(v.shade), tSky: v3(v.sky), tSun: v3(v.sun), tMca: { value: mca.tex }, tMcaUv: { value: mca.uv }, tMcaXf: { value: mca.xf } });
+		sh.vertexShader = UV_VERTEX(sh.vertexShader)
 			.replace("#include <common>", "#include <common>\nuniform vec3 uCrown;")
 			.replace(
 				"#include <beginnormal_vertex>",
 				"vec3 crownDir = position - uCrown;\nvec3 objectNormal = normalize((dot(crownDir, crownDir) > 1e-6 ? normalize(crownDir) : vec3(0.0)) + vec3(0.0, 0.6, 0.0));",
 			);
 		sh.fragmentShader = sh.fragmentShader
-			.replace("#include <map_fragment>", `#include <map_fragment>\ndiffuseColor.rgb = sRGBTransferOETF(vec4(diffuseColor.rgb, 1.0)).rgb * ${FOLIAGE_GAIN.toFixed(3)};`)
+			.replace("#include <common>", "#include <common>\nuniform vec3 tCo, tSky, tSun;\nuniform vec2 tCr, tLt, tTh, tSh;\nuniform sampler2D tMca;\nuniform float tMcaUv;\nuniform mat3 tMcaXf;\nvarying vec2 vUvA, vUvB;\nfloat tShade = 1.0;")
+			.replace("#include <map_fragment>", "#include <map_fragment>\nvec4 tM = texture2D(tMca, (tMcaXf * vec3(mix(vUvA, vUvB, tMcaUv), 1.0)).xy);\ndiffuseColor.rgb *= tM.rgb * tCo;\ntShade = saturate(tM.a * tSh.x + tSh.y);")
 			.replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\n#ifdef DOUBLE_SIDED\nnormal *= faceDirection;\n#endif")
 			.replace("#include <lights_lambert_pars_fragment>", FOLIAGE_LIGHT)
 			.replace("#include <lights_fragment_begin>", THREE.ShaderChunk.lights_fragment_begin.replaceAll("directionalLightShadow.shadowIntensity", `${FOLIAGE_SHADOW.toFixed(2)} * directionalLightShadow.shadowIntensity`))
-			.replace("#include <lights_fragment_end>", `#if defined( RE_IndirectDiffuse )\nirradiance *= ${FOLIAGE_AMBIENT.toFixed(2)};\n#endif\n#include <lights_fragment_end>`);
+			.replace("#include <lights_fragment_end>", "#if defined( RE_IndirectDiffuse ) && defined( USE_LIGHT_PROBES )\nirradiance = (irradiance + tSky * getLightProbeIrradiance(lightProbe, -geometryNormal)) * tShade;\n#endif\n#include <lights_fragment_end>");
 	};
 	m.customProgramCacheKey = () => "foliage";
 	return withFog(m);
@@ -326,10 +460,33 @@ export class ModelLibrary {
 	material(path: string): Promise<Material | string> {
 		let m = this.materials.get(path);
 		if (!m) {
-			m = loadMaterial(path).catch((e) => String(e));
+			m = loadMaterial(path).then((x) => cupLight(path, x), (e) => String(e));
 			this.materials.set(path, m);
 		}
 		return m;
+	}
+
+	// A stage of an RVMAT for a surface: its texture or its procedural color. A stage that is not there, or whose texture does not load,
+	// gets the neutral color.
+	private async stage(mat: Material | undefined, i: number, kind: keyof typeof NEUTRAL): Promise<Stage> {
+		const s = mat?.stages[i];
+		const c = s ? proceduralColor(s.texture) : null;
+		const t = s?.texture && !s.texture.startsWith("#") ? await this.texture(s.texture) : "";
+		const xf = new THREE.Matrix3();
+		if (s) xf.set(s.aside[0], s.up[0], s.pos[0], s.aside[1], s.up[1], s.pos[1], 0, 0, 1);
+		return { tex: typeof t === "string" ? constantTexture(c ?? NEUTRAL[kind]) : t, uv: s?.uvSource === "tex1" ? 1 : 0, xf };
+	}
+
+	// The surface of a color texture with an RVMAT (not Multi, not leaves). Undefined without an RVMAT: the full light.
+	private async surface(mat: Material | string | undefined, trunk: boolean): Promise<Surface | undefined> {
+		if (!mat || typeof mat === "string") return undefined;
+		const [ambient, diffuse, forced] = [mat.ambient, mat.diffuse, mat.forced].map((v) => v.slice(0, 3));
+		// A trunk shader uses only diffuse[], for the two lights.
+		if (trunk) return { ambient: diffuse, diffuse, forced: [0, 0, 0], mca: await this.stage(mat, 2, "mca") };
+		if (/^tree/i.test(mat.pixelShader)) return undefined;
+		const s: Surface = { ambient, diffuse, forced };
+		if (/^super/i.test(mat.pixelShader)) [s.detail, s.macro, s.shade] = await Promise.all([this.stage(mat, 2, "detail"), this.stage(mat, 3, "macro"), this.stage(mat, 4, "shade")]);
+		return s;
 	}
 
 	// Face material for a group: the face texture, or else the RVMAT (multimaterial, or its first color texture).
@@ -342,17 +499,22 @@ export class ModelLibrary {
 		// The shadows stay two-sided, as before.
 		// A trunk shader (TreeAdvTrunk) uses the alpha for other data: t_CocosNucifera3s_tall_F has the trunk texture
 		// cocosnucifera_bark_combine_cs.paa with the PAA alpha flag, and a cut-out showed only rings of the trunk.
-		const plain = (t: THREE.Texture, path: string, mat?: Material | string) => withFog(new THREE.MeshLambertMaterial({ map: t, alphaTest: alpha(t, path) && !trunk(mat) ? 0.5 : 0, shadowSide: THREE.DoubleSide }));
+		const plain = async (t: THREE.Texture, path: string, mat?: Material | string) => withFog(withSurface(new THREE.MeshLambertMaterial({ map: t, alphaTest: alpha(t, path) && !trunk(mat) ? 0.5 : 0, shadowSide: THREE.DoubleSide }), await this.surface(mat, trunk(mat))));
+		const leaves = async (t: THREE.Texture, mat?: Material | string) => {
+			const m = typeof mat === "string" ? undefined : mat;
+			// Only TreeAdv has the packed values. The other tree shaders get the usual values.
+			return foliageMaterial(t, crown, foliageValues(m && /^treeadv/i.test(m.pixelShader) ? m : undefined), await this.stage(m, 2, "mca"));
+		};
 		const trunk = (m: Material | string | undefined) => !!m && typeof m !== "string" && /trunk/i.test(m.pixelShader);
 		// An RVMAT with renderFlags NoZWrite (glass, decals) is blended with its alpha, not cut out.
-		const blended = (t: THREE.Texture) => withFog(new THREE.MeshLambertMaterial({ map: t, transparent: true, depthWrite: false, alphaTest: 0.01, shadowSide: THREE.DoubleSide }));
+		const blended = async (t: THREE.Texture, mat?: Material | string) => withFog(withSurface(new THREE.MeshLambertMaterial({ map: t, transparent: true, depthWrite: false, alphaTest: 0.01, shadowSide: THREE.DoubleSide }), await this.surface(mat, false)));
 		const noZWrite = (m: Material | string | undefined) => !!m && typeof m !== "string" && m.renderFlags.some((f) => f.toLowerCase() === "nozwrite");
 		if (g.texture && !g.texture.startsWith("#")) {
 			const t = await this.texture(g.texture);
 			if (typeof t !== "string") {
 				const mat = g.material ? await this.material(g.material) : undefined;
-				if (alpha(t, g.texture) && noZWrite(mat)) return blended(t);
-				return isFoliage(g.texture, mat) ? foliageMaterial(t, crown) : plain(t, g.texture, mat);
+				if (alpha(t, g.texture) && noZWrite(mat)) return blended(t, mat);
+				return isFoliage(g.texture, mat) ? leaves(t, mat) : plain(t, g.texture, mat);
 			}
 			missing.push(`${g.texture}: ${t}`);
 		}
@@ -374,12 +536,12 @@ export class ModelLibrary {
 				}),
 			);
 			while (tex.length < 10) tex.push(greyTexture);
-			return multiMaterial(mat, tex);
+			return multiMaterial(mat, tex, { ambient: mat.ambient.slice(0, 3), diffuse: mat.diffuse.slice(0, 3), forced: mat.forced.slice(0, 3), shade: mat.stages[10]?.texture ? await this.stage(mat, 10, "shade") : undefined });
 		}
 		const co = mat.stages.find((s) => /_(co|ca)\.paa$/i.test(s.texture));
 		if (!g.texture && co) {
 			const t = await this.texture(co.texture);
-			if (typeof t !== "string") return noZWrite(mat) ? blended(t) : isFoliage(co.texture, mat) ? foliageMaterial(t, crown) : plain(t, co.texture, mat);
+			if (typeof t !== "string") return noZWrite(mat) ? blended(t, mat) : isFoliage(co.texture, mat) ? leaves(t, mat) : plain(t, co.texture, mat);
 		}
 		return greyMaterial;
 	}

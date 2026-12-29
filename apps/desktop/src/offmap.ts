@@ -3,11 +3,11 @@
 import * as THREE from "three";
 import { withFog } from "./env";
 import { analysisCells, DEFAULT_SHAPE, OutsideField, rayRanges, ringMesh, tintMatrix3, toLinear, type OutsideShape, type Tint, type ViewSample } from "./outside";
-import { detailUniforms, greyLayer, MID_COLOR, type TerrainUniforms } from "./terrainmat";
+import { detailUniforms, greyLayer, LAYER_BLEND, MID_COLOR, type TerrainUniforms } from "./terrainmat";
 import type { Viewer } from "./viewer";
 
 // The off-map ground (OffMapGround.set). With a satout: the satout color (times the tint matrix) with the ground texture as detail
-// near the camera (the variation only, limited by uBlend, as the map with the satellite tint). Layer0 uses the scale of the map
+// near the camera (layerBlend, as on the map). Layer0 uses the scale of the map
 // ground detail. Without a satout: the ground texture times the diffuse value of its RVMAT.
 const OFFMAP_COMMON = /* glsl */ `
 uniform sampler2D uOffTex;
@@ -24,20 +24,22 @@ uniform vec2 uBlend;
 uniform vec2 uDetailFade;
 uniform sampler2D uMid;
 uniform float uMidOn;
-varying vec2 vWorld;`;
+varying vec2 vWorld;${LAYER_BLEND}`;
 const OFFMAP_COLOR = /* glsl */ `
 vec3 base;
 if (uHasSatout > 0.5) {
 	base = max(uTint * texture(uSatout, vWorld / uSatoutTile).rgb, vec3(0.0));
+	vec3 satColor = base;
+	${MID_COLOR}
 	float fade = uDetailOn > 0.5 && uOffHasTex > 0.5 ? 1.0 - smoothstep(uDetailFade.x, uDetailFade.y, length(vViewPosition)) : 0.0;
 	if (fade > 0.0) {
 		vec3 lm = max(textureLod(uOffTex, vec2(0.5), 16.0).rgb, vec3(0.02));
-		base *= mix(vec3(1.0), clamp(texture(uOffTex, vWorld * uDetailScale).rgb / lm, vec3(1.0 - uBlend.x), vec3(1.0 + uBlend.y)), fade);
+		base = mix(base, layerBlend(satColor, texture(uOffTex, vWorld * uDetailScale).rgb, lm, uBlend), fade);
 	}
 } else {
 	base = texture(uOffTex, vWorld * uOffScale).rgb * uOffDiffuse;
+	${MID_COLOR}
 }
-${MID_COLOR}
 diffuseColor.rgb = base;`;
 
 // The look of the off-map ground (OffMapGround.set).

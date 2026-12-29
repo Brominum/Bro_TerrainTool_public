@@ -17,6 +17,8 @@ pub struct ModelInfo {
 	pub footprint: [f32; 4],
 	/// The convex hull (x, z) of the visual LOD, counterclockwise, for the overlap test of buildings. Empty when there is no visual LOD.
 	pub outline: Vec<[f32; 2]>,
+	/// The height (y) of the ground: the origin of the model.
+	pub ground: f32,
 	/// Door positions (x, z), in the order door_1, door_2, ...
 	pub doors: Vec<[f32; 2]>,
 	/// Front angle in degrees (0, 90, 180, or 270).
@@ -282,6 +284,7 @@ pub fn model_info(b: &[u8]) -> Result<ModelInfo, String> {
 		solids,
 		map: props.iter().find(|(k, _)| k.eq_ignore_ascii_case("map")).map(|(_, v)| v.trim().to_ascii_lowercase()).unwrap_or_default(),
 		footprint: f,
+		ground,
 		outline,
 		doors: doors.into_iter().map(|d| [d.1[0], d.1[2]]).collect(),
 		front,

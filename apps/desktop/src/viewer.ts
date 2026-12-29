@@ -58,6 +58,11 @@ interface ObjectGroup {
 	cells: Map<number, Bucket>;
 }
 
+// The time (ms) at which the next frame is due with a limit of `limit` frames each second, when a frame starts now. Null: it is too early
+// for a frame now. The monitor gives the possible times, so a late frame does not move the times of the next frames. Without this rule,
+// 60 FPS gives only 48 FPS on a monitor with 144 Hz. A frame up to 2 ms early is in time (the times of the monitor vary a little).
+export const nextFrame = (now: number, due: number, limit: number): number | null => (now < due - 2 ? null : Math.max(Math.min(due, now) + 1000 / limit, now));
+
 function instanced(geometry: THREE.BufferGeometry, materials: THREE.Material[], capacity: number, name: string): THREE.InstancedMesh {
 	const mesh = new THREE.InstancedMesh(geometry, materials, capacity);
 	// The viewer selects the visible instances itself.
@@ -334,6 +339,8 @@ export class Viewer {
 	private speed = 50;
 	private mouse?: THREE.Vector2;
 	private last = performance.now();
+	// The time of the next frame with a frame rate limit (see nextFrame).
+	private due = 0;
 	private frames = 0;
 	private fpsTime = performance.now();
 	private frustum = new THREE.Frustum();
@@ -418,7 +425,8 @@ export class Viewer {
 		// castShadow stays on: a change of it compiles all the materials again.
 		this.sun.castShadow = e.shadows;
 		this.sun.shadow.intensity = shade;
-		this.setSkyLight(k.ambient, k.mid, k.ground, Math.PI * x * SKY_LIGHT);
+		const part = (c: number[], n: number) => c.map((v) => v * n);
+		this.setSkyLight(part(k.ambient, SKY_LIGHT.up), part(k.mid, SKY_LIGHT.side), part(k.ground, SKY_LIGHT.down), Math.PI * x);
 		const sk = skyColors(k);
 		const horizon = new THREE.Color(sk.horizon[0] * x, sk.horizon[1] * x, sk.horizon[2] * x);
 		const u = this.sky.material.uniforms;
@@ -1371,7 +1379,11 @@ export class Viewer {
 		// The frame rate limit (Settings tab; 0: no limit), and 10 frames each second while the window is not active (if set).
 		let limit = setting("fpsLimit");
 		if (setting("slowInBackground") && !document.hasFocus()) limit = limit ? Math.min(limit, 10) : 10;
-		if (limit && now - this.last < 1000 / limit - 2) return;
+		if (limit) {
+			const due = nextFrame(now, this.due, limit);
+			if (due === null) return;
+			this.due = due;
+		}
 		const dt = Math.min(0.1, (now - this.last) / 1000);
 		this.last = now;
 		this.move(dt);

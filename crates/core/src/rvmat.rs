@@ -37,6 +37,12 @@ pub struct Material {
 	pub pixel_shader: String,
 	/// `renderFlags[]`, for example `NoZWrite` (glass and decals: blended, not cut out).
 	pub render_flags: Vec<String>,
+	/// `ambient[]`, `diffuse[]`, `forcedDiffuse[]`, `emmisive[]`: the gain of the sky light and of the sun light, and more. The tree
+	/// shaders (TreeAdv) keep other values in them. 1, 1, 0, and 0 when not in the file.
+	pub ambient: [f64; 4],
+	pub diffuse: [f64; 4],
+	pub forced: [f64; 4],
+	pub emissive: [f64; 4],
 	pub stages: Vec<Stage>,
 }
 
@@ -57,6 +63,11 @@ pub struct Stage {
 pub fn read_material(b: &[u8]) -> Result<Material, String> {
 	let root = cfg::parse_bytes(b)?;
 	let v3 = |c: &cfg::Class, n: &str, d: [f64; 3]| c.nums(n).filter(|v| v.len() >= 3).map_or(d, |v| [v[0], v[1], v[2]]);
+	// Four values. A shorter list gets the default for the rest.
+	let v4 = |n: &str, d: f64| {
+		let v = root.nums(n).unwrap_or_default();
+		[0, 1, 2, 3].map(|i| v.get(i).copied().unwrap_or(d))
+	};
 	let mut stages = Vec::new();
 	for i in 0..32 {
 		let Some(st) = root.class(&format!("Stage{i}")) else {
@@ -93,6 +104,10 @@ pub fn read_material(b: &[u8]) -> Result<Material, String> {
 			Some(cfg::Value::Array(a)) => a.iter().filter_map(|v| if let cfg::Value::Str(s) = v { Some(s.clone()) } else { None }).collect(),
 			_ => Vec::new(),
 		},
+		ambient: v4("ambient", 1.0),
+		diffuse: v4("diffuse", 1.0),
+		forced: v4("forcedDiffuse", 0.0),
+		emissive: v4("emmisive", 0.0),
 		stages,
 	})
 }
@@ -194,6 +209,12 @@ mod tests {
 		assert_eq!(super::proc_color("a3\\data\\water_co.paa"), None);
 	}
 	use super::*;
+	#[test]
+	fn reads_the_light_values() {
+		let m = super::read_material(b"ambient[] = {0.4, 0.39, 0.38, 1};\ndiffuse[] = {0.5, 0.5, 0.5};\nPixelShaderID = \"Super\";").unwrap();
+		assert_eq!((m.ambient, m.diffuse), ([0.4, 0.39, 0.38, 1.0], [0.5, 0.5, 0.5, 1.0]));
+		assert_eq!((m.forced, m.emissive), ([0.0; 4], [0.0; 4]));
+	}
 	#[test]
 	fn reads_render_flags() {
 		let m = read_material(b"renderFlags[] = {\"NoZWrite\"};\nPixelShaderID = \"Super\";\nclass Stage1 { texture = \"a_ca.paa\"; };").unwrap();

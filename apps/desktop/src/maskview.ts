@@ -1,8 +1,9 @@
 // The paint tools of the mask and the satellite image. The image data stays in the Rust core. The paint target selects the image that
 // the tools change. The 3D view and the map from above (paint3d.ts) give the image points of the mouse.
 // Ctrl+click picks the mask layer or the color of the satellite image. Mask: Shift+paint erases. Satellite: Alt+click sets the clone source.
-import { maskEndStroke, maskFill, maskPaint, maskPolygon, maskRegion, maskUndo, satEndStroke, satPaint, satAdjust, satPick, satUndo, type MaskInfo, type SatAdjust, type Rect, type SatTool } from "./data";
+import { maskByRules, maskEndStroke, maskFill, maskPaint, maskPolygon, maskRefused, maskRegion, maskUndo, satEndStroke, satPaint, satPick, satUndo, type MaskInfo, type Rect, type SatTool } from "./data";
 import { setting } from "./settings";
+import { tileName } from "./tilegrid";
 import type { Say } from "./messages";
 
 export type MaskTool = "brush" | "erase" | "fill" | "polygon" | "lasso";
@@ -29,6 +30,8 @@ interface Stroke {
 	done: boolean;
 	// The stroke is closed in the core, and its undo step is made.
 	close: () => void;
+	// The limits of the stroke are necessary (a mask layer, not an erase).
+	limited?: boolean;
 }
 
 export class MaskView {
@@ -71,6 +74,8 @@ export class MaskView {
 	// called after it.
 	image = { mask: 0, sat: 0 };
 	onNewImage?: (target: Target) => void;
+	// Send the limits of the next paint step of a mask layer to the core: the paint rules, and the tiles with 6 layers (set by the App).
+	limits?: () => Promise<void>;
 	// After each mask change: paint the satellite image under it (sat_from_mask). Its undo step joins the mask step.
 	follow?: () => Promise<Rect | null>;
 	// Paint the satellite image from the mask (the App sets it with the ground textures and their size): inside the polygons (pixels of
@@ -150,11 +155,6 @@ export class MaskView {
 		this.onPainted?.("sat", r);
 	}
 
-	// Change the colors of the whole satellite image (one undo step of the satellite image).
-	adjustSat(a: SatAdjust): Promise<unknown> {
-		return this.action(() => satAdjust(a), "sat");
-	}
-
 	// Paint a band of one color on the satellite image along the points (pixels). `join`: the undo step joins the mask step before it
 	// (a shape action paints the mask first).
 	satBand(points: number[][], radius: number, hardness: number, rgb: number[], join: boolean): Promise<unknown> {
@@ -225,7 +225,16 @@ export class MaskView {
 		this.open++;
 		s.busy = true;
 		this.strokes = new Promise((r) => (s.close = () => (this.open--, r())));
-		before.then(() => {
+		before.then(async () => {
+			if (s.limited) {
+				try {
+					await this.limits?.();
+				} catch (e) {
+					// Without its limits, the stroke does not paint.
+					this.onError?.(String(e), "error");
+					s.send = async () => null;
+				}
+			}
 			s.busy = false;
 			this.flush(s);
 		});
@@ -237,13 +246,41 @@ export class MaskView {
 		return this.strokes.then(() => this.job(f, target, true, join)).finally(() => this.open--);
 	}
 
+	// A paint step with the limits of now, then the message about the tiles that did not take the layer.
+	private async limit(f: () => Promise<Rect | null>): Promise<Rect | null> {
+		await this.limits?.();
+		const r = await f();
+		await this.refused();
+		return r;
+	}
+
+	// Tell the user which tiles did not take the paint.
+	private async refused() {
+		if (!this.limits) return;
+		const t = await maskRefused();
+		if (t.length) this.onError?.(`${t.length === 1 ? "A game tile has" : `${t.length} game tiles have`} 6 layers, so the paint did not go into ${t.length === 1 ? "it" : "them"}: ${t.slice(0, 5).map(([tx, ty]) => tileName({ tx, ty })).join(", ")}${t.length > 5 ? ", ..." : ""}. Use a layer that the tile has, or replace a layer in the tile check (Export tab).`, "warning");
+	}
+
+	// Paint a layer where the paint rules agree, on all the mask (one undo step). `limits`: sends the limits.
+	paintByRules(color: number, limits: () => Promise<void>): Promise<unknown> {
+		return this.action(async () => {
+			await limits();
+			const r = await maskByRules(color);
+			await this.refused();
+			return r;
+		}, "mask");
+	}
+
 	// Send the waiting points of a stroke, or end the stroke when the mouse button is up and all points are sent.
 	private flush(s: Stroke) {
 		if (s.busy) return;
 		if (!s.pending.length) {
 			if (s.done) {
 				s.done = false;
-				this.job(s.end, s.target).then(() => {
+				this.job(async () => {
+					await s.end();
+					if (s.limited) await this.refused();
+				}, s.target).then(() => {
 					if (s.changed) {
 						if (s.target === "sat") this.onStep?.("sat");
 						else this.maskStep();
@@ -274,7 +311,7 @@ export class MaskView {
 		const base = { pending: [p], busy: false, done: false, close: () => {} };
 		if (this.target === "mask") {
 			const [color, seed] = [erase || this.tool === "erase" ? -1 : this.color, (Math.random() * 2 ** 32) >>> 0];
-			return { ...base, target: "mask", send: (pts) => maskPaint(pts, ...b, color, seed), end: maskEndStroke };
+			return { ...base, target: "mask", limited: color >= 0, send: (pts) => maskPaint(pts, ...b, color, seed), end: maskEndStroke };
 		}
 		const [tool, rgb, off] = [this.satTool, [...this.rgb], this.cloneOff ?? [0, 0]];
 		return { ...base, target: "sat", send: (pts) => satPaint(pts, ...b, tool, rgb, off), end: satEndStroke };
@@ -326,7 +363,7 @@ export class MaskView {
 			this.start(this.stroke);
 		} else if (this.tool === "fill") {
 			const color = this.color;
-			if (inside) this.action(() => maskFill(Math.floor(p[0]), Math.floor(p[1]), color), "mask");
+			if (inside) this.action(() => this.limit(() => maskFill(Math.floor(p[0]), Math.floor(p[1]), color)), "mask");
 		}
 	}
 
@@ -348,7 +385,8 @@ export class MaskView {
 	// Paint the selected layer inside a polygon (image pixels), or restore the imported mask there (polyErase).
 	paintPolygon(pts: number[][]) {
 		const color = this.polyErase ? -1 : this.color;
-		if (this.info && pts.length >= 3) this.action(() => maskPolygon(pts, color), "mask");
+		const f = () => maskPolygon(pts, color);
+		if (this.info && pts.length >= 3) this.action(() => (color < 0 ? f() : this.limit(f)), "mask");
 	}
 
 	// The polygon or the lasso tool of the mask, else null.

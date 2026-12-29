@@ -175,7 +175,7 @@ fn falloff(d: f64, hard: f64) -> f64 {
 }
 
 /// Value noise from -1 to 1 (lattice units).
-fn noise(seed: u32, x: f64, y: f64) -> f64 {
+pub(crate) fn noise(seed: u32, x: f64, y: f64) -> f64 {
 	let v = |i: i64, j: i64| crate::mask::rnd(i as u32, j as u32, seed);
 	let (i, j) = (x.floor(), y.floor());
 	let s = |t: f64| t * t * (3.0 - 2.0 * t);
@@ -207,6 +207,213 @@ fn convex_dist(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
 	}
 	let near = |pts: &[[f64; 2]], edges: &[[[f64; 2]; 2]]| pts.iter().flat_map(|p| edges.iter().map(move |e| crate::mask::seg_dist(*p, e[0], e[1]).0)).fold(f64::MAX, f64::min);
 	near(a, &eb).min(near(b, &ea))
+}
+
+/// Heights along a line: distance from the start, height.
+struct Profile(Vec<(f64, f64)>);
+
+impl Profile {
+	fn at(&self, s: f64) -> f64 {
+		let k = self.0.partition_point(|p| p.0 <= s).clamp(1, self.0.len() - 1);
+		let (p0, p1) = (self.0[k - 1], self.0[k]);
+		let t = if p1.0 > p0.0 { ((s - p0.0) / (p1.0 - p0.0)).clamp(0.0, 1.0) } else { 0.0 };
+		p0.1 + (p1.1 - p0.1) * t
+	}
+}
+
+/// A short part of a road line: its middle, its target height, and its length.
+struct Sample {
+	p: [f64; 2],
+	goal: f64,
+	len: f64,
+}
+
+/// The blend of roads that are near each other. A cell does not take the height of the nearest road point only: between two legs of
+/// a hairpin, the nearest point jumps from one leg to the other, and the ground gets a cliff there. A cell takes the mean of all road
+/// parts around it, and the weight falls with the distance from the edge of the roadbed (`flat`). So a roadbed keeps its own height,
+/// and the ground between two roadbeds goes smoothly from one to the other.
+struct Blend {
+	/// Half of the width with the full change, and the feather after it.
+	flat: f64,
+	feather: f64,
+	/// The length on the centre line across which the weight changes slowly. It must be longer than `step`.
+	soft: f64,
+	/// The longest road part.
+	step: f64,
+	/// Parts farther than this do not count.
+	range: f64,
+	/// The road parts, in squares with the size of the range.
+	bins: std::collections::HashMap<(i64, i64), Vec<Sample>>,
+}
+
+impl Blend {
+	fn new(flat: f64, feather: f64, cell: f64) -> Blend {
+		let soft = flat.max(cell) / 3.0;
+		Blend { flat, feather, soft, step: soft * 0.75, range: (flat + feather).max(cell) * 2.5, bins: Default::default() }
+	}
+	fn add(&mut self, samples: Vec<Sample>) {
+		for s in samples {
+			self.bins.entry(self.square(s.p)).or_default().push(s);
+		}
+	}
+	fn square(&self, p: [f64; 2]) -> (i64, i64) {
+		((p[0] / self.range).floor() as i64, (p[1] / self.range).floor() as i64)
+	}
+	/// The road parts that can count for the points of a square.
+	fn around(&self, (i, j): (i64, i64)) -> Vec<&Sample> {
+		(-1..=1).flat_map(|a| (-1..=1).map(move |b| (i + a, j + b))).filter_map(|q| self.bins.get(&q)).flatten().collect()
+	}
+	/// The largest distance from a line to a cell that can change. The middle of a round bend is the worst case: `at` sees it at 0.72
+	/// of its distance.
+	fn reach(&self) -> f64 {
+		(self.flat + self.feather) * 1.4
+	}
+	/// The target height and the part of the change (0 to 1) for a point at the distance `d` from the nearest line. None: no change.
+	fn at(&self, p: [f64; 2], d: f64, samples: &[&Sample]) -> Option<(f64, f64)> {
+		let (mut sum, mut goals, mut all) = (0.0, 0.0, 0.0);
+		for s in samples {
+			let d2 = (s.p[0] - p[0]).powi(2) + (s.p[1] - p[1]).powi(2);
+			let u = 1.0 - d2 / (self.range * self.range);
+			if u <= 0.0 {
+				continue;
+			}
+			// The weight goes to 0 at the range, so that no part starts to count suddenly.
+			let len = s.len * u * u;
+			let out = (d2.sqrt() - self.flat).max(0.0);
+			let q = out * out + (d2 + self.soft * self.soft) / 16.0;
+			let w = len / (q * q.sqrt());
+			sum += w;
+			goals += w * s.goal;
+			all += len / d2.max(1e-6).powi(3);
+		}
+		if sum <= 0.0 {
+			return None;
+		}
+		// For one straight line, this is the distance to the line (the integral of d^-6 along the line is 3 pi / 8 x d^-5). For more lines
+		// it is a smooth minimum, so the feathers of two lines meet without a ridge.
+		let near = (all / (3.0 * std::f64::consts::PI / 8.0)).powf(-0.2).min(d);
+		let k = if d <= self.flat {
+			1.0
+		} else if self.feather > 0.0 {
+			feather_weight((near - self.flat) / self.feather)
+		} else {
+			0.0
+		};
+		(k > 0.0).then_some((goals / sum, k))
+	}
+}
+
+/// The part of the change in a feather: 1 at its start (t = 0), 0 at its end (t = 1), with a smooth curve.
+fn feather_weight(t: f64) -> f64 {
+	let t = t.clamp(0.0, 1.0);
+	1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// The cells in a flat area and around it (column, row, and the distance from the area, 0 or less inside), without the NODATA cells.
+type Cells = Vec<(usize, usize, f64)>;
+
+/// A flat area (the ground under a building, or a polygon): its cells, and its level.
+struct Area {
+	cells: Cells,
+	level: f64,
+}
+
+/// One cell of the mask of all flat areas. See `Heights::flatten_areas`.
+struct Spot {
+	/// The area that the cell is in (its floor).
+	floor: Option<usize>,
+	/// An area that reaches this cell.
+	area: usize,
+	/// 1 - the mask: the product of 1 - weight of all areas (0: full change, 1: no change).
+	stay: f64,
+	/// The distance to the nearest area.
+	near: f64,
+	/// The cell is on a road: its height does not change.
+	road: bool,
+}
+
+/// A road that is on the map: its centre line (local meters) and its width.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Road {
+	pub line: Vec<[f64; 2]>,
+	pub width: f64,
+}
+
+/// How much the ground in a feather holds to the terrain. A higher value keeps more of the terrain, and the slopes are steeper.
+const HOLD: f64 = 10.0;
+/// How much a floor holds to its level, when the floors can move. A higher value moves less ground.
+const FLOOR_HOLD: f64 = 0.01;
+/// How stiff the ground in a margin is. A higher value makes it more flat.
+const MARGIN_STIFF: f64 = 10.0;
+
+/// The ground of a group of areas that touch each other, as a net of nodes. The nodes are the floors (one node for each, so a floor is
+/// always flat) and the cells around them. The solution has the smallest sum of (slope of a link) ^ 2 x its weight, plus (distance from
+/// the wanted height) ^ 2 x the hold of a node: the ground with the smallest slopes that still meets the terrain.
+#[derive(Default)]
+struct Net {
+	/// Start height, hold, and hold x wanted height of each node.
+	h: Vec<f64>,
+	hold: Vec<f64>,
+	pull: Vec<f64>,
+	/// Two nodes, and the weight of the link.
+	links: Vec<(usize, usize, f64)>,
+}
+
+impl Net {
+	/// Add a node with a start height `h` that holds to `want`.
+	fn node(&mut self, h: f64, want: f64, hold: f64) -> usize {
+		self.h.push(h);
+		self.hold.push(hold);
+		self.pull.push(hold * want);
+		self.h.len() - 1
+	}
+	/// Hold a node to a fixed height next to it (a cell that does not change).
+	fn fix(&mut self, node: usize, h: f64, weight: f64) {
+		self.hold[node] += weight;
+		self.pull[node] += weight * h;
+	}
+	/// Solve for the heights (conjugate gradient, to less than 1 mm for each step).
+	fn solve(mut self) -> Vec<f64> {
+		let mut diagonal = self.hold.clone();
+		for &(a, b, w) in &self.links {
+			diagonal[a] += w;
+			diagonal[b] += w;
+		}
+		let times = |v: &[f64]| {
+			let mut out: Vec<f64> = v.iter().zip(&diagonal).map(|(v, d)| v * d).collect();
+			for &(a, b, w) in &self.links {
+				out[a] -= w * v[b];
+				out[b] -= w * v[a];
+			}
+			out
+		};
+		let mut rest: Vec<f64> = times(&self.h).iter().zip(&self.pull).map(|(t, p)| p - t).collect();
+		let mut way: Vec<f64> = rest.iter().zip(&diagonal).map(|(r, d)| r / d).collect();
+		let mut size: f64 = rest.iter().zip(&way).map(|(r, w)| r * w).sum();
+		for _ in 0..2000 {
+			let t = times(&way);
+			let curve: f64 = way.iter().zip(&t).map(|(w, t)| w * t).sum();
+			if curve <= 0.0 {
+				break;
+			}
+			let step = size / curve;
+			let mut most = 0f64;
+			for i in 0..way.len() {
+				self.h[i] += step * way[i];
+				rest[i] -= step * t[i];
+				most = most.max((step * way[i]).abs());
+			}
+			if most < 5e-4 {
+				break;
+			}
+			let next: f64 = rest.iter().zip(&diagonal).map(|(r, d)| r * r / d).sum();
+			for i in 0..way.len() {
+				way[i] = rest[i] / diagonal[i] + next / size * way[i];
+			}
+			size = next;
+		}
+		self.h
+	}
 }
 
 pub struct Heights {
@@ -522,22 +729,187 @@ impl Heights {
 		self.end_step();
 		r
 	}
-	/// Flatten the cells inside a polygon (local meters) to a height (None: the mean of the cells inside). Outside the polygon,
-	/// the change falls smoothly to 0 across `feather` meters. This is one undo step.
-	pub fn flatten_polygon(&mut self, ring: &[[f64; 2]], target: Option<f64>, feather: f64) -> Option<Rect> {
-		self.end_step();
-		let r = self.flatten_step(ring, target, feather);
-		self.end_step();
-		r
+	/// Flatten the cells inside each polygon (local meters) to a height (None: the mean of the cells inside that polygon). Outside the
+	/// polygons, the change falls smoothly to 0 across `feather` meters. This is one undo step.
+	/// All polygons read the terrain from before the step, so their order does not count. See `flatten_areas`.
+	pub fn flatten_polygons(&mut self, rings: &[Vec<[f64; 2]>], target: Option<f64>, feather: f64) -> Option<Rect> {
+		let f = feather.max(0.0);
+		let mut areas: Vec<Area> = rings.iter().filter_map(|ring| self.polygon_cells(ring, f)).collect();
+		if let Some(t) = target {
+			areas.iter_mut().for_each(|a| a.level = t);
+		}
+		self.flatten_areas(&areas, 0.0, f, false, &[]).0
 	}
-	/// Flatten each polygon to the mean height inside it (building pads), as one undo step. See `flatten_polygon`.
-	pub fn flatten_polygons(&mut self, rings: &[Vec<[f64; 2]>], feather: f64) -> Option<Rect> {
-		self.end_step();
-		let r = rings.iter().filter_map(|ring| self.flatten_step(ring, None, feather)).fold(None, |a, b| Some(crate::tilestore::union(a, b)));
-		self.end_step();
-		r
+	/// Flatten the ground under new buildings (convex rings, local meters), as one undo step. A building that has no other building near
+	/// it gets about the mean height under it. Near buildings on a hill find their levels together, so that the ground between them is not
+	/// too steep. The ground on `roads` does not change. See `flatten_areas`.
+	pub fn flatten_buildings(&mut self, rings: &[Vec<[f64; 2]>], margin: f64, feather: f64, roads: &[Road]) -> Option<Rect> {
+		let (margin, f) = (margin.max(0.0), feather.max(0.0));
+		let areas: Vec<Area> = rings.iter().filter_map(|ring| self.polygon_cells(ring, margin + f)).collect();
+		self.flatten_areas(&areas, margin, f, true, roads).0
 	}
-	fn flatten_step(&mut self, ring: &[[f64; 2]], target: Option<f64>, feather: f64) -> Option<Rect> {
+	/// Make flat areas in the ground, as one undo step. The floor of each area is flat. Where floors overlap, the lowest level counts.
+	/// All areas together make a mask: 1 in the areas and up to `margin` meters from them, then it falls to 0 across `feather` meters.
+	/// Where feathers overlap, the mask is higher than each of them. The mask tells how much the ground can change. The heights come
+	/// from one solution for all areas that touch each other (`Net`), so the space between two floors gets an even slope.
+	/// `free`: the levels of the floors can move too. The result also has the new level of each area. The ground on `roads` does not change (a floor on a road counts more).
+	fn flatten_areas(&mut self, areas: &[Area], margin: f64, feather: f64, free: bool, roads: &[Road]) -> (Option<Rect>, Vec<f64>) {
+		self.end_step();
+		let mut spots: std::collections::HashMap<(usize, usize), Spot> = std::collections::HashMap::new();
+		// The groups of areas that touch each other: each area points to an area of its group, the first one to itself.
+		let mut group: Vec<usize> = (0..areas.len()).collect();
+		fn first(group: &mut [usize], mut a: usize) -> usize {
+			while group[a] != a {
+				group[a] = group[group[a]];
+				a = group[a];
+			}
+			a
+		}
+		for (i, a) in areas.iter().enumerate() {
+			for &(c, r, d) in a.cells.iter().filter(|q| q.2 <= 0.0 || q.2 < margin + feather) {
+				let s = spots.entry((c, r)).or_insert(Spot { floor: None, area: i, stay: 1.0, near: f64::MAX, road: false });
+				if d <= 0.0 && s.floor.is_none_or(|f| a.level < areas[f].level) {
+					s.floor = Some(i);
+				}
+				s.stay *= if d <= margin { 0.0 } else { 1.0 - feather_weight((d - margin) / feather) };
+				s.near = s.near.min(d.max(0.0));
+				let (x, y) = (first(&mut group, s.area), first(&mut group, i));
+				group[x.max(y)] = x.min(y);
+			}
+		}
+		// At the end of the feather, the mask is 0.
+		spots.retain(|_, s| s.stay < 0.999);
+		for road in roads {
+			// One cell more, so that all triangles under the road stay as they are.
+			let half = road.width.max(0.0) / 2.0 + self.cellsize;
+			for w in road.line.windows(2) {
+				let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+				// Short parts, so that the circle around each part has few cells that are far from the road.
+				let n = (len / (4.0 * half)).ceil().max(1.0) as usize;
+				let point = |i: usize| [0, 1].map(|k| w[0][k] + (w[1][k] - w[0][k]) * i as f64 / n as f64);
+				for i in 0..n {
+					let (a, z) = (point(i), point(i + 1));
+					for (c, r, x, y, _) in self.cells((a[0] + z[0]) / 2.0, (a[1] + z[1]) / 2.0, len / n as f64 / 2.0 + half + self.cellsize, 1.0) {
+						if crate::mask::seg_dist([x, y], a, z).0 <= half {
+							if let Some(s) = spots.get_mut(&(c, r)) {
+								s.road = s.floor.is_none();
+							}
+						}
+					}
+				}
+			}
+		}
+		for (&(c, r), s) in &spots {
+			for q in [(c + 1, r), (c, r + 1)] {
+				if let Some(t) = spots.get(&q) {
+					let (x, y) = (first(&mut group, s.area), first(&mut group, t.area));
+					group[x.max(y)] = x.min(y);
+				}
+			}
+		}
+		let mut jobs: std::collections::HashMap<usize, Vec<(usize, usize)>> = std::collections::HashMap::new();
+		for (&q, s) in &spots {
+			jobs.entry(first(&mut group, s.area)).or_default().push(q);
+		}
+		let mut jobs: Vec<_> = jobs.into_values().collect();
+		// The large groups first, so that the cores finish at about the same time.
+		jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.len()));
+		let done = crate::par_map(jobs.len(), |k| self.level_group(&jobs[k], &spots, areas, margin, feather, free));
+		let mut levels: Vec<f64> = areas.iter().map(|a| a.level).collect();
+		let mut own = vec![false; areas.len()];
+		let mut writes = Vec::new();
+		for (cells, floors) in done {
+			writes.extend(cells);
+			for (i, h) in floors {
+				levels[i] = h;
+				own[i] = true;
+			}
+		}
+		// An area that is fully in the floors of other areas (a chair in a house) moves with the floor that it is in.
+		for (i, a) in areas.iter().enumerate().filter(|(i, _)| !own[*i]) {
+			if let Some(f) = a.cells.iter().filter(|q| q.2 <= 0.0).find_map(|&(c, r, _)| spots.get(&(c, r))?.floor) {
+				levels[i] += levels[f] - areas[f].level;
+			}
+		}
+		let r = self.write(writes);
+		self.end_step();
+		(r, levels)
+	}
+	/// The new heights of the cells of one group, and the new levels of its floors. See `flatten_areas`.
+	fn level_group(&self, cells: &[(usize, usize)], spots: &std::collections::HashMap<(usize, usize), Spot>, areas: &[Area], margin: f64, feather: f64, free: bool) -> (Vec<(usize, usize, f32)>, Vec<(usize, f64)>) {
+		// A place in the net: a node, or a height that does not change.
+		#[derive(Clone, Copy)]
+		enum At {
+			Node(usize),
+			Fixed(f64),
+		}
+		let mut cells = cells.to_vec();
+		cells.sort_unstable_by_key(|q| (q.1, q.0));
+		let mut net = Net::default();
+		let mut floors: std::collections::HashMap<usize, At> = std::collections::HashMap::new();
+		let hold = HOLD / feather.max(self.cellsize).powi(2);
+		let places: std::collections::HashMap<(usize, usize), At> = cells
+			.iter()
+			.map(|&q| {
+				let s = &spots[&q];
+				let at = match s.floor {
+					Some(f) if free => *floors.entry(f).or_insert_with(|| At::Node(net.node(areas[f].level, areas[f].level, 0.0))),
+					Some(f) => *floors.entry(f).or_insert(At::Fixed(areas[f].level)),
+					None if s.road => At::Fixed(self.get(q.0, q.1) as f64),
+					None => {
+						let h = self.get(q.0, q.1) as f64;
+						// Never 0: a cell between NODATA cells can have no links.
+						At::Node(net.node(h, h, (hold * s.stay / (1.0 - s.stay)).max(1e-9)))
+					}
+				};
+				if let (Some(f), At::Node(n)) = (s.floor, at) {
+					net.fix(n, areas[f].level, FLOOR_HOLD);
+				}
+				(q, at)
+			})
+			.collect();
+		let place = |q: (usize, usize)| {
+			places.get(&q).copied().or_else(|| {
+				let h = self.get(q.0, q.1) as f64;
+				(h != self.nodata).then_some(At::Fixed(h))
+			})
+		};
+		let near = |q: (usize, usize)| spots.get(&q).map_or(f64::MAX, |s| s.near);
+		for &(c, r) in &cells {
+			let mut link = |q: (usize, usize)| {
+				let (a, Some(b)) = (places[&(c, r)], place(q)) else { return };
+				let stiff = if margin > 0.0 { MARGIN_STIFF * feather_weight((near((c, r)) + near(q)) / 2.0 / (margin * 1.5)) } else { 0.0 };
+				let w = (1.0 + stiff) / self.cellsize.powi(2);
+				match (a, b) {
+					(At::Node(a), At::Node(b)) if a != b => net.links.push((a, b, w)),
+					(At::Node(n), At::Fixed(h)) | (At::Fixed(h), At::Node(n)) => net.fix(n, h, w),
+					_ => {}
+				}
+			};
+			if c + 1 < self.ncols {
+				link((c + 1, r));
+			}
+			if r + 1 < self.nrows {
+				link((c, r + 1));
+			}
+			// The cells before this one that do not change (the others made their link).
+			if c > 0 && !places.contains_key(&(c - 1, r)) {
+				link((c - 1, r));
+			}
+			if r > 0 && !places.contains_key(&(c, r - 1)) {
+				link((c, r - 1));
+			}
+		}
+		let h = net.solve();
+		let height = |at: &At| match *at {
+			At::Node(n) => h[n],
+			At::Fixed(h) => h,
+		};
+		(cells.iter().map(|q| (q.0, q.1, height(&places[q]) as f32)).collect(), floors.iter().map(|(&i, at)| (i, height(at))).collect())
+	}
+	/// The cells in a polygon and in the feather `f` around it, and the mean height of the cells inside. None: no cell is inside.
+	fn polygon_cells(&self, ring: &[[f64; 2]], f: f64) -> Option<Area> {
+		let mut out = Vec::new();
 		if ring.len() < 3 {
 			return None;
 		}
@@ -555,10 +927,8 @@ impl Heights {
 		let (lo, hi) = ring
 			.iter()
 			.fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-		let f = feather.max(0.0);
 		let r = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / 2.0 + f) * std::f64::consts::SQRT_2 + self.cellsize;
 		let cells = self.cells((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, r, 1.0);
-		let mut weights = Vec::new();
 		let (mut sum, mut n) = (0.0, 0usize);
 		for (c, row, x, y, _) in cells {
 			let h = self.get(c, row) as f64;
@@ -568,61 +938,57 @@ impl Heights {
 			if inside([x, y]) {
 				sum += h;
 				n += 1;
-				weights.push((c, row, h, 1.0));
+				out.push((c, row, 0.0));
 			} else if f > 0.0 {
 				let d = edge([x, y]);
 				if d < f {
-					let t = d / f;
-					weights.push((c, row, h, 1.0 - t * t * (3.0 - 2.0 * t)));
+					out.push((c, row, d));
 				}
 			}
 		}
-		let t = target.unwrap_or(if n > 0 { sum / n as f64 } else { return None });
-		self.write(weights.into_iter().map(|(c, row, h, w)| (c, row, (h + (t - h) * w) as f32)).collect())
+		(n > 0).then(|| Area { cells: out, level: sum / n as f64 })
 	}
-	/// Put the ground at the level of each pad, as one undo step. All terrain triangles that touch the outline (or are not more than `grow`
-	/// meters from it) become flat, also when the cells are larger than the pad. Then the change falls smoothly to 0 across `feather`
-	/// meters. Where flat pads meet, the lowest level counts, so that no ground goes above the floor of an object.
-	pub fn pads(&mut self, pads: &[Pad], grow: f64, feather: f64) -> Option<Rect> {
-		self.end_step();
+	/// Put the ground at the level of each pad, as one undo step. All terrain triangles that touch the outline become flat, also when the
+	/// cells are larger than the pad. The ground is nearly flat up to `grow` meters from the outline where no other pad is near. Then the change
+	/// falls smoothly to 0 across `feather` meters. Where flat pads meet, the lowest level counts, so that no ground goes above the
+	/// floor of an object. Between near pads, the ground goes smoothly from one level to the other (see `flatten_areas`).
+	/// The ground on `roads` does not change.
+	/// `free`: the levels can move too, so that the slopes between near pads are as small as possible. Then only the cells in the outline
+	/// are flat (a pad without a cell in it uses the triangles). The result has the new level of each pad.
+	pub fn pads(&mut self, pads: &[Pad], grow: f64, feather: f64, free: bool, roads: &[Road]) -> (Option<Rect>, Vec<f64>) {
 		let (cs, grow, f) = (self.cellsize, grow.max(0.0), feather.max(0.0));
-		// For each point: the lowest flat level, the largest feather weight, the sum of the weights, and the sum of weight x level.
-		let mut points: std::collections::HashMap<(usize, usize), (Option<f64>, f64, f64, f64)> = std::collections::HashMap::new();
-		for p in pads.iter().filter(|p| p.ring.len() >= 3 && p.level.is_finite()) {
-			let reach = grow + f + cs;
+		let good: Vec<usize> = (0..pads.len()).filter(|&i| pads[i].ring.len() >= 3 && pads[i].level.is_finite()).collect();
+		let reach = grow + f + cs;
+		let area = |p: &Pad| {
+			if let Some(a) = free.then(|| self.polygon_cells(&p.ring, grow + f)).flatten() {
+				return Area { level: p.level, ..a };
+			}
 			let range = |k: usize, n: usize| {
 				let (lo, hi) = p.ring.iter().fold((f64::MAX, f64::MIN), |(lo, hi), q| (lo.min(q[k]), hi.max(q[k])));
 				(((lo - reach) / cs).ceil().max(0.0) as usize)..(((hi + reach) / cs).floor() + 1.0).clamp(0.0, n as f64) as usize
 			};
+			let mut cells = Cells::new();
 			for j in range(1, self.nrows) {
 				for c in range(0, self.ncols) {
 					let (x, y) = (c as f64 * cs, j as f64 * cs);
 					// The triangles at this point (see mesh_at for the diagonal).
 					let around = [[1.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, -1.0]].map(|o| [x + o[0] * cs, y + o[1] * cs]);
-					let far = convex_dist(&around, &p.ring) - grow;
-					let e = (far <= 0.0 || far < f).then(|| points.entry((c, self.nrows - 1 - j)).or_default());
-					match e {
-						Some(e) if far <= 0.0 => e.0 = Some(e.0.map_or(p.level, |l| l.min(p.level))),
-						Some(e) => {
-							let t = far / f;
-							let w = 1.0 - t * t * (3.0 - 2.0 * t);
-							*e = (e.0, e.1.max(w), e.2 + w, e.3 + w * p.level);
-						}
-						None => {}
+					let d = convex_dist(&around, &p.ring);
+					let r = self.nrows - 1 - j;
+					if (d <= 0.0 || d < grow + f) && self.get(c, r) as f64 != self.nodata {
+						cells.push((c, r, d));
 					}
 				}
 			}
+			Area { cells, level: p.level }
+		};
+		let areas = crate::par_map(good.len(), |k| area(&pads[good[k]]));
+		let (r, moved) = self.flatten_areas(&areas, grow, f, free, roads);
+		let mut levels: Vec<f64> = pads.iter().map(|p| p.level).collect();
+		for (i, l) in good.into_iter().zip(moved) {
+			levels[i] = l;
 		}
-		let writes = points
-			.into_iter()
-			.filter_map(|((c, r), (flat, w, sum, levels))| {
-				let h = self.get(c, r) as f64;
-				(h != self.nodata).then(|| (c, r, flat.unwrap_or_else(|| h + (levels / sum - h) * w) as f32))
-			})
-			.collect();
-		let r = self.write(writes);
-		self.end_step();
-		r
+		(r, levels)
 	}
 	/// Cut or fill the terrain along a line (local meters), for a road or a runway. The target height is the terrain on the centre
 	/// line, smoothed along the line with a mean over `smooth` meters. Full change inside `width` / 2, then a smooth fall across `feather`.
@@ -630,42 +996,121 @@ impl Heights {
 	/// `max_slope` limits the grade along the line (0.12 is 12 %; 0 or less: no limit). `max_tilt` is the cross slope that stays
 	/// (0: flat across the road; a cell keeps its height difference to the centre up to max_tilt x its distance from the centre).
 	pub fn road(&mut self, line: &[[f64; 2]], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64) -> Option<Rect> {
-		self.roads(&[line.to_vec()], width, feather, smooth, max_slope, max_tilt)
+		self.roads(&[line.to_vec()], width, feather, smooth, max_slope, max_tilt, &[])
 	}
-	/// `road` for more lines, as one undo step. The lines are done in order (a later line changes the cells of an earlier one).
-	pub fn roads(&mut self, lines: &[Vec<[f64; 2]>], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64) -> Option<Rect> {
+	/// `road` for more lines, as one undo step. The longest line comes first, and the others meet it at its height where they touch it
+	/// (see `profile`). Between two near lines, or two legs of one line (a hairpin), the ground goes smoothly from one road to the
+	/// other (see `Blend`).
+	/// `keep`: the outlines of buildings (local meters). The ground in them does not change. Between a roadbed and a building, the
+	/// change falls to 0 at the building.
+	#[allow(clippy::too_many_arguments)]
+	pub fn roads(&mut self, lines: &[Vec<[f64; 2]>], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: &[Vec<[f64; 2]>]) -> Option<Rect> {
 		self.end_step();
-		let mut dirty = None;
+		let mut blend = Blend::new(width.max(0.0) / 2.0, feather.max(0.0), self.cellsize);
+		// The distance from each cell to the nearest line. In a bend and between two lines, the change can go a little farther than
+		// the feather (`Blend::reach`).
+		let reach = blend.reach();
+		let mut near: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+		let length = |l: &[[f64; 2]]| l.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>();
+		let mut lines: Vec<_> = lines.iter().filter(|l| l.len() > 1).collect();
+		lines.sort_by(|a, b| length(b).total_cmp(&length(a)));
 		for line in lines {
-			if let Some(r) = self.road_step(line, width, feather, smooth, max_slope, max_tilt) {
-				dirty = Some(crate::tilestore::union(dirty, r));
+			let profile = self.profile(line, smooth, max_slope, &blend);
+			let mut at = 0.0;
+			let mut samples: Vec<Sample> = Vec::new();
+			for w in line.windows(2) {
+				let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+				let len = dx.hypot(dy);
+				let point = |t: f64| [w[0][0] + dx * t, w[0][1] + dy * t];
+				let n = (len / blend.step).ceil() as usize;
+				samples.extend((0..n).map(|i| {
+					let t = (i as f64 + 0.5) / n as f64;
+					Sample { p: point(t), goal: profile.at(at + len * t), len: len / n as f64 }
+				}));
+				at += len;
+				// Short parts, so that the circle around each part has few cells that are far from the line.
+				let n = (len / reach.max(self.cellsize)).ceil().max(1.0) as usize;
+				for i in 0..n {
+					let (a, z) = (point(i as f64 / n as f64), point((i + 1) as f64 / n as f64));
+					for (c, r, x, y, _) in self.cells((a[0] + z[0]) / 2.0, (a[1] + z[1]) / 2.0, len / n as f64 / 2.0 + reach + self.cellsize, 1.0) {
+						let d = crate::mask::seg_dist([x, y], a, z).0;
+						if d <= reach {
+							let e = near.entry((c, r)).or_insert(f64::MAX);
+							*e = e.min(d);
+						}
+					}
+				}
+			}
+			blend.add(samples);
+		}
+		// The distance to the nearest building, for the cells near it.
+		let mut walls: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+		for (c, r, d) in keep.iter().filter_map(|ring| self.polygon_cells(ring, reach)).flat_map(|a| a.cells) {
+			if near.contains_key(&(c, r)) {
+				let e = walls.entry((c, r)).or_insert(f64::MAX);
+				*e = e.min(d);
 			}
 		}
+		// The cells of each square of the blend.
+		let mut jobs: std::collections::HashMap<(i64, i64), Vec<(usize, usize, f64)>> = std::collections::HashMap::new();
+		let pos = |c: usize, r: usize| [c as f64 * self.cellsize, (self.nrows - 1 - r) as f64 * self.cellsize];
+		for ((c, r), d) in near {
+			jobs.entry(blend.square(pos(c, r))).or_default().push((c, r, d));
+		}
+		let jobs: Vec<_> = jobs.into_iter().collect();
+		let writes = crate::par_map(jobs.len(), |k| {
+			let (square, cells) = &jobs[k];
+			let around = blend.around(*square);
+			cells
+				.iter()
+				.filter_map(|&(c, r, d)| {
+					let h = self.get(c, r) as f64;
+					if h == self.nodata {
+						return None;
+					}
+					let (goal, k) = blend.at(pos(c, r), d, &around)?;
+					let lim = max_tilt.max(0.0) * d;
+					let goal = goal + (h - goal).clamp(-lim, lim);
+					// A cell that is nearer to a building than to the roadbed.
+					let k = match walls.get(&(c, r)) {
+						Some(&wall) if wall <= 0.0 => 0.0,
+						Some(&wall) => k * (1.0 - feather_weight(wall / (d - blend.flat).max(1e-9))),
+						None => k,
+					};
+					Some((c, r, (h + (goal - h) * k) as f32))
+				})
+				.collect::<Vec<_>>()
+		});
+		let dirty = self.write(writes.into_iter().flatten().collect());
 		self.end_step();
 		dirty
 	}
-	fn road_step(&mut self, line: &[[f64; 2]], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64) -> Option<Rect> {
-		if line.len() < 2 {
-			return None;
-		}
-		// Centre profile: one sample each cell along the line (distance from the start, height).
+	/// The target heights along a line. See `road`. `done` has the lines before this one: where the line is on their roadbed (a
+	/// junction), it has exactly their height.
+	fn profile(&self, line: &[[f64; 2]], smooth: f64, max_slope: f64, done: &Blend) -> Profile {
+		// One sample each cell along the line (distance from the start, height), and the height of the other road at a junction.
 		let mut prof: Vec<(f64, f64)> = Vec::new();
-		let mut at = vec![0.0];
+		let mut fixed: Vec<Option<f64>> = Vec::new();
+		let mut add = |s: f64, p: [f64; 2]| {
+			prof.push((s, self.at(p[0], p[1])));
+			let around = done.around(done.square(p));
+			let d = around.iter().map(|q| (q.p[0] - p[0]).hypot(q.p[1] - p[1])).fold(f64::MAX, f64::min);
+			fixed.push(if d <= done.flat { done.at(p, d, &around).map(|v| v.0) } else { None });
+		};
+		let mut s0 = 0.0;
 		for w in line.windows(2) {
 			let len = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
 			let n = (len / self.cellsize).ceil().max(1.0) as usize;
-			let s0 = *at.last().unwrap();
 			for i in 0..n {
 				let t = i as f64 / n as f64;
-				prof.push((s0 + len * t, self.at(w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t)));
+				add(s0 + len * t, [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t]);
 			}
-			at.push(s0 + len);
+			s0 += len;
 		}
-		let z = line[line.len() - 1];
-		prof.push((*at.last().unwrap(), self.at(z[0], z[1])));
+		add(s0, line[line.len() - 1]);
 		let half = smooth.max(0.0) / 2.0;
 		let (mut a, mut b, mut sum) = (0usize, 0usize, 0.0);
-		let smoothed: Vec<f64> = (0..prof.len())
+		let mut smoothed: Vec<f64> = (0..prof.len())
 			.map(|i| {
 				while b < prof.len() && prof[b].0 <= prof[i].0 + half {
 					sum += prof[b].1;
@@ -678,59 +1123,34 @@ impl Heights {
 				sum / (b - a) as f64
 			})
 			.collect();
-		// Grade limit: forward, then backward. After the backward pass each pair of samples keeps the limit.
-		let mut smoothed = smoothed;
+		// Junctions: move the line to the height of the other road. The move falls to 0 across a distance that adds a grade of 10 % or
+		// less, but not farther than the next junction.
+		let on: Vec<(usize, f64)> = fixed.iter().enumerate().filter_map(|(i, h)| h.map(|h| (i, h))).collect();
+		for (k, &(i, h)) in on.iter().enumerate() {
+			let by = h - smoothed[i];
+			let fade = (by.abs() / 0.1).max(smooth);
+			let mut spread = |range: &mut dyn Iterator<Item = usize>, end: f64| {
+				let fade = fade.min((end - prof[i].0).abs());
+				for j in range.take_while(|&j| (prof[j].0 - prof[i].0).abs() < fade) {
+					smoothed[j] += by * feather_weight((prof[j].0 - prof[i].0).abs() / fade);
+				}
+			};
+			spread(&mut (0..i).rev().take_while(|&j| fixed[j].is_none()), if k > 0 { prof[on[k - 1].0].0 } else { f64::MIN });
+			spread(&mut (i + 1..prof.len()).take_while(|&j| fixed[j].is_none()), on.get(k + 1).map_or(f64::MAX, |n| prof[n.0].0));
+			smoothed[i] = h;
+		}
+		// Grade limit: forward, then backward. After the backward pass each pair of samples keeps the limit. The junctions stay.
 		if max_slope > 0.0 {
-			for i in 1..prof.len() {
+			for i in (1..prof.len()).filter(|&i| fixed[i].is_none()) {
 				let g = max_slope * (prof[i].0 - prof[i - 1].0);
 				smoothed[i] = smoothed[i].clamp(smoothed[i - 1] - g, smoothed[i - 1] + g);
 			}
-			for i in (0..prof.len() - 1).rev() {
+			for i in (0..prof.len() - 1).rev().filter(|&i| fixed[i].is_none()) {
 				let g = max_slope * (prof[i + 1].0 - prof[i].0);
 				smoothed[i] = smoothed[i].clamp(smoothed[i + 1] - g, smoothed[i + 1] + g);
 			}
 		}
-		let target = |s: f64| {
-			let k = prof.partition_point(|p| p.0 <= s).clamp(1, prof.len() - 1);
-			let (p0, p1) = (prof[k - 1], prof[k]);
-			let t = if p1.0 > p0.0 { ((s - p0.0) / (p1.0 - p0.0)).clamp(0.0, 1.0) } else { 0.0 };
-			smoothed[k - 1] + (smoothed[k] - smoothed[k - 1]) * t
-		};
-		let (w2, f) = (width.max(0.0) / 2.0, feather.max(0.0));
-		// The nearest segment for each cell: distance and distance along the line.
-		let mut best: std::collections::HashMap<(usize, usize), (f64, f64)> = std::collections::HashMap::new();
-		for (i, w) in line.windows(2).enumerate() {
-			let len = at[i + 1] - at[i];
-			let mid = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
-			for (c, row, x, y, _) in self.cells(mid[0], mid[1], len / 2.0 + w2 + f + self.cellsize, 1.0) {
-				let (d, t) = crate::mask::seg_dist([x, y], w[0], w[1]);
-				if d < w2 + f || d <= w2 {
-					let e = best.entry((c, row)).or_insert((f64::MAX, 0.0));
-					if d < e.0 {
-						*e = (d, at[i] + len * t);
-					}
-				}
-			}
-		}
-		let writes = best
-			.into_iter()
-			.filter_map(|((c, row), (d, s))| {
-				let h = self.get(c, row) as f64;
-				if h == self.nodata {
-					return None;
-				}
-				let k = if d <= w2 {
-					1.0
-				} else {
-					let t = (d - w2) / f;
-					1.0 - t * t * (3.0 - 2.0 * t)
-				};
-				let lim = max_tilt.max(0.0) * d;
-				let goal = target(s) + (h - target(s)).clamp(-lim, lim);
-				Some((c, row, (h + (goal - h) * k) as f32))
-			})
-			.collect();
-		self.write(writes)
+		Profile(prof.iter().zip(smoothed).map(|(p, h)| (p.0, h)).collect())
 	}
 	/// Add `dh` meters to all heights (not to NODATA cells), for example to move the sea level. This is one undo step.
 	pub fn offset(&mut self, dh: f32) -> Option<Rect> {
@@ -911,7 +1331,7 @@ mod tests {
 		let mut h = Heights::from_asc(&Asc::from_south_rows(n, n, &data, 0.0, 0.0, 1.0));
 		let before = h.values();
 		let pad = |x: f64| vec![[x, 20.0], [x + 10.0, 20.0], [x + 10.0, 30.0], [x, 30.0]];
-		assert!(h.flatten_polygons(&[pad(10.0), pad(40.0)], 3.0).is_some());
+		assert!(h.flatten_polygons(&[pad(10.0), pad(40.0)], None, 3.0).is_some());
 		for x in [12.0, 42.0] {
 			let (a, b) = (h.at(x, 22.0), h.at(x + 6.0, 28.0));
 			assert!((a - b).abs() < 1e-3, "{a} {b}");
@@ -1102,7 +1522,7 @@ mod tests {
 		let data: Vec<f32> = (0..n * n).map(|i| (i % n) as f32 / 2.0).collect();
 		let mut h = Heights::from_asc(&Asc::from_south_rows(n, n, &data, 0.0, 0.0, 1.0));
 		let at = |h: &Heights, x: usize, y: usize| h.get(x, n - 1 - y);
-		let r = h.flatten_polygon(&[[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]], None, 10.0).unwrap();
+		let r = h.flatten_polygons(&[vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0], [20.0, 40.0]]], None, 10.0).unwrap();
 		// Inside (even-odd rule: the cells on the east and north edges are outside): the mean of x / 2 for x 20..39 is 14.75.
 		assert_eq!((at(&h, 30, 30), at(&h, 21, 39)), (14.75, 14.75));
 		assert!(at(&h, 45, 30) > 14.75 && at(&h, 45, 30) < 22.5);
@@ -1112,7 +1532,7 @@ mod tests {
 		assert_eq!(at(&h, 30, 30), 15.0);
 		h.redo();
 		let mut flat = Heights::from_asc(&Asc::from_south_rows(n, n, &data, 0.0, 0.0, 1.0));
-		flat.flatten_polygon(&[[20.0, 20.0], [40.0, 20.0], [40.0, 40.0]], Some(3.0), 0.0);
+		flat.flatten_polygons(&[vec![[20.0, 20.0], [40.0, 20.0], [40.0, 40.0]]], Some(3.0), 0.0);
 		assert_eq!((flat.get(35, n - 1 - 25), flat.get(25, n - 1 - 35)), (3.0, 12.5));
 		// A road across the slope (north to south at x = 50): the target is 25 m on the whole line. Width 6 m, feather 4 m.
 		let mut bump = data.clone();
@@ -1140,6 +1560,159 @@ mod tests {
 			let (a, b) = (grade.get(x - 1, n - 1 - 50), grade.get(x, n - 1 - 50));
 			assert!((b - a).abs() <= 0.1 + 1e-3, "x {x}: {a} {b}");
 		}
+	}
+	// The steepest grade between two neighbors.
+	fn steepest(h: &Heights) -> f64 {
+		let v = h.values();
+		let n = h.ncols;
+		let steps = (0..n * n).flat_map(|i| [(i % n + 1 < n).then_some(i + 1), (i + n < n * n).then_some(i + n)].into_iter().flatten().map(move |j| (i, j)));
+		steps.map(|(i, j)| (v[i] - v[j]).abs() as f64 / h.cellsize).fold(0.0, f64::max)
+	}
+	// A slope of 40 % to the north, 256 x 256 cells of 2 m.
+	fn hill() -> Heights {
+		let data: Vec<f32> = (0..256 * 256).map(|i| (i / 256) as f32 * 0.8).collect();
+		Heights::from_asc(&Asc::from_south_rows(256, 256, &data, 0.0, 0.0, 2.0))
+	}
+	#[test]
+	fn a_hairpin_has_no_cliff_between_its_legs() {
+		// Two legs along the slope, 40 m apart. The upper leg is 16 m higher at its start than the lower leg at its end.
+		let line: Vec<[f64; 2]> = [[100.0, 200.0], [300.0, 200.0]].into_iter().chain((1..16).map(|i| (i as f64 * std::f64::consts::PI / 16.0).sin_cos()).map(|(s, c)| [300.0 + 20.0 * s, 220.0 - 20.0 * c])).chain([[300.0, 240.0], [100.0, 240.0]]).collect();
+		let mut h = hill();
+		h.road(&line, 10.0, 40.0, 15.0, 0.3, 0.0);
+		// 16 m in the 30 m between the roadbeds is a mean grade of 53 %. The smooth curve has 2 x that in its middle.
+		assert!(steepest(&h) < 1.2, "{}", steepest(&h));
+		// The legs keep their own height, and they are flat across.
+		for (y, goal) in [(200.0, 80.0), (240.0, 96.0)] {
+			for d in [-4.0, 0.0, 4.0] {
+				assert!((h.at(200.0, y + d) - goal).abs() < 0.15, "{y} {d}: {}", h.at(200.0, y + d));
+			}
+		}
+		// Far from the road, no change.
+		assert_eq!((h.at(200.0, 154.0), h.at(200.0, 286.0)), (hill().at(200.0, 154.0), hill().at(200.0, 286.0)));
+		// The same for two lines, in both orders.
+		let legs = [vec![[100.0, 200.0], [300.0, 200.0]], vec![[100.0, 240.0], [290.0, 240.0]]];
+		let (mut a, mut b) = (hill(), hill());
+		a.roads(&legs, 10.0, 40.0, 15.0, 0.3, 0.0, &[]);
+		b.roads(&[legs[1].clone(), legs[0].clone()], 10.0, 40.0, 15.0, 0.3, 0.0, &[]);
+		assert_eq!(a.values(), b.values());
+		assert!(steepest(&a) < 1.2, "{}", steepest(&a));
+		for d in [-4.0, 0.0, 4.0] {
+			assert!((a.at(200.0, 200.0 + d) - 80.0).abs() < 0.15 && (a.at(200.0, 240.0 + d) - 96.0).abs() < 0.15);
+		}
+	}
+	#[test]
+	fn a_branch_meets_the_main_road() {
+		// The grade limit (20 %) moves the main road (up the slope of 40 %) far from the terrain. The branch starts on it.
+		let mut h = hill();
+		h.roads(&[vec![[200.0, 150.0], [400.0, 150.0]], vec![[200.0, 100.0], [200.0, 400.0]]], 8.0, 20.0, 15.0, 0.2, 0.0, &[]);
+		for i in 1..190 {
+			let (a, b) = (h.at(199.0 + i as f64, 150.0), h.at(200.0 + i as f64, 150.0));
+			assert!((a - b).abs() < 0.25, "{i}: {a} {b}");
+		}
+		// The end of the branch is on the terrain again.
+		assert!((h.at(390.0, 150.0) - 60.0).abs() < 0.1, "{}", h.at(390.0, 150.0));
+	}
+	#[test]
+	fn near_pads_and_polygons_have_no_step() {
+		let ring = |x: f64, y: f64, r: f64| vec![[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r]];
+		// Two pads on flat ground, 40 m apart (edge to edge), with 10 m between their levels. The feather of each pad goes over the other.
+		let new = || Heights::from_asc(&Asc::from_south_rows(128, 128, &[0.0; 128 * 128], 0.0, 0.0, 2.0));
+		let pad = |x: f64, level: f64| super::Pad { ring: ring(x, 128.0, 9.0), level };
+		let mut p = new();
+		p.pads(&[pad(100.0, 10.0), pad(158.0, 20.0)], 0.0, 60.0, false, &[]);
+		assert_eq!((p.at(108.0, 128.0), p.at(150.0, 128.0)), (10.0, 20.0));
+		// 10 m in 36 m, with a smooth curve: less than 2 x the mean grade.
+		for x in 109..150 {
+			let g = p.at(x as f64, 128.0) - p.at(x as f64 - 1.0, 128.0);
+			assert!((-0.01..0.6).contains(&g), "{x}: {g}");
+		}
+		// Polygons: each one gets its mean, in all orders. The second one does not change the first one.
+		let (mut a, mut b) = (hill(), hill());
+		let rings = [ring(200.0, 200.0, 11.0), ring(200.0, 250.0, 11.0)];
+		a.flatten_polygons(&rings, None, 40.0);
+		b.flatten_polygons(&[rings[1].clone(), rings[0].clone()], None, 40.0);
+		assert_eq!(a.values(), b.values());
+		assert_eq!((a.at(192.0, 192.0), a.at(192.0, 242.0)), (a.at(208.0, 208.0), a.at(208.0, 258.0)));
+		// 20 m in 28 m between the polygons.
+		assert!(steepest(&a) < 1.7, "{}", steepest(&a));
+	}
+	#[test]
+	fn a_village_on_a_hill_has_no_walls() {
+		// 5 rows of 5 houses (12 x 10 m) on a slope of 40 %, with 4 m between them. The margin of each house (4 m) goes up to the walls of
+		// the next house.
+		let house = |i: usize| {
+			let (x, y) = (200.0 + (i % 5) as f64 * 16.0, 200.0 + (i / 5) as f64 * 14.0);
+			vec![[x, y], [x + 12.0, y], [x + 12.0, y + 10.0], [x, y + 10.0]]
+		};
+		let mut rings: Vec<_> = (0..25).map(house).collect();
+		// A house with no other house near it.
+		rings.push(vec![[401.0, 201.0], [411.0, 201.0], [411.0, 211.0], [401.0, 211.0]]);
+		let mut h = hill();
+		h.flatten_buildings(&rings, 4.0, 30.0, &[]);
+		assert!(steepest(&h) < 1.3, "{}", steepest(&h));
+		for r in &rings {
+			let (a, b) = (h.at(r[0][0] + 2.0, r[0][1] + 2.0), h.at(r[2][0] - 2.0, r[2][1] - 2.0));
+			assert!((a - b).abs() < 1e-3, "{r:?}: {a} {b}");
+		}
+		// It keeps the mean height under it, and its margin is nearly flat (1.2 m of slope in the terrain).
+		assert!((h.at(406.0, 206.0) - 82.4).abs() < 0.01, "{}", h.at(406.0, 206.0));
+		assert!((h.at(406.0, 206.0) - h.at(406.0, 214.0)).abs() < 0.5, "{}", h.at(406.0, 214.0));
+	}
+	#[test]
+	fn free_pads_find_their_levels_together() {
+		// Two houses 4 m from each other with 8 m between their levels, a chair in the first house, a bad pad, and a house far away.
+		let ring = |x: f64, y: f64, w: f64| vec![[x, y], [x + w, y], [x + w, y + w], [x, y + w]];
+		let pad = |ring: Vec<[f64; 2]>, level: f64| super::Pad { ring, level };
+		let pads = [pad(ring(200.0, 200.0, 12.0), 82.0), pad(ring(200.0, 216.0, 12.0), 90.0), pad(ring(204.0, 204.0, 1.0), 82.5), pad(vec![], 7.0), pad(ring(400.0, 200.0, 12.0), 82.4)];
+		let mut fixed = hill();
+		let (_, same) = fixed.pads(&pads, 0.0, 30.0, false, &[]);
+		assert_eq!(same, [82.0, 90.0, 82.5, 7.0, 82.4]);
+		let mut h = hill();
+		let (r, l) = h.pads(&pads, 0.0, 30.0, true, &[]);
+		assert!(r.is_some());
+		// The houses move toward each other, the ground is at their new levels, and the slopes are smaller.
+		assert!(l[1] - l[0] < 7.0 && l[1] > l[0], "{l:?}");
+		assert!((h.at(206.0, 210.0) - l[0]).abs() < 1e-3 && (h.at(206.0, 222.0) - l[1]).abs() < 1e-3);
+		assert!(steepest(&h) < steepest(&fixed) * 0.8, "{} {}", steepest(&h), steepest(&fixed));
+		// The chair moves with its house, and the house with no other house near it stays.
+		assert!((l[2] - l[0] - 0.5).abs() < 1e-6 && l[3] == 7.0 && (l[4] - 82.4).abs() < 0.1, "{l:?}");
+		// One undo step.
+		h.undo();
+		assert_eq!(h.values(), hill().values());
+	}
+	#[test]
+	fn roads_and_houses_do_not_change_each_other() {
+		// A road along the hill, and houses at the two sides of it, 3 m from the road (6 m wide).
+		let line = vec![[100.0, 200.0], [300.0, 200.0]];
+		let rings: Vec<_> = (0..8).flat_map(|i| [[140.0 + i as f64 * 16.0, 206.0], [140.0 + i as f64 * 16.0, 182.0]]).map(|[x, y]| vec![[x, y], [x + 12.0, y], [x + 12.0, y + 12.0], [x, y + 12.0]]).collect();
+		let road = super::Road { line: line.clone(), width: 6.0 };
+		let floors = |h: &Heights| rings.iter().map(|r| [h.at(r[0][0] + 2.0, r[0][1] + 2.0), h.at(r[2][0] - 2.0, r[2][1] - 2.0)]).collect::<Vec<_>>();
+		let bed = |h: &Heights| (100..=300).flat_map(|x| [-3.0, 0.0, 3.0].map(|d| h.at(x as f64, 200.0 + d))).collect::<Vec<_>>();
+		// The road first: the houses do not change it.
+		let mut h = hill();
+		h.roads(&[line.clone()], 6.0, 10.0, 15.0, 0.3, 0.0, &[]);
+		let before = bed(&h);
+		h.flatten_buildings(&rings, 4.0, 30.0, &[road]);
+		assert_eq!(bed(&h), before);
+		assert!(floors(&h).iter().all(|f| (f[0] - f[1]).abs() < 1e-3));
+		// Then the road again with a large feather: the houses stay, and the ground far from the houses changes.
+		let old = floors(&h);
+		h.roads(&[vec![[100.0, 203.0], [300.0, 203.0]]], 6.0, 30.0, 15.0, 0.3, 0.0, &rings);
+		assert_eq!(floors(&h), old);
+		assert!((h.at(110.0, 206.0) - h.at(110.0, 200.0)).abs() < 0.1);
+	}
+	#[test]
+	fn near_houses_do_not_change_far_ground_or_nodata() {
+		// NODATA cells around a house: they stay, and all other heights are finite.
+		let mut h = hill();
+		let holes: Vec<_> = (0..256 * 256).map(|i| (i % 256, i / 256)).filter(|(c, r)| (95..115).contains(c) && (140..160).contains(r) && (c + r) % 2 == 0).map(|(c, r)| (c, r, -9999.0)).collect();
+		h.set_cells(holes.clone());
+		h.flatten_buildings(&[vec![[200.0, 200.0], [212.0, 200.0], [212.0, 210.0], [200.0, 210.0]]], 4.0, 30.0, &[]);
+		assert!(holes.iter().all(|&(c, r, v)| h.get(c, r) == v));
+		let (v, old) = (h.values(), hill().values());
+		assert!(v.iter().all(|v| *v == -9999.0 || (0.0..=204.0).contains(v)));
+		// 34 m from the house, the change ends.
+		assert!((0..256 * 256).filter(|i| i % 256 < 82 || i % 256 > 124).all(|i| v[i] == old[i]));
 	}
 	#[test]
 	fn blend_to_a_placed_reference() {
@@ -1175,7 +1748,7 @@ mod tests {
 		let slope: Vec<f32> = (0..32 * 32).map(|i| (i % 32) as f32).collect();
 		let new = || Heights::from_asc(&Asc::from_south_rows(32, 32, &slope, 0.0, 0.0, 10.0));
 		let mut h = new();
-		h.pads(&[pad(155.0, 155.0, 3.0, 20.0)], 0.0, 0.0).unwrap();
+		h.pads(&[pad(155.0, 155.0, 3.0, 20.0)], 0.0, 0.0, false, &[]).0.unwrap();
 		let v = h.values();
 		for i in 0..=60 {
 			for j in 0..=60 {
@@ -1187,17 +1760,22 @@ mod tests {
 		h.undo();
 		assert_eq!(h.values(), new().values());
 		// Grow makes the flat area larger. The feather falls to 0: a point after its end stays.
-		h.pads(&[pad(155.0, 155.0, 3.0, 20.0)], 10.0, 30.0).unwrap();
+		h.pads(&[pad(155.0, 155.0, 3.0, 20.0)], 10.0, 30.0, false, &[]).0.unwrap();
 		let at = |h: &Heights, c: usize| h.get(c, 31 - 15);
-		assert_eq!((at(&h, 14), at(&h, 17), at(&h, 24)), (20.0, 20.0, 24.0));
-		assert!(at(&h, 19) < 20.0 && at(&h, 19) > 19.0 && at(&h, 13) > 19.0);
+		assert_eq!((at(&h, 15), at(&h, 16), at(&h, 24)), (20.0, 20.0, 24.0));
+		assert!((at(&h, 14) - 20.0).abs() < 1.0 && (at(&h, 17) - 20.0).abs() < 1.0);
+		// In the feather, the ground goes from the pad down to the terrain (7 m lower on the west side).
+		for c in [13, 18, 19] {
+			let up = at(&h, c) - c as f32;
+			assert!(up > 0.0 && up < 7.0, "{c}: {up}");
+		}
 		// Two pads that meet: the lowest level counts, in both orders.
 		for order in [[10.0, 12.0], [12.0, 10.0]] {
 			let mut h = new();
-			h.pads(&[pad(155.0, 155.0, 3.0, order[0]), pad(163.0, 155.0, 3.0, order[1])], 0.0, 0.0).unwrap();
+			h.pads(&[pad(155.0, 155.0, 3.0, order[0]), pad(163.0, 155.0, 3.0, order[1])], 0.0, 0.0, false, &[]).0.unwrap();
 			assert_eq!(at(&h, 16), 10.0);
 		}
-		assert!(new().pads(&[], 0.0, 5.0).is_none());
+		assert!(new().pads(&[], 0.0, 5.0, false, &[]).0.is_none());
 	}
 	#[test]
 	fn resized_keeps_the_shape() {

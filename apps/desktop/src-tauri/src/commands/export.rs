@@ -6,7 +6,7 @@ use crate::*;
 pub(crate) struct GameExport {
 	#[serde(flatten)]
 	settings: game::Settings,
-	/// Pal2PacE.exe (or ImageToPAA.exe) of the Arma 3 Tools. When set, the tile PNG files are also converted to PAA (see paaconv.rs).
+	/// The converter: when set, the tile PNG files are also converted to PAA (see `to_paa`).
 	image_to_paa: Option<String>,
 	/// Convert all tile PNG files again, also the files with an up-to-date PAA.
 	#[serde(default)]
@@ -94,8 +94,8 @@ pub(crate) async fn game_export(
 			let t = terrain.lock().unwrap_or_else(PoisonError::into_inner);
 			game::export(&ex.settings, m.as_ref().ok_or("open a mask first")?, s.as_ref(), t.as_ref().ok_or("open a heightmap first")?, objects, &mut p)?
 		};
-		if let Some(exe) = ex.image_to_paa.filter(|e| !e.trim().is_empty()) {
-			let r = to_paa(Path::new(&exe), &ex.settings.layers_dir, ex.paa_force, &mut p).map_err(|e| format!("the WRP and the PNG tiles are written, but the PAA conversion stopped: {e}"))?;
+		if let Some(exe) = ex.image_to_paa {
+			let r = to_paa(&exe, &ex.settings.layers_dir, ex.paa_force, &mut p).map_err(|e| format!("the WRP and the PNG tiles are written, but the PAA conversion stopped: {e}"))?;
 			rep.lines.push(paa_line(&r));
 			if !r.failed.is_empty() {
 				return Err(format!("the WRP and the PNG tiles are written, but {} PAA files are missing:\n{}", r.failed.len(), r.failed.join("\n")));
@@ -115,10 +115,16 @@ pub(crate) async fn move_files(files: Vec<PathBuf>, to: PathBuf) -> Result<usize
 	tauri::async_runtime::spawn_blocking(move || game::move_files(&files, &to)).await.map_err(|e| e.to_string())?
 }
 
-/// Convert the tile PNG files of the layers folder to PAA (see paaconv.rs). `force`: also the files with an up-to-date PAA.
-pub(crate) fn to_paa(exe: &Path, dir: &Path, force: bool, progress: terrain_core::Progress) -> Result<paaconv::Report, String> {
+/// The path of the converter program. An empty text is the writer of the tool.
+fn converter(exe: &str) -> Option<&Path> {
+	(!exe.trim().is_empty()).then(|| Path::new(exe))
+}
+
+/// Convert the tile PNG files of the layers folder to PAA (see paaconv.rs). `exe`: Pal2PacE.exe or ImageToPAA.exe of the Arma 3 Tools, or an
+/// empty text for the writer of the tool. `force`: also the files with an up-to-date PAA.
+pub(crate) fn to_paa(exe: &str, dir: &Path, force: bool, progress: terrain_core::Progress) -> Result<paaconv::Report, String> {
 	let plan = paaconv::plan(dir, force)?;
-	paaconv::convert(exe, &plan, paaconv::workers(), progress)
+	paaconv::convert(converter(exe), &plan, paaconv::workers(), progress)
 }
 
 /// One line for the export report.
@@ -131,7 +137,7 @@ pub(crate) fn paa_line(r: &paaconv::Report) -> String {
 #[tauri::command]
 pub(crate) async fn layers_paa(app: tauri::AppHandle, exe: String, dir: String, force: bool) -> Result<paaconv::Report, String> {
 	let mut p = reporter(&app);
-	let r = tauri::async_runtime::spawn_blocking(move || to_paa(Path::new(&exe), Path::new(&dir), force, &mut p)).await.map_err(|e| e.to_string());
+	let r = tauri::async_runtime::spawn_blocking(move || to_paa(&exe, Path::new(&dir), force, &mut p)).await.map_err(|e| e.to_string());
 	job_done(&app);
 	r?
 }
@@ -141,7 +147,7 @@ pub(crate) async fn layers_paa(app: tauri::AppHandle, exe: String, dir: String, 
 pub(crate) async fn png_to_paa(exe: String, png: String) -> Result<(), String> {
 	tauri::async_runtime::spawn_blocking(move || {
 		let plan = paaconv::Plan { todo: vec![PathBuf::from(&png)], found: 1 };
-		let r = paaconv::convert(Path::new(&exe), &plan, 1, &mut |_: f64| true)?;
+		let r = paaconv::convert(converter(&exe), &plan, 1, &mut |_: f64| true)?;
 		match r.failed.into_iter().next() {
 			Some(e) => Err(e),
 			None => Ok(()),

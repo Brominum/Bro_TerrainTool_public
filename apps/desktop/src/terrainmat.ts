@@ -46,12 +46,18 @@ vTUv = vec2(tm.x / (float(uSize.x) * uCell), 1.0 - tm.y / (float(uSize.y) * uCel
 // WebView2 (ANGLE, D3D11) has 16 textures in a fragment shader. The terrain uses 7 more: the satellite drape, the full resolution window,
 // the mask palette, the mask indices, the mid detail, the shadow map, and the far shadows. So the layer textures are in 2 texture arrays (see
 // detailArrays), not one texture each: the count of layers has no limit (the layer ids go to 254).
-// Mid detail texture (midDetailTexture of the world): one tile is MID_TILE meters, it fades out between the MID_FADE distances.
-// shortcut: the tile size and the fade are guesses, not measured in the game. Make them settings if they look wrong.
+// Mid detail texture (midDetailTexture of the world): one tile is MID_TILE meters.
+// shortcut: the tile size is a guess, not measured in the game. Make it a setting if it looks wrong.
 const MID_TILE = 40;
-const MID_FADE = [1500, 2000];
-// Opacity of the mid detail (1 was too strong, 0.7 too weak for the user).
-const MID_OPACITY = 0.8;
+// The layer texture near the camera, as the terrain shader of the game (read from a captured frame). `sat`: the satellite color,
+// `co`: the layer color, `mean`: the mean color of the layer (its last mipmap), `lim`: terrainBlendMaxDarkenCoef and
+// terrainBlendMaxBrightenCoef of the world. With 1 and 0 the result is the layer color. With other values, a satellite color that is
+// darker than the layer makes the result darker, and a brighter one makes it brighter.
+export const LAYER_BLEND = /* glsl */ `
+vec3 layerBlend(vec3 sat, vec3 co, vec3 mean, vec2 lim) {
+	vec3 k = sat * clamp(1.0 / (sat + mean + 0.001), 1.0, 10.0);
+	return co * (co + (1.0 - co) * (max(k, vec3(lim.x)) + min(k, vec3(lim.y))));
+}`;
 const DETAIL_COMMON = /* glsl */ `
 uniform float uDetailOn;
 uniform sampler2D uIds;
@@ -69,7 +75,7 @@ uniform mediump sampler2DArray uL5;
 // Bit (id % 32) of uL5Bits[id / 32]: the layer is in the DXT5 array uL5, else in the DXT1 array uL1. uLayers: the count of layers.
 uniform uint uL5Bits[8];
 uniform int uLayers;
-varying vec2 vWorld;
+varying vec2 vWorld;${LAYER_BLEND}
 // The palette index of a mask texel.
 int maskIndex(ivec2 o) {
 	return int(texelFetch(uIds, clamp(o, ivec2(0), textureSize(uIds, 0) - 1), 0).r * 255.0 + 0.5);
@@ -87,18 +93,13 @@ vec3 layerMean(int id) {
 	vec3 p = vec3(0.5, 0.5, float(id));
 	return max(inL5(id) ? textureLod(uL5, p, 16.0).rgb : textureLod(uL1, p, 16.0).rgb, vec3(0.02));
 }`;
-// Mid detail (the off-map ground uses it too).
+// Mid detail (the off-map ground uses it too). As in the game: the satellite color x 2 x the raw texture value (no sRGB decode), at all
+// distances. A texture that is darker than 0.5 makes the ground darker: l_middle_mco.paa of Livonia has a mean of 0.34, so the ground of
+// each map that uses it has 0.68 of the satellite color. The layer textures near the camera do not get the mid detail.
 export const MID_COLOR = /* glsl */ `
-if (uDetailOn > 0.5 && uMidOn > 0.5) {
-	// Mid detail: an overlay on the satellite image. The texture divided by its mean color (the 1 x 1 mipmap) changes the variation only,
-	// not the mean brightness or color: a texture that is darker than 0.5 grey does not make the near ground darker.
-	// It fades in linearly while the ground detail fades out, and fades out far away.
-	float vd = length(vViewPosition);
-	float mf = clamp((vd - uDetailFade.x) / (uDetailFade.y - uDetailFade.x), 0.0, 1.0) * (1.0 - smoothstep(${MID_FADE[0].toFixed(1)}, ${MID_FADE[1].toFixed(1)}, vd)) * ${MID_OPACITY.toFixed(2)};
-	vec3 midMean = max(textureLod(uMid, vec2(0.5), 16.0).rgb, vec3(0.02));
-	base *= mix(vec3(1.0), texture(uMid, vWorld / ${MID_TILE.toFixed(1)}).rgb / midMean, mf);
-}`;
+if (uMidOn > 0.5) base *= 2.0 * sRGBTransferOETF(vec4(texture(uMid, vWorld / ${MID_TILE.toFixed(1)}).rgb, 1.0)).rgb;`;
 const DETAIL_COLOR = /* glsl */ `
+vec3 satColor = base;
 ${MID_COLOR}
 if (uDetailOn > 0.5) {
 	float fade = 1.0 - smoothstep(uDetailFade.x, uDetailFade.y, length(vViewPosition));
@@ -110,22 +111,25 @@ if (uDetailOn > 0.5) {
 		vec2 p = vTUv * ts - 0.5;
 		vec2 f = fract(p);
 		ivec2 i0 = ivec2(floor(p));
-		// uSatTint on, as Arma 3: the satellite image gives the color, the layer texture divided by its mean color gives the variation only.
-		// The variation is limited by terrainBlendMaxDarkenCoef and terrainBlendMaxBrightenCoef of the world (uBlend).
-		// uSatTint off: the layer texture colors (times the diffuse value of the layer RVMAT) replace the satellite color.
+		// uSatTint off, as Arma 3: the layer textures with the terrain blend of the world (layerBlend).
+		// uSatTint on, not as Arma 3: the satellite image gives the color, the layer texture divided by its mean color gives the variation
+		// only (limited by uBlend). It shows the satellite colors near the camera, for the satellite paint tools.
 		vec3 dc = vec3(0.0);
+		vec3 dm = vec3(0.0);
 		float ws = 0.0;
 		for (int k = 0; k < 4; k++) {
 			float w = ((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y);
 			int id = int(texelFetch(uPalette, ivec2(maskIndex(i0 + ivec2(k & 1, k >> 1)), 0), 0).a + 0.5);
 			vec3 c = layerColor(id, uv, gx, gy);
 			if (c.r >= 0.0) {
-				dc += w * (uSatTint > 0.5 ? c / layerMean(id) : c);
+				vec3 cm = layerMean(id);
+				dc += w * (uSatTint > 0.5 ? c / cm : c);
+				dm += w * cm;
 				ws += w;
 			}
 		}
 		if (ws > 0.0 && uSatTint > 0.5) base *= mix(vec3(1.0), clamp(dc / ws, vec3(1.0 - uBlend.x), vec3(1.0 + uBlend.y)), fade * ws);
-		else if (ws > 0.0) base = mix(base, dc / ws * uDiffuse, fade * ws);
+		else if (ws > 0.0) base = mix(base, layerBlend(satColor, dc / ws, dm / ws, uBlend) * uDiffuse, fade * ws);
 	}
 }`;
 // The ground detail textures of the layers as 2 texture arrays: an array has one format and one size, so the DXT1 layers go into one

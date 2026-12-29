@@ -62,7 +62,7 @@ export function toolStates(): Record<string, unknown> {
 }
 
 // The settings with a palette index of the mask: one index (-1 is none), and lists of indices. "satBlend" has one entry for each index.
-const LAYER_KEYS = new Set(["yardColor", "roadColor", "cliffColor", "screeColor"]);
+const LAYER_KEYS = new Set(["yardColor", "wornColor", "roadColor", "fieldColor", "cliffColor", "screeColor"]);
 const LAYER_LISTS = new Set(["colors", "fill.colors", "exclude"]);
 // The settings `v` (with the name `key`) after a change of the mask palette. `map`: the new index of each old index, null when the layer
 // is gone (see paletteMap in ground.ts).

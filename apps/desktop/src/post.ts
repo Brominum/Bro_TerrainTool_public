@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
-import { TONE, untone } from "./lighting";
+import { GAMMA, TONE, untone } from "./lighting";
 
 const f = (x: number) => x.toFixed(6);
 const { a, b, c, d, e, f: ff, w } = TONE;
@@ -14,7 +14,13 @@ const hable = (x: string) => `((${x} * (${f(a)} * ${x} + ${f(c * b)}) + ${f(d * 
 const white = (w * (a * w + c * b) + d * e) / (w * (a * w + b) + d * ff) - e / ff;
 THREE.ShaderChunk.tonemapping_pars_fragment = THREE.ShaderChunk.tonemapping_pars_fragment.replace(
 	"vec3 CustomToneMapping( vec3 color ) { return color; }",
-	`vec3 CustomToneMapping( vec3 color ) { vec3 x = max(color * toneMappingExposure, vec3(0.0)); return min(${hable("x")} / ${f(white)}, vec3(1.0)); }`,
+	// The game writes curve ^ (1 / GAMMA) to the screen. three.js encodes the result as sRGB after this, so the function gives the value
+	// that the sRGB curve changes into curve ^ (1 / GAMMA).
+	`vec3 CustomToneMapping( vec3 color ) {
+	vec3 x = max(color * toneMappingExposure, vec3(0.0));
+	vec3 y = pow(clamp(${hable("x")} / ${f(white)}, vec3(0.0), vec3(1.0)), vec3(${f(1 / GAMMA)}));
+	return mix(pow((y + 0.055) / 1.055, vec3(2.4)), y / 12.92, vec3(lessThanEqual(y, vec3(0.04045))));
+}`,
 );
 
 export interface PostSettings {

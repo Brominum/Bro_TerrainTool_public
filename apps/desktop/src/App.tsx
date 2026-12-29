@@ -6,7 +6,7 @@ import * as THREE from "three";
 import { ask, open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { listen } from "@tauri-apps/api/event";
-import { setGltf, checkGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, layerDetail, dirExists, maskByHeight, maskOutline, maskPolygons, satFromMask, satPaintMask, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, satExport, satOpen, satResize, heightResize, maskResize, satRegion, satTexture, type MaskInfo, type Mission, type Project, type Terrain } from "./data";
+import { setGltf, checkGltf, setWorkRoot, setUndoLimits, cancelJob, demoTerrain, layersGameFolder, ipcFast, pathsExist, layerDetail, dirExists, maskLimits, maskOutline, maskPolygons, satFromMask, satPaintMask, maskRegion, loadDds, parseAsc, parseDds, parseMesh, parseObjects, parsePicture, satExport, satOpen, satResize, heightResize, maskResize, satRegion, satTexture, type MaskInfo, type Mission, type Project, type Terrain } from "./data";
 import { HeightBrush, type TerrainTool } from "./heightbrush";
 import { Editor } from "./editor";
 import { ObjectStore, storeFromWrp } from "./store";
@@ -32,10 +32,11 @@ import { FenceTool } from "./fencetool";
 import { RoadDecalTool } from "./roaddecaltool";
 import { PathTool } from "./pathtool";
 import { PathPanel } from "./PathPanel";
+import { coreRules, limitLines, NO_RULES, rulesActive, ruleShapes, shapesKey } from "./paintrules";
 import { MapCheck } from "./MapCheck";
 import { ScatterBrush } from "./scatter";
 import { ShapesPanel, shapeFiles } from "./ShapesPanel";
-import { GameExport, defaultSettings, type ExportResult, type GameSettings, type TileView } from "./GameExport";
+import { GameExport, defaultSettings, exportTiles, paaConverter, type ExportResult, type GameSettings, type TileView } from "./GameExport";
 import { MapFilesPanel, pictureSources } from "./MapFilesPanel";
 import { checkMapFiles, dirOf, folderChains, gltfFolderOf, joinPath, modFolders, resolveMapFiles, samePath, type MapFiles } from "./mapfiles";
 import type { FillSettings } from "./data";
@@ -54,7 +55,7 @@ import { ExportFiles } from "./ExportFiles";
 import { ObjectTools } from "./ObjectTools";
 import type { Level, Say } from "./messages";
 import { ShapesRibbon } from "./ShapesTab";
-import { MaskBrowser, NO_ADJUST, PaintPanel, PaintRibbon, type MvChange } from "./PaintTab";
+import { MaskBrowser, PaintPanel, PaintRibbon, type MvChange } from "./PaintTab";
 import { EraseArea } from "./area";
 import { ViewportGroups } from "./ViewportPanel";
 import { useMapImports } from "./mapimports";
@@ -75,8 +76,9 @@ import { OutsideTool } from "./outsidetool";
 import { parse as parseCfg } from "./cfgtext";
 import { worldLight } from "./lighting";
 import { airportRings, runwayLine, type AirportDims } from "./airport";
-import { keepFields, remapLayers, remapToolLayers } from "./toolstate";
+import { keepFields, remapLayers, remapToolLayers, useToolState } from "./toolstate";
 import { blendShown } from "./MaskBlendPanel";
+import { colorsShown } from "./SatColorsPanel";
 import { actionFor, is, keyText, loadLayout, tip, useKeys } from "./keys";
 import { KeySheet, SettingsPage } from "./SettingsTab";
 import { setting, useSettings } from "./settings";
@@ -472,8 +474,8 @@ export function App() {
 		tileGrid.current = new TileGrid(v);
 		// A change of the mask or the satellite image: load the changed part of the 3D drape again.
 		mv.onPainted = (target, r) => {
-			// The preview of the satellite blend follows the mask.
-			if (target === "mask" && blendShown()) mv.satRefresh(mv.toSat(r));
+			// The previews of the satellite blend and of the layer colors follow the mask.
+			if (target === "mask" && (blendShown() || colorsShown())) mv.satRefresh(mv.toSat(r));
 			const z = target === "sat" ? mv.sat : mv.info;
 			if (!z) return;
 			const l = levelFor(z, target === "sat" ? SAT_MAX : MASK_3D_MAX);
@@ -528,7 +530,12 @@ export function App() {
 		keepFields("terrain", hb, ["radius", "strengths", "hardness", "flatten", "noiseSize", "follow", "blend"]);
 		keepFields("scatter", sb, ["radius"]);
 		keepFields("fence", ft, ["mode", "snap", "upright", "model"]);
-		keepFields("settlement", stl, ["settings"]);
+		// A new name: the settings from before the styles have other meanings.
+		// The settings of the settlement, also while the tool makes buildings in footprints.
+		keepFields("settle", {
+			get settings() { return stl.foot ? stl.other.settings : stl.settings; },
+			set settings(v) { (stl.foot ? stl.other : stl).settings = { ...v, source: "roads" }; },
+		}, ["settings"]);
 		keepFields("cliff", cl, ["settings"]);
 		keepFields("ridge", rg, ["settings"]);
 		keepFields("roadDecals", rd, ["settings"]);
@@ -663,7 +670,9 @@ export function App() {
 	const onPalette = (map: (number | null)[]) => {
 		remapToolLayers(map);
 		const stl = settle.current!;
-		stl.other.settings = remapLayers(stl.other.settings, map);
+		const foot = stl.foot ? stl : stl.other;
+		foot.settings = remapLayers(foot.settings, map);
+		if (stl.result) stl.result.from = remapLayers(stl.result.from, map);
 		for (const f of editor.current!.store.fills) Object.assign(f, remapLayers({ settings: f.settings, settle: f.settle }, map));
 	};
 	const { maskSrc, cfgInfo, remap, setRemap, remapRev, cleanOpen, setCleanOpen, newCfgOpen, setNewCfgOpen, layerRemapOpen, setLayerRemapOpen, useMask, triedCfg, triedRoads, reloadCfg, openMaskImage, applyRemap, applyGroup, applyLayerRemap, newCfgSaved, cfgSaved, applyClean, exportMask } = useMaskFlow({ busy, setBusy, say, fail, opened, maskView, shapeEd, configDoc, tbProject, cfgPath, mask, setMask, mapRes, mapExists, mapReady, mapRoadsLib, setCfgRev, onPalette });
@@ -811,32 +820,38 @@ export function App() {
 			setBusy("");
 		}
 	};
-	// Color change of the whole satellite image: hue in degrees, the others in percent (-100 to 100).
-	const [adj, setAdj] = useState(NO_ADJUST);
-	// Paint tab: the height and the side of "Paint by height".
-	const [byHeight, setByHeight] = useState({ h: 0, above: false });
+	// Paint tab: the paint rules, and the limit of 6 layers in a game tile. The core gets them before each paint step.
+	const [rules] = useToolState("paint.rules", NO_RULES);
+	const [sixLayers] = useToolState("paint.sixLayers", true);
+	// The lines that the core has (see shapesKey).
+	const sentLines = useRef("");
+	const sendLimits = async (withRules: boolean) => {
+		const [se, layers, px] = [shapeEd.current!, cfgPath.current, sat?.width ?? mask?.width];
+		const on = withRules && rulesActive(rules);
+		const list = on ? ruleShapes(rules, se.shapes, se.roadLines()) : [];
+		if (on && !list.length && (rules.lines[0] !== null || rules.lines[1] !== null)) throw `Paint rules: there are no lines for the distance (${rules.lineLayer || "Roads"}).`;
+		const key = shapesKey(list, se.roads);
+		const lines = on && key !== sentLines.current ? limitLines(list, se.roads) : null;
+		const tiles = sixLayers && layers && px && terrain ? exportTiles(game ?? defaultSettings(tbProject.current), px, terrain.ncols * terrain.cell) : null;
+		await maskLimits(on ? coreRules(rules) : null, lines, tiles && { ...tiles, layersCfg: layers! });
+		if (lines) sentLines.current = key;
+	};
+	if (maskView.current) maskView.current.limits = () => sendLimits(rules.tools);
 	// Paint tab: each mask change also paints the satellite image with the ground texture of the layer, scaled to `size` meters.
-	const [satFollow, setSatFollow] = useState({ on: false, size: 256 });
+	// ragged: the layer borders of the actions that paint the satellite image from the mask, in meters.
+	const [satFollow, setSatFollow] = useState({ on: false, size: 256, ragged: 2 });
 	useEffect(() => {
 		const mv = maskView.current;
 		if (!mv) return;
 		const z = mv.sat;
 		const repeat = z && terrain ? (satFollow.size * z.width) / (terrain.ncols * terrain.cell) : 0;
 		mv.follow = satFollow.on && repeat ? () => satFromMask(paletteCo.current ?? [], repeat) : undefined;
-		mv.fromMask = repeat ? (rings) => satPaintMask(paletteCo.current ?? [], repeat, rings) : undefined;
+		mv.fromMask = repeat ? (rings) => satPaintMask(paletteCo.current ?? [], repeat, (satFollow.ragged * repeat) / satFollow.size, rings) : undefined;
 	}, [satFollow, sat, terrain]);
 	// Objects tab: the map check shows in the property panel.
 	// The page of the property panel of the Objects tab: the map check, the object export, or the selected objects.
 	const [objPage, setObjPage] = useState<ObjectPage>(null);
 	const [exportPage, setExportPage] = useState<"game" | "files">("game");
-	const applyAdjust = async () => {
-		setBusy("Changing the satellite image");
-		try {
-			await maskView.current!.adjustSat({ hue: adj.hue, saturation: adj.saturation / 100, lightness: adj.lightness / 100, brightness: adj.brightness / 100, contrast: adj.contrast / 100 });
-		} finally {
-			setBusy("");
-		}
-	};
 	const loadTexture = async (path: string, size: number) => {
 		try {
 			const [w, h] = await satTexture(path, size);
@@ -1268,13 +1283,10 @@ export function App() {
 		},
 		changed: (r) => maskView.current!.maskChanged(r),
 	};
-	const paintByHeight = async () => {
+	const paintByRules = async () => {
 		setBusy("Painting the mask");
 		try {
-			const r = await maskByHeight(byHeight.h, byHeight.above, mv!.color);
-			if (r) mv!.maskChanged(r);
-		} catch (e) {
-			fail(e);
+			await mv!.paintByRules(mv!.color, () => sendLimits(true));
 		} finally {
 			setBusy("");
 		}
@@ -1432,7 +1444,7 @@ export function App() {
 						<ModelPanel enabled={inTauri} onKeys={(k, mods, paths) => {
 							setClutterModels(paths.filter((p) => /\\clutter\\(.*\\)?c_[^\\]*\.p3d$/i.test(p)));
 							resetStudio();
-							if (settle.current) settle.current.fenceNames = k.filter((n) => /fence/i.test(n));
+							settle.current?.setModels(k);
 							cliff.current?.setModels(k, mods);
 							ridge.current?.setModels(k, mods);
 							findClass.current = classFinder(classModels([mods, vanilla as Catalog]), k);
@@ -1454,6 +1466,8 @@ export function App() {
 						if (stage !== "objects") goStage("objects");
 						if (!stl?.enabled) toolOn(stl);
 						stl?.edit(k);
+						// The panel of buildings in footprints is in the Shapes tab.
+						if (stl?.foot) goStage("shapes");
 					}} />}</div>
 					<div className="panel layers page" style={{ display: stage === "shapes" && shapeBrowse === "shapes" ? "flex" : "none" }}>{ed && se && hb && mv && <ShapesPanel part="list" se={se} ed={ed} hb={hb} mv={mv} mask={mask} terrain={terrain} shown={shown} recipe={recipe} onError={say} onBusy={setBusy} />}</div>
 					{stage === "map" && <div className="panel layers page"><RasterPanel terrain={terrain} heightSrc={heightSrc} sat={sat} satSrc={satSrc} mask={mask} maskSrc={maskSrc} layersCfg={cfgPath.current ?? undefined} ground={ground} setGround={setGround} busy={busy} resize={resizeRaster} resizeHeights={resizeHeights} /></div>}
@@ -1490,9 +1504,9 @@ export function App() {
 					{stage === "terrain" && <div className="panel layers">
 						{hb && <BrushPanel hb={hb} redraw={redraw} loadStamp={loadStamp} loadReference={loadReference} />}
 					</div>}
-					{stage === "imagery" && <div className="panel layers">{mv && <PaintPanel mv={mv} setMv={setMv} mask={mask} sat={sat} terrain={terrain} busy={busy} adj={adj} setAdj={setAdj} applyAdjust={applyAdjust} texture={texture} openTexture={openTexture} loadTexture={loadTexture} satFollow={satFollow} setSatFollow={setSatFollow} hasTextures={!!paletteCo.current?.some(Boolean)} byHeight={byHeight} setByHeight={setByHeight} paintByHeight={paintByHeight} satFromMaskAll={satFromMaskAll} textures={paletteCo.current ?? []} onError={say} />}</div>}
+					{stage === "imagery" && <div className="panel layers">{mv && <PaintPanel mv={mv} setMv={setMv} mask={mask} sat={sat} terrain={terrain} busy={busy} texture={texture} openTexture={openTexture} loadTexture={loadTexture} satFollow={satFollow} setSatFollow={setSatFollow} hasTextures={!!paletteCo.current?.some(Boolean)} lineLayers={[...new Set(se?.shapes.filter((x) => !x.deleted && x.kind !== "point").map((x) => x.group) ?? [])]} paintByRules={paintByRules} satFromMaskAll={satFromMaskAll} textures={paletteCo.current ?? []} onError={say} />}</div>}
 					<div className="panel layers" style={{ display: stage === "shapes" ? "flex" : "none" }}>{stage === "shapes" && pathTool.current?.enabled ? <PathPanel pt={pathTool.current} mask={mask} redraw={redraw} onError={say} /> : stage === "shapes" && stl?.enabled && stl.foot ? <SettlementPanel st={stl} mask={mask} picked={picked} shown={shown} redraw={redraw} onError={say} /> : ed && se && hb && mv && <ShapesPanel part="props" se={se} ed={ed} hb={hb} mv={mv} mask={mask} terrain={terrain} shown={shown} recipe={recipe} onError={say} onBusy={setBusy} />}</div>
-					{stage === "config" && configDoc.current && configView.current && viewer.current && <div className="panel layers"><ConfigProps doc={configDoc.current} cv={configView.current} viewer={viewer.current} layers={layerFiles} terrain={terrain} shown={shown} mask={mask} ground={{ ...groundMat, meters: layerSize / groundMat.repeat }} clutterModels={clutterModels} hasSat={!!sat} paint={paintAirport} outside={outside.current!} satout={mapRes.files.satout} paaExe={(game ?? defaultSettings(tbProject.current)).imageToPaa} redraw={redraw} /></div>}
+					{stage === "config" && configDoc.current && configView.current && viewer.current && <div className="panel layers"><ConfigProps doc={configDoc.current} cv={configView.current} viewer={viewer.current} layers={layerFiles} terrain={terrain} shown={shown} mask={mask} ground={{ ...groundMat, meters: layerSize / groundMat.repeat }} clutterModels={clutterModels} hasSat={!!sat} paint={paintAirport} outside={outside.current!} satout={mapRes.files.satout} paaExe={paaConverter(game ?? defaultSettings(tbProject.current))} redraw={redraw} /></div>}
 					{stage === "objects" && !fillShown && <div className="panel layers">
 						{stl?.enabled && !stl.foot && <SettlementPanel st={stl} mask={mask} picked={picked} shown={shown} redraw={redraw} onError={say} />}
 						{cl?.enabled && <CliffPanel ct={cl} mask={mask} hasSat={!!sat} redraw={redraw} onError={say} />}
@@ -1501,7 +1515,7 @@ export function App() {
 						{rd?.enabled && <RoadDecalPanel rd={rd} redraw={redraw} />}
 						{toolProps ? null
 							: objPage === "delete" ? ed && <DeletePanel ed={ed} se={se} erase={erase} toolOn={(x) => (toolOn(x), canvas.current!.focus())} busy={busy} onMessage={say} />
-							: objPage === "imprint" ? ed && mv && <ImprintPanel ed={ed} mv={mv} hb={heights.current} mask={mask} terrain={terrain} redraw={redraw} onError={say} onBusy={setBusy} />
+							: objPage === "imprint" ? ed && mv && <ImprintPanel ed={ed} se={shapeEd.current} mv={mv} hb={heights.current} mask={mask} terrain={terrain} redraw={redraw} onError={say} onBusy={setBusy} />
 							: objPage === "replace" ? replace.current && <ReplacePanel rt={replace.current} picked={picked} shown={shown} redraw={redraw} onError={say} />
 							: objPage === "check" ? ed && viewer.current && <MapCheck ed={ed} viewer={viewer.current} shapes={shapeEd.current} terrain={terrain} onError={say} onBusy={setBusy} />
 							: objPage === "composition" ? composition.current && <CompositionPanel ct={composition.current} redraw={redraw} onMessage={say} />

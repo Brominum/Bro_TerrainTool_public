@@ -6,7 +6,7 @@ import { keyText } from "./keys";
 import { useState } from "react";
 import { useToolState } from "./toolstate";
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import { heightFlattenPolygon, heightRoad, maskBand, maskPolygon, shpRead, shpWrite, textureMean, type MaskInfo, type ShpKind, type ShpShape, type Terrain } from "./data";
+import { heightFlattenPolygons, heightRoad, maskBand, maskPolygon, shpRead, shpWrite, textureMean, type MaskInfo, type ShpKind, type ShpShape, type Terrain } from "./data";
 import type { Editor } from "./editor";
 import { missedText, runFill, type Recipe } from "./FillPanel";
 import type { HeightBrush } from "./heightbrush";
@@ -45,9 +45,10 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 	const [sort, setSort] = useState<"list" | "name" | "points">("list");
 	const offMap = se.offMap;
 	const setOffMap = (m: typeof offMap) => ((se.offMap = m), redraw());
-	// Road terrain: range from the centre (half the flat width), feather, smooth along, the grade limit and the cross slope (percent).
+	// Road terrain: range from the centre (half the flat width), feather, smooth along, the grade limit and the cross slope (percent),
+	// and `keepBuildings`: the ground under the buildings does not change.
 	// Paint along a line: also the satellite image (`sat`), with the mean color of the road texture (`satRoad`) or with `satColor`.
-	const [act, setAct] = useToolState("shapes.actions", { range: 5, feather: 6, smooth: 15, slope: 30, tilt: 5, flatten: "", maskWidth: 6, maskFeather: 2, sat: false, satRoad: true, satColor: "#808080" });
+	const [act, setAct] = useToolState("shapes.actions", { range: 5, feather: 6, smooth: 15, slope: 30, tilt: 5, keepBuildings: true, flatten: "", maskWidth: 6, maskFeather: 2, sat: false, satRoad: true, satColor: "#808080" });
 	const s = se.shape(se.selected);
 	// The list and the properties are two parts of this panel (left and right); the editor change makes both draw again.
 	const redraw = () => (setTick((n) => n + 1), se.onChange?.());
@@ -149,9 +150,12 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 	const terrainAction = () =>
 		job("Changing the terrain", async () => {
 			const t = act.flatten.trim() === "" ? null : Number(act.flatten);
-			// Lines: all selected lines (list selection and the selected shape), as one undo step.
-			const lines = se.selectedShapes().filter((x) => x.kind === "line" && x.points.length > 1).map(pts);
-			const r = s!.kind === "polygon" ? await heightFlattenPolygon(pts(s!), t, act.feather) : await heightRoad(lines, act.range * 2, act.feather, act.smooth, act.slope / 100, act.tilt / 100);
+			// All selected shapes of the kind (list selection and the selected shape), as one undo step. One call for all of them: the core
+			// makes the ground smooth between near shapes.
+			const paths = se.selectedShapes().filter((x) => x.kind === s!.kind && x.points.length > 1).map(pts);
+			// Keep the ground under the buildings near the roads. A road can change the ground up to 1.4 x the feather from it (a bend).
+			const keep = s!.kind === "polygon" || !act.keepBuildings ? [] : await ed.buildingsNear(paths, (act.range + act.feather) * 1.4 + 20);
+			const r = s!.kind === "polygon" ? await heightFlattenPolygons(paths, t, act.feather) : await heightRoad(paths, act.range * 2, act.feather, act.smooth, act.slope / 100, act.tilt / 100, keep);
 			if (r) await hb.finish(r);
 		});
 	const scatter = () =>
@@ -407,17 +411,18 @@ export function ShapesPanel({ part, se, ed, hb, mv, mask, terrain, shown, recipe
 							</div>
 							{s.kind === "polygon" && <button disabled={!mask || !mv.sat} onClick={satInside} title={`Paint the satellite image inside the polygon with the ground texture of the mask layer of each pixel (texture size: Paint tab, Satellite image). Layers without a ground texture do not change. One undo step (${keyText("edit.undo")}).`}>Satellite from mask inside</button>}
 							{s.kind === "polygon" ? (
-								<label className="field-row" title="Empty: the mean height inside">Height m <input type="number" placeholder="mean" value={act.flatten} onChange={(e) => setAct({ ...act, flatten: e.target.value })} /></label>
+								<label className="field-row" title="Empty: the mean height inside each polygon">Height m <input type="number" placeholder="mean" value={act.flatten} onChange={(e) => setAct({ ...act, flatten: e.target.value })} /></label>
 							) : (
 								<>
 									<label className="field-row" title="Full change up to this distance from the center line">Range from center m {num(act.range, (v) => setAct({ ...act, range: Math.max(0, v) }), 0.5)}</label>
 									<label className="field-row" title="The height of the center line is the mean over this distance">Smooth along m {num(act.smooth, (v) => setAct({ ...act, smooth: Math.max(0, v) }), 5)}</label>
 									<label className="field-row" title="The steepest grade along the road in percent. 0: no limit.">Max slope % {num(act.slope, (v) => setAct({ ...act, slope: Math.max(0, v) }), 1)}</label>
 									<label className="field-row" title="The cross slope that stays, in percent. 0: flat across the road. Higher values keep more of the terrain slope across the road.">Max tilt % {num(act.tilt, (v) => setAct({ ...act, tilt: Math.max(0, v) }), 1)}</label>
+									<label title="On: the ground under the buildings (models with the map property of a building) does not change. Off: the smooth ground of the road goes under the buildings too."><input type="checkbox" checked={act.keepBuildings} onChange={(e) => setAct({ ...act, keepBuildings: e.target.checked })} />Keep the ground under buildings</label>
 								</>
 							)}
 							<label className="field-row" title="The change falls to 0 across this distance">Feather m {num(act.feather, (v) => setAct({ ...act, feather: Math.max(0, v) }), 1)}</label>
-							<button disabled={!terrain} onClick={terrainAction} title={`One undo step (${keyText("edit.undo")})`}>{s.kind === "polygon" ? "Flatten inside" : `Smooth terrain under ${se.selectedShapes().filter((x) => x.kind === "line").length} road(s)`}</button>
+							<button disabled={!terrain} onClick={terrainAction} title={`One undo step (${keyText("edit.undo")})`}>{s.kind === "polygon" ? `Flatten inside ${se.selectedShapes().filter((x) => x.kind === "polygon").length} polygon(s)` : `Smooth terrain under ${se.selectedShapes().filter((x) => x.kind === "line").length} road(s)`}</button>
 						</>
 					)}
 					<button onClick={() => (se.removeMany(many.map((x) => x.id)), redraw())} title={`Delete the selected shapes and their spline objects (${keyText("edit.undo")} gives them back)`}><Icon name="delete-bin-line" /> Delete {many.length > 1 ? `${many.length} shapes` : "shape"}</button>

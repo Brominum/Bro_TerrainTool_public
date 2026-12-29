@@ -6,6 +6,7 @@ import * as THREE from "three";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import { basePoint, groundRect, grow, hits, tops, under, worldBox, type ClearTest, type Placed, type Tops } from "./clearbox";
 import { buildingInfo, modelMapTypes, undoDropped, type BuildingInfo, type FillResult, type Mission, type TbLayers } from "./data";
+import { Grid, boxOf, outlineOf } from "./footprints";
 import { hideBit, inHide, missionTransform, type ClassFinder, type ClassHit } from "./mission";
 import { kit, snapMove, snapWorld } from "./snaps";
 import { castsShadow, type ModelLibrary } from "./models";
@@ -1639,6 +1640,29 @@ export class Editor {
 		await Promise.all(Array.from({ length: Math.min(16, read.length) }, async () => {
 			for (let n = read.pop(); n !== undefined; n = read.pop()) this.infos.set(n, await buildingInfo(n).catch(() => null));
 		}));
+	}
+
+	// The outlines on the ground of the buildings with their center less than `reach` meters from the lines (local meters). A building
+	// is a model with the `map` property of a building (house, church, ...).
+	async buildingsNear(lines: number[][][], reach: number): Promise<number[][][]> {
+		const st = this.store;
+		const grid = new Grid<number[][]>(32);
+		for (const l of lines) for (let i = 0; i + 1 < l.length; i++) {
+			const b = boxOf([l[i], l[i + 1]]);
+			grid.add([b[0] - reach, b[1] - reach, b[2] + reach, b[3] + reach], [l[i], l[i + 1]]);
+		}
+		const ids = [...st.ids()].filter((id) => {
+			const [x, y] = [st.t[id * 12 + 9], st.t[id * 12 + 11]];
+			for (const [a, b] of grid.near([x, y, x, y])) if (segDist(x, y, a, b) < reach) return true;
+			return false;
+		});
+		await this.loadInfos([...new Set(ids.map((id) => st.model[id]))].map((m) => st.models[m]));
+		return ids.flatMap((id) => {
+			const info = this.infos.get(st.models[st.model[id]]);
+			if (!info || hideBit(info.map ?? null) !== 1) return [];
+			const o = id * 12;
+			return [outlineOf(info).map(([x, z]) => [st.t[o] * x + st.t[o + 6] * z + st.t[o + 9], st.t[o + 2] * x + st.t[o + 8] * z + st.t[o + 11]])];
+		});
 	}
 
 	// The snap points of the placed pieces (visible, not moving) of the kits of these models.

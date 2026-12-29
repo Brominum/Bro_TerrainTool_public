@@ -142,7 +142,8 @@ export const clampNum = (v: number, min = -Infinity, max = Infinity) => Math.min
 // A number field. While the user types, the field keeps the text (for example "-", "1.", or empty), and sends only the numbers in the
 // limits. When the field loses the focus or with Enter, a number out of the limits goes to the nearest limit, and a text that is not a
 // number goes back to the last value. `late`: send the number only at that time (for a field that also changes a different field).
-export function NumInput({ value, onChange, step, min, max, title, disabled, late }: { value: number | undefined; onChange: (v: number) => void; step?: number; min?: number; max?: number; title?: string; disabled?: boolean; late?: boolean }) {
+// `onClear`: an empty field is a value too (for example no limit).
+export function NumInput({ value, onChange, step, min, max, title, disabled, late, onClear, placeholder }: { value: number | undefined; onChange: (v: number) => void; step?: number; min?: number; max?: number; title?: string; disabled?: boolean; late?: boolean; onClear?: () => void; placeholder?: string }) {
 	// The text while the user types, else null: the field shows the value.
 	const [text, setText] = useState<string | null>(null);
 	const shown = useRef(value);
@@ -168,12 +169,15 @@ export function NumInput({ value, onChange, step, min, max, title, disabled, lat
 			min={min}
 			max={max}
 			title={title}
+			placeholder={placeholder}
 			disabled={disabled}
 			value={text ?? value ?? ""}
 			onChange={(e) => {
 				typed.current = true;
 				setText(e.target.value);
 				const v = readNum(e.target.value);
+				// The field of a half typed number (for example "-") has no text too, but it is not valid.
+				if (onClear && e.target.value === "" && !e.target.validity.badInput) onClear();
 				if (!late && v !== null && v === clampNum(v, min, max)) onChange(v);
 			}}
 			onBlur={commit}

@@ -1,7 +1,9 @@
-//! Convert the layer tile PNG files to PAA with a tool of the Arma 3 Tools (Pal2PacE.exe of TexView2, or ImageToPAA.exe).
+//! Convert the layer tile PNG files to PAA with the writer of the tool (paawrite.rs), or with a program of the Arma 3 Tools (Pal2PacE.exe of
+//! TexView2, or ImageToPAA.exe).
 //! The same steps as the All_Pal2PacE.ps1 script of the user: all `S_`, `M_`, and `N_` PNG files of the layers folder, only the files
 //! that have no PAA or an older PAA, the largest files first, the number of CPU threads less 2 at the same time, then a check that each
 //! PNG has its PAA.
+use crate::paawrite::{self, Kind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -70,15 +72,61 @@ pub struct Report {
 	pub seconds: f64,
 }
 
-/// Convert the PNG files of `plan` with `exe`. Pal2PacE gets the PNG only (it writes the PAA next to it, as in the script),
-/// other tools get the PNG and the PAA path. `progress` gets the part of the files that is done; false stops the job (the
-/// conversions that run finish, no new conversion starts).
-pub fn convert(exe: &Path, plan: &Plan, workers: usize, progress: crate::Progress) -> Result<Report, String> {
-	if !exe.is_file() {
-		return Err(format!("{}: the converter is not there. Set the path of Pal2PacE.exe (Arma 3 Tools, TexView2).", exe.display()));
+/// The RGBA pixels of an 8-bit PNG.
+fn read_png(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
+	let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+	let mut d = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).map_err(|e| err(&e))?));
+	// Palette and gray images become RGB too.
+	d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+	let mut r = d.read_info().map_err(|e| err(&e))?;
+	let mut b = vec![0; r.output_buffer_size()];
+	let i = r.next_frame(&mut b).map_err(|e| err(&e))?;
+	b.truncate(i.buffer_size());
+	let px = match i.color_type {
+		png::ColorType::Rgba => b,
+		png::ColorType::Rgb => b.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+		_ => return Err(err(&"the PNG must be RGB or RGBA")),
+	};
+	Ok((i.width as usize, i.height as usize, px))
+}
+
+/// Convert one PNG with the writer of the tool. A mask tile (`_lca`) gets DXT5, all other images DXT1.
+fn write_own(src: &Path, dst: &Path) -> Result<(), String> {
+	let name = src.file_stem().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+	if ["_nohq", "_no", "_nopx", "_novhq", "_nofhq"].iter().any(|e| name.ends_with(e)) {
+		return Err(format!("{}: the built-in converter does not make normal maps. Use Pal2PacE for this file.", src.display()));
+	}
+	let kind = if name.ends_with("_lca") { Kind::Mask } else { Kind::Color };
+	let (w, h, px) = read_png(src)?;
+	let paa = paawrite::encode(&px, w, h, kind).map_err(|e| format!("{}: {e}", src.display()))?;
+	crate::tilestore::write_atomic(dst, &paa)
+}
+
+/// Run a converter program. Pal2PacE gets the PNG only (it writes the PAA next to it, as in the script), other programs get the PNG and
+/// the PAA path.
+fn run(exe: &Path, pal2pace: bool, src: &Path, dst: &Path) -> Result<(), String> {
+	let mut cmd = std::process::Command::new(exe);
+	cmd.arg(src);
+	if !pal2pace {
+		cmd.arg(dst);
+	}
+	hide_window(&mut cmd);
+	let before = std::fs::metadata(dst).and_then(|m| m.modified()).ok();
+	match cmd.output() {
+		Ok(o) if o.status.success() && fresh(dst, before) => Ok(()),
+		Ok(o) => Err(format!("{}: {} {}", src.display(), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())),
+		Err(e) => Err(format!("{}: {e}", exe.display())),
+	}
+}
+
+/// Convert the PNG files of `plan` with the program `exe`, or with the writer of the tool (None). `progress` gets the part of the files
+/// that is done; false stops the job (the conversions that run finish, no new conversion starts).
+pub fn convert(exe: Option<&Path>, plan: &Plan, workers: usize, progress: crate::Progress) -> Result<Report, String> {
+	if let Some(exe) = exe.filter(|e| !e.is_file()) {
+		return Err(format!("{}: the converter is not there. Set the path of Pal2PacE.exe (Arma 3 Tools, TexView2), or use the built-in converter.", exe.display()));
 	}
 	let start = std::time::Instant::now();
-	let pal2pace = exe.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.to_ascii_lowercase().starts_with("pal2pac"));
+	let pal2pace = exe.and_then(Path::file_stem).and_then(|s| s.to_str()).is_some_and(|s| s.to_ascii_lowercase().starts_with("pal2pac"));
 	let next = AtomicUsize::new(0);
 	let done = AtomicUsize::new(0);
 	let stop = AtomicBool::new(false);
@@ -92,19 +140,11 @@ pub fn convert(exe: &Path, plan: &Plan, workers: usize, progress: crate::Progres
 				}
 				let Some(src) = plan.todo.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
 				let dst = src.with_extension("paa");
-				let mut cmd = std::process::Command::new(exe);
-				cmd.arg(src);
-				if !pal2pace {
-					cmd.arg(&dst);
-				}
-				hide_window(&mut cmd);
-				let before = std::fs::metadata(&dst).and_then(|m| m.modified()).ok();
-				let err = match cmd.output() {
-					Ok(o) if o.status.success() && fresh(&dst, before) => None,
-					Ok(o) => Some(format!("{}: {} {}", src.display(), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())),
-					Err(e) => Some(format!("{}: {e}", exe.display())),
+				let done_one = match exe {
+					Some(exe) => run(exe, pal2pace, src, &dst),
+					None => write_own(src, &dst),
 				};
-				if let Some(e) = err {
+				if let Err(e) = done_one {
 					failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(e);
 				}
 				done.fetch_add(1, Ordering::Relaxed);
@@ -185,6 +225,28 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&d);
 	}
 
+	#[test]
+	fn the_own_writer_converts_tiles() {
+		let d = std::env::temp_dir().join(format!("terrain_paaconv_own_{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&d);
+		std::fs::create_dir_all(&d).unwrap();
+		let png = |name: &str, n: u32, c: png::ColorType, px: &[u8]| {
+			let mut e = png::Encoder::new(std::fs::File::create(d.join(name)).unwrap(), n, n);
+			e.set_color(c);
+			e.write_header().unwrap().write_image_data(px).unwrap();
+		};
+		png("S_000_000_lco.png", 8, png::ColorType::Rgb, &[200, 100, 40].repeat(64));
+		png("M_000_000_lca.png", 8, png::ColorType::Rgba, &[0, 0, 255, 128].repeat(64));
+		png("S_001_000_lco.png", 6, png::ColorType::Rgb, &[1, 2, 3].repeat(36));
+		png("N_000_000_nohq.png", 8, png::ColorType::Rgb, &[1, 2, 3].repeat(64));
+		let r = convert(None, &plan(&d, false).unwrap(), 2, &mut |_| true).unwrap();
+		assert_eq!((r.converted, r.failed.len()), (2, 2), "{:?}", r.failed);
+		let read = |n: &str| crate::paa::read(&std::fs::read(d.join(n)).unwrap()).unwrap();
+		assert_eq!(read("S_000_000_lco.paa").format, crate::paa::Format::Dxt1);
+		assert!(read("M_000_000_lca.paa").alpha());
+		let _ = std::fs::remove_dir_all(&d);
+	}
+
 	// A shell script in the place of Pal2PacE: it gets the PNG only and writes the PAA next to it. One PNG fails.
 	#[cfg(unix)]
 	#[test]
@@ -200,7 +262,7 @@ mod tests {
 			std::fs::write(d.join(n), [0u8; 8]).unwrap();
 		}
 		let p = plan(&d, false).unwrap();
-		let r = convert(&exe, &p, 2, &mut |_| true).unwrap();
+		let r = convert(Some(&exe), &p, 2, &mut |_| true).unwrap();
 		assert_eq!((r.found, r.converted, r.skipped, r.failed.len()), (3, 2, 0, 1));
 		assert!(d.join("S_000_000_lco.paa").is_file() && d.join("M_000_000_lca.paa").is_file());
 		// The second run converts only the file without a PAA.

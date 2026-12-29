@@ -242,6 +242,9 @@ export function roadId(s: Shape): number | undefined {
 	return v !== undefined && /^\s*\d+\s*$/.test(v) ? Number(v) : undefined;
 }
 
+// The road lines as the core gets them, with the width of their road type (6 m without one). See ShapeEditor.roadLines.
+export const roadBeds = (lines: Shape[], types: Map<number, { width: number }>) => lines.filter((s) => s.points.length > 1).map((s) => ({ line: curve(s, 2), width: types.get(roadId(s) ?? -1)?.width ?? 6 }));
+
 // The indexes of the points outside the map (0 to w meters east, 0 to h meters north).
 export const pointsOutside = (s: Shape, w: number, h: number) => s.points.flatMap((p, i) => (p[0] < 0 || p[0] > w || p[1] < 0 || p[1] > h ? [i] : []));
 

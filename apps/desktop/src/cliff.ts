@@ -4,7 +4,7 @@
 // Local meters (x east, y north), yaw in degrees clockwise from north. Node (c, r) of the terrain is at (c * cell, r * cell); row 0 is
 // the south row. A zone is a list of node indices (r * ncols + c). The same seed gives the same result.
 import type { Terrain } from "./data";
-import { weighted } from "./settlement";
+import { byWeight } from "./plotframe";
 import { random } from "./shapes";
 import { axes, upAngles } from "./transform";
 
@@ -345,7 +345,7 @@ export function placeRocks(t: Terrain, zone: number[], f: ZoneFacing, s: CliffSe
 				break;
 			}
 			covered.add(i);
-			const m = weighted(list, rnd)!.info;
+			const m = byWeight(list, rnd)!.info;
 			const [c, r] = [i % t.ncols, Math.floor(i / t.ncols)];
 			const face = f.face(i, rnd);
 			const flip = s.flip !== (s.randomFlip && rnd() < 0.5);
@@ -401,7 +401,7 @@ export function placeRocks(t: Terrain, zone: number[], f: ZoneFacing, s: CliffSe
 					out.truncated = true;
 					break;
 				}
-				const m = weighted(sl, rnd)!.info;
+				const m = byWeight(sl, rnd)!.info;
 				const pl = put(t, m, (c + rnd() - 0.5) * t.cell, (r + rnd() - 0.5) * t.cell, rnd() * 360, between(s.screeScale), 1, 0, s.screeSink);
 				if (pl) out.stones.push(pl);
 			}

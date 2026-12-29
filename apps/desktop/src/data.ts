@@ -114,6 +114,11 @@ export interface Material {
 	pixelShader: string;
 	// renderFlags[] of the RVMAT, for example NoZWrite (glass, decals: blended).
 	renderFlags: string[];
+	// ambient[], diffuse[], forcedDiffuse[], emmisive[] (4 values each).
+	ambient: number[];
+	diffuse: number[];
+	forced: number[];
+	emissive: number[];
 	stages: { texture: string; uvSource: string; aside: number[]; up: number[]; pos: number[] }[];
 }
 
@@ -425,7 +430,7 @@ export const satPaint = (points: number[][], radius: number, hardness: number, o
 export const satEndStroke = () => invoke<void>("sat_end_stroke");
 // The mean color (r, g, b, 0 to 255) of a texture (game path).
 export const textureMean = (path: string) => invoke<[number, number, number]>("texture_mean", { path });
-// Color change of the whole satellite image (see sat::Adjust): hue in degrees, the others -1 to 1. One undo step.
+// Color change of the satellite image (see sat::Adjust): hue in degrees, the others -1 to 1.
 export interface SatAdjust {
 	hue: number;
 	saturation: number;
@@ -433,7 +438,10 @@ export interface SatAdjust {
 	brightness: number;
 	contrast: number;
 }
-export const satAdjust = (adjust: SatAdjust) => invoke<Rect | null>("sat_adjust", { adjust });
+// `all` changes the whole image, then `layers` (one value for each palette index) the pixels of each mask layer. soft:
+// the change of a layer fades out over this number of image pixels on the two sides of its border. Set: the preview in the views. Apply: one undo step, and the preview ends.
+export const satColorsSet = (all: SatAdjust, layers: SatAdjust[], soft: number) => invoke<Rect | null>("sat_colors_set", { all, layers, soft });
+export const satColorsApply = (all: SatAdjust, layers: SatAdjust[], soft: number) => invoke<Rect | null>("sat_colors_apply", { all, layers, soft });
 export const satUndo = (redo: boolean) => invoke<Rect | null>("sat_undo", { redo });
 export const satPick = (x: number, y: number) => invoke<[number, number, number]>("sat_pick", { x, y });
 // One repeat of the texture covers size x size pixels of the satellite image.
@@ -511,7 +519,6 @@ export const projectSaved = (dir: string) => invoke<void>("project_saved", { dir
 
 // Shape actions. Mask positions are mask pixels, height positions local meters.
 export const maskBand = (points: number[][], half: number, feather: number, color: number, seed: number) => invoke<Rect | null>("mask_band", { points, half, feather, color, seed });
-export const heightFlattenPolygon = (points: number[][], target: number | null, feather: number) => invoke<Rect | null>("height_flatten_polygon", { points, target, feather });
 export const heightOffset = (dh: number) => invoke<Rect | null>("height_offset", { dh });
 // Set the heights of the Deformer edits in a mission.sqm (text or binarized). One undo step.
 // The changes (new height minus old height, meters) are of the points on the map. `outside`: points that are not on the heightmap.
@@ -554,16 +561,27 @@ export const missionRead = (path: string) => invoke<Mission>("mission_read", { p
 // For each model path: the path of the file with the same name that the view shows, when no file is at the path (see objdb.rs).
 export const modelsOtherPath = (names: string[]) => invoke<(string | null)[]>("models_other_path", { names });
 export const modelMapTypes = (names: string[]) => invoke<(string | null)[]>("model_map_types", { names });
+// A road on the map (its curve in local meters, and its width in meters).
+export interface RoadBed {
+	line: number[][];
+	width: number;
+}
 // The ground goes to the level of objects: a flat pad under each convex outline (local meters), with a feather outside. One undo step.
-export const heightPads = (pads: { ring: number[][]; level: number }[], grow: number, feather: number) => invoke<Rect | null>("height_pads", { pads, grow, feather });
-// Building pads: flatten each polygon (local meters) to its mean height, with a feather outside. One undo step.
-export const heightFlattenPolygons = (rings: number[][][], feather: number) => invoke<Rect | null>("height_flatten_polygons", { rings, feather });
+// The ground on `roads` does not change (see roadBeds; an empty list: the roads are not kept). `free`: the levels can move too, so that the slopes between near objects are
+// as small as possible. Gives the changed area and the level of each pad.
+export const heightPads = (pads: { ring: number[][]; level: number }[], grow: number, feather: number, free: boolean, roads: RoadBed[]) => invoke<[Rect | null, number[]]>("height_pads", { pads, grow, feather, free, roads });
+// Flatten each polygon (local meters) to a height (null: its mean height), with a feather outside. One undo step.
+export const heightFlattenPolygons = (rings: number[][][], target: number | null, feather: number) => invoke<Rect | null>("height_flatten_polygons", { rings, target, feather });
+// Flatten the ground under new buildings (convex outlines, local meters): nearly flat up to `margin` meters from each one, where
+// the next building leaves space for it. The ground on `roads` does not change (see roadBeds; an empty list: the roads are not kept). One undo step.
+export const heightFlattenBuildings = (rings: number[][][], margin: number, feather: number, roads: RoadBed[]) => invoke<Rect | null>("height_flatten_buildings", { rings, margin, feather, roads });
 // Paint the inside of each polygon (mask pixels) with a palette index. One undo step.
 // Paint the satellite image under the last mask change: each palette index gets its texture (game path, "" for none), repeated each
 // `repeat` image pixels; erased pixels get the imported image. One undo step.
 export const satFromMask = (textures: string[], repeat: number) => invoke<Rect | null>("sat_from_mask", { textures, repeat });
 // Paint the satellite image with the ground texture of the mask layer of each pixel: inside the polygons (image pixels), or everywhere (null).
-export const satPaintMask = (textures: string[], repeat: number, rings: number[][][] | null) => invoke<Rect | null>("sat_paint_mask", { textures, repeat, rings });
+// `ragged`: the borders between the layers go in and out by this number of image pixels.
+export const satPaintMask = (textures: string[], repeat: number, ragged: number, rings: number[][][] | null) => invoke<Rect | null>("sat_paint_mask", { textures, repeat, ragged, rings });
 // The satellite blend staging layer (see maskblend.rs in the core): the blend of each palette index, and the opacity of the layer.
 export type BlendMode = "normal" | "multiply" | "overlay" | "softLight" | "detail" | "color";
 export interface LayerBlend {
@@ -572,8 +590,27 @@ export interface LayerBlend {
 }
 export const maskBlendSet = (textures: string[], repeat: number, layers: LayerBlend[], opacity: number, on: boolean) => invoke<Rect | null>("mask_blend_set", { textures, repeat, layers, opacity, on });
 export const maskBlendApply = () => invoke<Rect | null>("mask_blend_apply");
-// Paint the mask where the terrain is at `height` or above (`above`), or below it. One undo step.
-export const maskByHeight = (height: number, above: boolean, color: number) => invoke<Rect | null>("mask_by_height", { height, above, color });
+// The limits of the next paint step of the mask (limits.rs). An erase has no limits.
+// rules: a range is [from, to], null is no limit. lines: null keeps the lines of the last call. tiles: no more than 6 layers in each game tile.
+export interface LimitRules {
+	height: (number | null)[];
+	slope: (number | null)[];
+	relief: (number | null)[];
+	reliefRadius: number;
+	catchment: (number | null)[];
+	sea: (number | null)[];
+	lines: (number | null)[];
+	ragged: number;
+}
+export interface LimitLine {
+	points: number[][];
+	half: number;
+}
+export const maskLimits = (rules: LimitRules | null, lines: LimitLine[] | null, tiles: { tilePx: number; overlapPx: number; layersCfg: string } | null) => invoke<void>("mask_limits", { rules, lines, tiles });
+// The game tiles (column, row) with 6 layers that the paint did not go into, since maskLimits.
+export const maskRefused = () => invoke<number[][]>("mask_refused");
+// Paint each pixel that the limits allow. One undo step.
+export const maskByRules = (color: number) => invoke<Rect | null>("mask_by_rules", { color });
 // The outline of the mask region at a pixel: pixel corners (x right, y down), clockwise. See Mask::outline in the core library.
 export const maskOutline = (x: number, y: number) => invoke<number[][]>("mask_outline", { x, y });
 export const maskPolygons = (rings: number[][][], color: number) => invoke<Rect | null>("mask_polygons", { rings, color });
@@ -616,12 +653,15 @@ export interface BuildingInfo {
 	pos: number[][];
 	// The convex solid parts of the geometry LOD: the planes [nx, ny, nz, d] of each part (a point p is inside when n * p <= d for all).
 	solids?: number[][][];
+	// The height (y) of the ground: the origin of the model.
+	ground?: number;
 	// The named property `map` of the geometry LOD (rock, wall, fence, house, ...).
 	map?: string;
 }
 export const buildingInfo = (name: string) => invoke<BuildingInfo>("building_info", { name });
-// Cut or fill along lines (one undo step). maxSlope and maxTilt are fractions (0.12 is 12 %), 0 for no limit and flat across.
-export const heightRoad = (lines: number[][][], width: number, feather: number, smooth: number, maxSlope: number, maxTilt: number) => invoke<Rect | null>("height_road", { lines, width, feather, smooth, maxSlope, maxTilt });
+// Cut or fill along lines (one undo step). maxSlope and maxTilt are fractions (0.12 is 12 %), 0 for no limit and flat across. The ground
+// in the outlines `keep` does not change (see Editor.buildingsNear).
+export const heightRoad = (lines: number[][][], width: number, feather: number, smooth: number, maxSlope: number, maxTilt: number, keep: number[][][]) => invoke<Rect | null>("height_road", { lines, width, feather, smooth, maxSlope, maxTilt, keep });
 // Shapefiles. The coordinates are TB coordinates (with the map offset).
 export type ShpKind = "point" | "line" | "polygon";
 export interface ShpShape {
@@ -687,6 +727,7 @@ export interface PaaReport {
 	seconds: number;
 }
 // Convert one PNG file to PAA (Pal2PacE writes the PAA next to the PNG).
+// exe: the converter program, or an empty text for the writer of the tool.
 export const pngToPaa = (exe: string, png: string) => invoke<void>("png_to_paa", { exe, png });
 export const layersPaa = (exe: string, dir: string, force: boolean) => invoke<PaaReport>("layers_paa", { exe, dir, force });
 // Cancel the long job that runs (fill, imprint, export for the game, model scan). The job then fails with "cancelled".
@@ -711,4 +752,12 @@ export interface PathResult {
 	maxGrade: number;
 	cost: number;
 }
+// The water courses of the terrain (flow.rs), the longest first: the points (local meters) go down to the sea, to the map edge, or to a
+// larger course. hectares: the ground that drains to the end of the course.
+export interface WaterCourse {
+	points: number[][];
+	hectares: number;
+	length: number;
+}
+export const waterCourses = (minHa: number, minLength: number) => invoke<WaterCourse[]>("water_courses", { minHa, minLength });
 export const pathSegment = (a: number[], b: number[], settings: PathSettings) => invoke<PathResult>("path_segment", { a, b, settings });

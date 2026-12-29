@@ -4,6 +4,9 @@ import * as THREE from "three";
 import type { TileLayers } from "./data";
 import type { Viewer } from "./viewer";
 
+// File name part of a tile: M_001_004 is column 1 from the west, row 4 from the north.
+export const tileName = (t: { tx: number; ty: number }) => `M_${String(t.tx).padStart(3, "0")}_${String(t.ty).padStart(3, "0")}`;
+
 export type TileGridData = { tiles: TileLayers[]; focus?: [number, number] } | null;
 const GREY = [0.6, 0.6, 0.6];
 const RED = [1, 0.05, 0.05];

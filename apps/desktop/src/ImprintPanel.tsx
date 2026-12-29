@@ -16,7 +16,8 @@ import type { HeightBrush } from "./heightbrush";
 import type { MaskView } from "./maskview";
 import { Fold, Icon, num } from "./ui";
 import { keyText } from "./keys";
-import { inside } from "./shapes";
+import { inside, roadBeds } from "./shapes";
+import type { ShapeEditor } from "./shapeview";
 import type { Say } from "./messages";
 
 interface ImprintSettings {
@@ -35,14 +36,17 @@ interface ImprintSettings {
 	opacity: number;
 	// Palette indices of the mask layers where the shade does not go.
 	exclude: number[];
-	// Heightmap: the feather around the flat ground (meters).
+	// Heightmap: the feather around the flat ground (meters), true when the selected objects can move up and down, and true when the ground
+	// on the roads does not change.
 	feather: number;
+	free: boolean;
+	keepRoads: boolean;
 }
 
 // The settings stay when the panel closes, and the project file keeps them (see toolstate.ts).
-const DEFAULTS: ImprintSettings = { textured: false, strength: 70, darken: 20, grow: 0, geometry: false, minHeight: 3, darkness: 40, reach: 1, perMeter: 0.1, blur: 2, opacity: 100, exclude: [], feather: 10 };
+const DEFAULTS: ImprintSettings = { textured: false, strength: 70, darken: 20, grow: 0, geometry: false, minHeight: 3, darkness: 40, reach: 1, perMeter: 0.1, blur: 2, opacity: 100, exclude: [], feather: 10, free: false, keepRoads: true };
 
-export function ImprintPanel({ ed, mv, hb, mask, terrain, redraw, onError, onBusy }: { ed: Editor; mv: MaskView; hb: HeightBrush | null; mask?: MaskInfo; terrain?: Terrain; redraw: () => void; onError: Say; onBusy: (label: string) => void }) {
+export function ImprintPanel({ ed, se, mv, hb, mask, terrain, redraw, onError, onBusy }: { ed: Editor; se: ShapeEditor | null; mv: MaskView; hb: HeightBrush | null; mask?: MaskInfo; terrain?: Terrain; redraw: () => void; onError: Say; onBusy: (label: string) => void }) {
 	const [s, setS] = useToolState("imprint", DEFAULTS);
 	const set = (v: Partial<ImprintSettings>) => setS({ ...s, ...v });
 	// The number of objects in the shade layer.
@@ -123,21 +127,26 @@ export function ImprintPanel({ ed, mv, hb, mask, terrain, redraw, onError, onBus
 			const offsets = new Map(await Promise.all(models.map(async (m) => [m, await ed.offset(m)] as const)));
 			const pads = ids.flatMap((id) => {
 				const info = ed.infos.get(st.models[st.model[id]]);
-				return info ? [padOf(info, offsets.get(st.model[id])!, st.t, id * 12)] : [];
+				return info ? [{ id, ...padOf(info, offsets.get(st.model[id])!, st.t, id * 12) }] : [];
 			});
-			// The outlines in a grid of 32 m, to find the objects in them.
-			const grid = new Map<string, number[][][]>();
-			const cell = (v: number) => Math.floor(v / 32);
-			for (const { ring } of pads) {
-				const [xs, ys] = [ring.map((p) => cell(p[0])), ring.map((p) => cell(p[1]))];
-				for (let a = Math.min(...xs); a <= Math.max(...xs); a++) for (let b = Math.min(...ys); b <= Math.max(...ys); b++) grid.set(`${a}|${b}`, [...(grid.get(`${a}|${b}`) ?? []), ring]);
-			}
+			const [r, levels] = pads.length ? await heightPads(pads.map(({ ring, level }) => ({ ring, level })), s.grow, s.feather, s.free, se && s.keepRoads ? roadBeds(se.roadLines(), se.roads) : []) : [null, []];
+			// How far each selected object moves up (0 when the objects stay), and the outlines in a grid of 32 m, to find the objects in them.
+			const moves = new Map(pads.map((p, i) => [p.id, levels[i] - p.level]));
 			const selected = new Set(ids);
-			const r = pads.length ? await heightPads(pads, s.grow, s.feather) : null;
-			// The objects in an outline stay too: for example the furniture on the floor of a house.
-			if (r) await hb.finish(r, false, (id, x, y) => selected.has(id) || !!grid.get(`${cell(x)}|${cell(y)}`)?.some((ring) => inside(ring, x, y)));
+			const grid = new Map<string, typeof pads>();
+			const cell = (v: number) => Math.floor(v / 32);
+			for (const p of pads) {
+				const [xs, ys] = [p.ring.map((q) => cell(q[0])), p.ring.map((q) => cell(q[1]))];
+				for (let a = Math.min(...xs); a <= Math.max(...xs); a++) for (let b = Math.min(...ys); b <= Math.max(...ys); b++) {
+					const k = `${a}|${b}`;
+					(grid.get(k) ?? grid.set(k, []).get(k)!).push(p);
+				}
+			}
+			// The objects in an outline move with its object: for example the furniture on the floor of a house.
+			if (r) await hb.finish(r, false, (id, x, y) => moves.get(id) ?? moves.get(grid.get(`${cell(x)}|${cell(y)}`)?.find((p) => inside(p.ring, x, y))?.id ?? -1) ?? (!s.free && selected.has(id) ? 0 : undefined));
+			const most = [...moves.values()].reduce((m, d) => Math.max(m, Math.abs(d)), 0);
 			const none = ids.length - pads.length;
-			onError(`${r ? `The ground is flat under ${pads.length.toLocaleString()} object(s).` : "The ground did not change."}${none ? ` ${none.toLocaleString()} object(s) have no outline (trees, bushes, and models that did not load).` : ""}`, none && !pads.length ? "warning" : "result");
+			onError(`${r ? `The ground is flat under ${pads.length.toLocaleString()} object(s).${s.free ? ` They moved up or down by ${most.toFixed(1)} m at most.` : ""}` : "The ground did not change."}${none ? ` ${none.toLocaleString()} object(s) have no outline (trees, bushes, and models that did not load).` : ""}`, none && !pads.length ? "warning" : "result");
 		} catch (e) {
 			onError(String(e), "error");
 		} finally {
@@ -204,7 +213,9 @@ export function ImprintPanel({ ed, mv, hb, mask, terrain, redraw, onError, onBus
 				</div>
 			</Fold>
 			<Fold id="imprint.ground" label="Heightmap">
-				<div className="muted">The ground goes to the level of each object, and is flat under its outline plus Grow. The selected objects and the objects in their outlines do not move.</div>
+				<div className="muted">{s.free ? "The selected objects and the ground find their heights together, so that the slopes between the objects are as small as possible. The ground is flat under each outline (and nearly flat in Grow). The objects in the outlines move with their object." : "The ground goes to the level of each object, and is flat under its outline (and nearly flat in Grow). The selected objects and the objects in their outlines do not move."}</div>
+				<label title="On: the selected objects can move up and down, so that near objects on a steep hill do not get sharp steps between them. Off: the objects stay, and only the ground changes."><input type="checkbox" checked={s.free} onChange={(e) => set({ free: e.target.checked })} /> Allow selected to change height</label>
+				<label title="On: the ground on the roads (the lines with an ID, in the shape layers that show) does not change. Off: the flat ground and its feather go over the roads too."><input type="checkbox" checked={s.keepRoads} onChange={(e) => set({ keepRoads: e.target.checked })} /> Keep the ground on roads</label>
 				<label className="field-row" title="The distance around the flat ground where the change falls smoothly to 0">Feather m {num(s.feather, (v) => set({ feather: Math.max(0, v) }), 1, 0)}</label>
 				<button disabled={!ids.length || !terrain || !hb} onClick={() => void flatten()} title={`Put the ground at the zero height of each selected object (z = 0 in Terrain Builder), so that it stands correctly. Other objects around it move with the ground when 'Objects follow the terrain' (Terrain tab) is on. One undo step (${keyText("edit.undo")}).`}><Icon name="landscape-line" /> Flatten the ground</button>
 			</Fold>

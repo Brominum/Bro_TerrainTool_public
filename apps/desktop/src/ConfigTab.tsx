@@ -166,7 +166,7 @@ export function ConfigBrowser({ doc, cv, layers, terrain, mask, redraw }: { doc:
 	);
 }
 
-export function ConfigProps({ doc, cv, viewer, layers, terrain, shown, mask, ground, clutterModels, hasSat, paint, outside, satout, paaExe, redraw }: { doc: ConfigDoc; cv: ConfigView; viewer: Viewer; layers: LayerFiles[]; terrain?: Terrain; shown?: string; mask?: MaskInfo; ground: GroundLook; clutterModels: string[]; hasSat: boolean; paint: (a: Airport, o: AirportPaint) => Promise<void>; outside: OutsideTool; satout: string; paaExe: string; redraw: () => void }) {
+export function ConfigProps({ doc, cv, viewer, layers, terrain, shown, mask, ground, clutterModels, hasSat, paint, outside, satout, paaExe, redraw }: { doc: ConfigDoc; cv: ConfigView; viewer: Viewer; layers: LayerFiles[]; terrain?: Terrain; shown?: string; mask?: MaskInfo; ground: GroundLook; clutterModels: string[]; hasSat: boolean; paint: (a: Airport, o: AirportPaint) => Promise<void>; outside: OutsideTool; satout: string; paaExe: string | null; redraw: () => void }) {
 	const cfg = doc.cfg;
 	if (doc.page === "ground") return <GroundProps doc={doc} layers={layers} mask={mask} shown={shown} look={ground} models={clutterModels} redraw={redraw} />;
 	if (!cfg?.world) return <div className="muted">Set the map config.cpp on the Map tab (Map files). It must have the world class of the map.</div>;
@@ -482,7 +482,7 @@ function Slider({ label, value, min, max, step, log, title, set }: { label: stri
 	);
 }
 
-function OutsideProps({ doc, ot, satout, paaExe, edit }: { doc: ConfigDoc; ot: OutsideTool; satout: string; paaExe: string; edit: Edit }) {
+function OutsideProps({ doc, ot, satout, paaExe, edit }: { doc: ConfigDoc; ot: OutsideTool; satout: string; paaExe: string | null; edit: Edit }) {
 	const o = outsideOf(doc.cfg!);
 	const [msg, setMsg] = useState("");
 	const run = (f: () => Promise<string>) => {
@@ -533,7 +533,7 @@ function OutsideProps({ doc, ot, satout, paaExe, edit }: { doc: ConfigDoc; ot: O
 						{ot.busy === "Matching" ? "Matching..." : "Match the map"}
 					</Btn>
 				</div>
-				<Btn icon="save-3-line" disabled={busy || !ot.src || !satout} onClick={() => run(() => ot.save(satout, paaExe, doc))} title="Write the tinted satout as PNG to the satout path of the Map tab (Map files), convert it to PAA with Pal2PacE (the PAA converter of the Export page), and set the satellite path of OutsideTerrain. The first save keeps the old PAA as .paa.bak.">
+				<Btn icon="save-3-line" disabled={busy || !ot.src || !satout} onClick={() => run(() => ot.save(satout, paaExe, doc))} title="Write the tinted satout as PNG to the satout path of the Map tab (Map files), convert it to PAA (with the PAA converter of the Export page), and set the satellite path of OutsideTerrain. The first save keeps the old PAA as .paa.bak.">
 					{ot.busy === "Saving the satout" ? "Saving..." : "Save satout"}
 				</Btn>
 			</details>

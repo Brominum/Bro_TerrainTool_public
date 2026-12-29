@@ -92,6 +92,68 @@ impl Texture {
 	}
 }
 
+/// A ground texture that covers a large area without a visible repeat. The area has a grid of triangles; each corner has the texture with
+/// an offset of its own, and a pixel mixes the textures of its three corners (as in Heitz and Neyret, "High-Performance By-Example Noise
+/// using a Histogram-Preserving Blending Operator", but only the variance stays the same here, not the histogram).
+/// The color of a pixel comes only from its position, so parts that are painted at different times fit.
+pub struct Ground<'a> {
+	t: &'a Texture,
+	mean: [f32; 3],
+	/// Triangle sides for each pixel. One repeat of the texture has about 3.5.
+	scale: f64,
+	repeat: f64,
+}
+
+impl<'a> Ground<'a> {
+	/// `repeat`: the size of the texture in image pixels.
+	pub fn new(t: &'a Texture, repeat: f64) -> Ground<'a> {
+		let sum = t.rgb.chunks_exact(3).fold([0u64; 3], |s, p| [0, 1, 2].map(|c| s[c] + p[c] as u64));
+		Ground::with_mean(t, repeat, sum.map(|v| (v as f64 / (t.rgb.len() / 3).max(1) as f64) as f32))
+	}
+	/// The same with the mean color of the texture (0 to 255) that is known.
+	pub fn with_mean(t: &'a Texture, repeat: f64, mean: [f32; 3]) -> Ground<'a> {
+		let repeat = repeat.max(1.0);
+		Ground { t, mean, scale: 3.464 / repeat, repeat }
+	}
+	pub fn mean(&self) -> [f32; 3] {
+		self.mean
+	}
+	/// The color (0 to 255) at an image pixel.
+	#[inline]
+	pub fn at(&self, x: u32, y: u32) -> [f32; 3] {
+		let t = self.t;
+		let (px, py) = (x as f64, y as f64);
+		// Skew the triangles to squares: the corner of the square, and the position in it.
+		let (sx, sy) = (px * self.scale - py * self.scale * 0.577_350_27, py * self.scale * 1.154_700_54);
+		let (cx, cy) = (sx.floor(), sy.floor());
+		let (fx, fy) = ((sx - cx) as f32, (sy - cy) as f32);
+		let (cx, cy) = (cx as i32, cy as i32);
+		let corners = if fx + fy < 1.0 { [(cx, cy, 1.0 - fx - fy), (cx + 1, cy, fx), (cx, cy + 1, fy)] } else { [(cx + 1, cy + 1, fx + fy - 1.0), (cx, cy + 1, 1.0 - fx), (cx + 1, cy, 1.0 - fy)] };
+		let (mut sum, mut square) = ([0f32; 3], 0f32);
+		for (i, j, w) in corners {
+			// A power of the weight: the mixed part is narrow, so that the texture stays sharp.
+			let w = w * w * w;
+			if w < 1e-3 {
+				continue;
+			}
+			let (ox, oy) = (crate::mask::rnd(i as u32, j as u32, 71), crate::mask::rnd(i as u32, j as u32, 72));
+			let u = ((px / self.repeat + ox).fract() * t.width as f64) as usize;
+			let v = ((py / self.repeat + oy).fract() * t.height as f64) as usize;
+			let k = (v.min(t.height - 1) * t.width + u.min(t.width - 1)) * 3;
+			for c in 0..3 {
+				sum[c] += w * (t.rgb[k + c] as f32 - self.mean[c]);
+			}
+			square += w * w;
+		}
+		// The mean of three textures has less contrast than one texture: this gives it back.
+		let k = 1.0 / (square.sqrt().max(1e-6));
+		[0, 1, 2].map(|c| (self.mean[c] + sum[c] * k).clamp(0.0, 255.0))
+	}
+	fn rgb(&self, x: u32, y: u32) -> [u8; 3] {
+		self.at(x, y).map(|v| v.round() as u8)
+	}
+}
+
 /// Decode DXT1 or DXT5 blocks to RGB. The alpha is not used.
 pub fn decode_dxt(format: paa::Format, w: usize, h: usize, data: &[u8]) -> Result<Vec<u8>, String> {
 	Ok(decode_dxt_rgba(format, w, h, data)?.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
@@ -154,9 +216,9 @@ pub fn decode_dxt_rgba(format: paa::Format, w: usize, h: usize, data: &[u8]) -> 
 	Ok(out)
 }
 
-/// Color change of the whole image. Hue in degrees (-180 to 180); the other values -1 to 1 (0: no change).
+/// Color change of the satellite image (see maskblend::LayerColors). Hue in degrees (-180 to 180); the other values -1 to 1 (0: no change).
 /// Order: brightness and contrast on each channel, then hue, saturation, and lightness (HSL).
-#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Deserialize)]
 pub struct Adjust {
 	pub hue: f32,
 	pub saturation: f32,
@@ -483,11 +545,12 @@ impl Sat {
 		r.inspect(|&r| self.changed(r))
 	}
 	/// Paint the pixels that the last mask step changed. With a mask of another size: the image pixels that have their center in a
-	/// changed mask pixel (as `paint_from_mask`). A pixel that is the imported mask color again (erase) gets the imported image pixel; else the texture of its new palette index (none: no change), repeated each
-	/// `repeat` pixels. One undo step.
+	/// changed mask pixel (as `paint_from_mask` without a ragged border). A pixel that is the imported mask color again (erase) gets the
+	/// imported image pixel; else the texture of its new palette index (none: no change) at the size of `repeat` pixels (see `Ground`). One
+	/// undo step.
 	pub fn from_mask(&mut self, mask: &crate::mask::Mask, textures: &[Option<Arc<Texture>>], repeat: f64) -> Option<Rect> {
 		self.end_step();
-		let repeat = repeat.max(1.0);
+		let ground: Vec<Option<Ground>> = textures.iter().map(|t| t.as_ref().map(|t| Ground::new(t, repeat))).collect();
 		let mut dirty = None;
 		let (w, h) = (self.width, self.height);
 		// The image pixels from..to of a mask pixel on one axis: their centers are in it (the inverse of mask::nearest).
@@ -496,7 +559,7 @@ impl Sat {
 			first(m)..first(m + 1).min(size)
 		};
 		mask.last_changes(|mx, my, new, imported| {
-			let tex = textures.get(new as usize).and_then(Option::as_ref);
+			let tex = ground.get(new as usize).and_then(Option::as_ref);
 			if new != imported && tex.is_none() {
 				return;
 			}
@@ -504,11 +567,7 @@ impl Sat {
 				for x in span(mx, w, mask.width) {
 					let (t, o) = self.s.index(x, y);
 					let rgb = match tex {
-						Some(tex) if new != imported => {
-							let (u, v) = (((x as f64 / repeat).fract() * tex.width as f64) as usize, ((y as f64 / repeat).fract() * tex.height as f64) as usize);
-							let i = (v.min(tex.height - 1) * tex.width + u.min(tex.width - 1)) * 3;
-							[tex.rgb[i], tex.rgb[i + 1], tex.rgb[i + 2]]
-						}
+						Some(tex) if new != imported => tex.rgb(x, y),
 						_ => {
 							let p = &self.s.orig[t][o * 3..o * 3 + 3];
 							[p[0], p[1], p[2]]
@@ -526,11 +585,11 @@ impl Sat {
 		self.end_step();
 		dirty
 	}
-	/// Paint each pixel with the texture of its mask layer (the palette index of the mask pixel), repeated each `repeat` pixels, the same
-	/// as `from_mask` does for a mask change. Pixels of a layer without a texture do not change. `rings`: only inside these polygons
+	/// Paint each pixel with the texture of its mask layer (the palette index of the mask pixel) at the size of `repeat` pixels, the same as
+	/// `from_mask` does for a mask change. `ragged`: the borders between the layers go in and out by this number of pixels. Pixels of a layer without a texture do not change. `rings`: only inside these polygons
 	/// (pixel coordinates, even-odd rule, pixel centres); None: the whole image. A mask of an other size is scaled to the image. One undo
 	/// step. The tiles are done on all CPU cores.
-	pub fn paint_from_mask(&mut self, mask: &crate::mask::Mask, textures: &[Option<Arc<Texture>>], repeat: f64, rings: Option<&[Vec<[f64; 2]>]>) -> Option<Rect> {
+	pub fn paint_from_mask(&mut self, mask: &crate::mask::Mask, textures: &[Option<Arc<Texture>>], repeat: f64, ragged: f64, rings: Option<&[Vec<[f64; 2]>]>) -> Option<Rect> {
 		let (w, h) = (self.width, self.height);
 		// The pixel spans [x0, x1) of each row.
 		let spans: Vec<Vec<(u32, u32)>> = (0..h)
@@ -563,7 +622,20 @@ impl Sat {
 		for &t in &touched {
 			self.s.tile_mut(t);
 		}
-		let repeat = repeat.max(1.0);
+		let ground: Vec<Option<Ground>> = textures.iter().map(|t| t.as_ref().map(|t| Ground::new(t, repeat))).collect();
+		let ground = &ground;
+		// The mask position of a pixel moves by a noise with waves of three sizes.
+		let wave = |seed: u32, x: f64, y: f64| {
+			let n = |k: u32, size: f64| crate::height::noise(seed + k, x / size, y / size);
+			(0.55 * n(0, ragged * 6.0) + 0.3 * n(1, ragged * 2.2) + 0.15 * n(2, ragged.max(1.0))) * ragged * 1.6
+		};
+		let place = move |x: u32, y: u32| {
+			let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+			if ragged <= 0.0 {
+				return (px, py);
+			}
+			((px + wave(31, px, py)).clamp(0.0, w as f64 - 0.5), (py + wave(41, px, py)).clamp(0.0, h as f64 - 0.5))
+		};
 		let (mw, mh) = (mask.width as f64 / w as f64, mask.height as f64 / h as f64);
 		let mut parts: Vec<(usize, &mut Vec<u8>)> = self.s.tiles.iter_mut().enumerate().filter(|(t, _)| touched.binary_search(t).is_ok()).map(|(t, a)| (t, Arc::get_mut(a).expect("a unique tile"))).collect();
 		let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -577,12 +649,11 @@ impl Sat {
 						for y in ty..(ty + TILE).min(h) {
 							for &(a, b) in &spans[y as usize] {
 								for x in a.max(tx)..b.min(tx + TILE) {
-									let layer = mask.get(((x as f64 + 0.5) * mw) as u32, ((y as f64 + 0.5) * mh) as u32);
-									let Some(Some(tex)) = textures.get(layer as usize) else { continue };
-									let (u, v) = (((x as f64 / repeat).fract() * tex.width as f64) as usize, ((y as f64 / repeat).fract() * tex.height as f64) as usize);
-									let i = (v.min(tex.height - 1) * tex.width + u.min(tex.width - 1)) * 3;
+									let (mx, my) = place(x, y);
+									let layer = mask.get((mx * mw) as u32, (my * mh) as u32);
+									let Some(Some(tex)) = ground.get(layer as usize) else { continue };
 									let o = (((y - ty) * TILE + (x - tx)) * 3) as usize;
-									px[o..o + 3].copy_from_slice(&tex.rgb[i..i + 3]);
+									px[o..o + 3].copy_from_slice(&tex.rgb(x, y));
 								}
 							}
 						}
@@ -594,33 +665,6 @@ impl Sat {
 		self.changed(dirty);
 		self.end_step();
 		Some(dirty)
-	}
-	/// Change the colors of the whole image (see `Adjust`). One undo step. The tiles are done on all CPU cores.
-	pub fn adjust(&mut self, a: &Adjust) -> Option<Rect> {
-		self.end_step();
-		let n = self.s.tiles.len();
-		// tile_mut keeps the before-image for undo and makes each tile unique, so Arc::get_mut below works.
-		for t in 0..n {
-			self.s.tile_mut(t);
-		}
-		let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-		let chunk = n.div_ceil(threads).max(1);
-		std::thread::scope(|sc| {
-			for part in self.s.tiles.chunks_mut(chunk) {
-				sc.spawn(move || {
-					for t in part {
-						for px in Arc::get_mut(t).expect("a unique tile").chunks_exact_mut(3) {
-							px.copy_from_slice(&adjust_rgb([px[0], px[1], px[2]], a));
-						}
-					}
-				});
-			}
-		});
-		let r = [0, 0, self.width, self.height];
-		self.s.mark(r);
-		self.changed(r);
-		self.end_step();
-		Some(r)
 	}
 	/// Forget the mip tiles in a changed area.
 	pub(crate) fn changed(&mut self, r: Rect) {
@@ -759,11 +803,6 @@ mod tests {
 		let g = adjust_rgb([200, 120, 40], &Adjust { saturation: -1.0, ..none });
 		assert!(g[0] == g[1] && g[1] == g[2]);
 		assert_eq!(adjust_rgb([10, 20, 30], &Adjust { brightness: 1.0, ..none }), [255, 255, 255]);
-		let mut s = Sat::from_fn(600, 600, |x, _| [(x % 256) as u8, 50, 100]);
-		assert_eq!(s.adjust(&Adjust { brightness: 1.0, ..none }), Some([0, 0, 600, 600]));
-		assert_eq!(s.get(599, 599), [255, 255, 255]);
-		s.undo();
-		assert_eq!(s.get(10, 5), [10, 50, 100]);
 	}
 	#[test]
 	fn png_export_reads_back() {
@@ -872,24 +911,19 @@ mod tests {
 		let mut s = img();
 		let colors = vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]];
 		let mut m = crate::mask::Mask::from_fn(1100, 600, colors, |_, _| 0);
-		// A 2 x 2 texture (red, green / blue, white) for palette index 2, repeated each 4 pixels (so 2 pixels each texel).
-		let t = Arc::new(Texture {
-			width: 2,
-			height: 2,
-			rgb: vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255],
-		});
+		// A red texture for palette index 2.
+		let t = Arc::new(Texture { width: 1, height: 1, rgb: vec![255, 0, 0] });
 		let tex = [None, None, Some(t)];
 		m.polygons(&[vec![[10.0, 10.0], [14.0, 10.0], [14.0, 14.0], [10.0, 14.0]]], crate::mask::Paint::Color(2));
 		assert!(s.from_mask(&m, &tex, 4.0).is_some());
-		// Pixel 10, 10: 10 / 4 = 2.5, the second half of the repeat: texel 1 (green) in x, texel 1 in y (white).
-		assert_eq!((s.get(10, 10), s.get(12, 12), s.get(9, 10)), ([255, 255, 255], [255, 0, 0], [9, 10, 100]));
+		assert_eq!((s.get(10, 10), s.get(12, 12), s.get(9, 10)), ([255, 0, 0], [255, 0, 0], [9, 10, 100]));
 		// Erase: the pixels are the imported mask color again, so they get the imported image pixels.
 		m.polygons(&[vec![[10.0, 10.0], [12.0, 10.0], [12.0, 12.0], [10.0, 12.0]]], crate::mask::Paint::Erase);
 		s.from_mask(&m, &tex, 4.0);
 		assert_eq!((s.get(10, 10), s.get(12, 12)), ([10, 10, 100], [255, 0, 0]));
 		// Each call is one undo step.
 		s.undo();
-		assert_eq!(s.get(10, 10), [255, 255, 255]);
+		assert_eq!(s.get(10, 10), [255, 0, 0]);
 		s.undo();
 		assert_eq!(s.get(12, 12), [12, 12, 100]);
 	}
@@ -903,10 +937,36 @@ mod tests {
 			let tex = [None, Some(Arc::new(Texture { width: 1, height: 1, rgb: vec![7, 8, 9] }))];
 			let (mut a, mut b) = (img(), img());
 			a.from_mask(&m, &tex, 4.0);
-			b.paint_from_mask(&m, &tex, 4.0, None);
+			b.paint_from_mask(&m, &tex, 4.0, 0.0, None);
 			assert_eq!(a.region(0, 0, 0, 1100, 600), b.region(0, 0, 0, 1100, 600), "{size:?}");
 			assert_eq!(a.get(50, 40), [7, 8, 9]);
 		}
+	}
+	#[test]
+	fn ground_has_no_repeat_and_keeps_the_colors() {
+		// A texture with one bright quarter: with a plain repeat, the pixel one repeat farther is always the same.
+		let t = Texture { width: 64, height: 64, rgb: (0..64 * 64).flat_map(|i| if i % 64 < 32 && i / 64 < 32 { [200, 180, 160] } else { [60, 70, 80] }).collect() };
+		let g = Ground::new(&t, 64.0);
+		let px: Vec<[f32; 3]> = (0..512 * 512).map(|i| g.at(i % 512, i / 512)).collect();
+		let same = (0..448 * 512).filter(|i| (px[i / 512 * 512 + i % 448][0] - px[i / 512 * 512 + i % 448 + 64][0]).abs() < 8.0).count();
+		assert!(same < 448 * 512 * 8 / 10, "{same}");
+		let stat = |v: &[f32]| {
+			let m = v.iter().sum::<f32>() / v.len() as f32;
+			(m, (v.iter().map(|a| (a - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt())
+		};
+		let (a, b) = (stat(&t.rgb.chunks(3).map(|p| p[0] as f32).collect::<Vec<_>>()), stat(&px.iter().map(|p| p[0]).collect::<Vec<_>>()));
+		assert!((a.0 - b.0).abs() < 5.0 && (a.1 - b.1).abs() < 9.0, "{a:?} {b:?}");
+	}
+	#[test]
+	fn a_ragged_border_stays_near_the_border_of_the_mask() {
+		let m = crate::mask::Mask::from_fn(1100, 600, vec![[0, 0, 0], [1, 1, 1]], |x, _| (x >= 500) as u8);
+		let one = |c: u8| Some(Arc::new(Texture { width: 1, height: 1, rgb: vec![c, c, c] }));
+		let mut s = img();
+		s.paint_from_mask(&m, &[one(10), one(20)], 64.0, 6.0, None);
+		let edge: Vec<u32> = (0..600).map(|y| (0..1100).filter(|&x| s.get(x, y) == [10, 10, 10]).count() as u32).collect();
+		let (lo, hi) = (*edge.iter().min().unwrap(), *edge.iter().max().unwrap());
+		assert!(lo >= 488 && hi <= 512 && hi - lo > 5, "{lo} {hi}");
+		assert_eq!((s.get(480, 300), s.get(520, 300)), ([10, 10, 10], [20, 20, 20]));
 	}
 	#[test]
 	fn resized_is_bilinear_up_and_the_mean_down() {
@@ -934,15 +994,15 @@ mod tests {
 		let tex = [None, Some(t), None];
 		// A square from 600 to 620 (tile border at 512) only changes the pixels inside.
 		let sq = vec![vec![[500.0, 500.0], [520.0, 500.0], [520.0, 520.0], [500.0, 520.0]]];
-		assert_eq!(s.paint_from_mask(&m, &tex, 4.0, Some(&sq)), Some([500, 500, 520, 520]));
+		assert_eq!(s.paint_from_mask(&m, &tex, 4.0, 0.0, Some(&sq)), Some([500, 500, 520, 520]));
 		assert_eq!((s.get(500, 500), s.get(519, 519), s.get(520, 500), s.get(499, 510)), ([7, 8, 9], [7, 8, 9], [520 % 256, 500 % 256, 100].map(|v| v as u8), [499 % 256, 510 % 256, 100].map(|v| v as u8)));
 		// The whole image: the east half (no texture) does not change.
-		assert_eq!(s.paint_from_mask(&m, &tex, 4.0, None), Some([0, 0, 1100, 600]));
+		assert_eq!(s.paint_from_mask(&m, &tex, 4.0, 0.0, None), Some([0, 0, 1100, 600]));
 		assert_eq!((s.get(0, 0), s.get(549, 599), s.get(550, 0)), ([7, 8, 9], [7, 8, 9], [550 % 256, 0, 100].map(|v| v as u8)));
 		s.undo();
 		assert_eq!(s.get(0, 0), [0, 0, 100]);
 		assert_eq!(s.get(510, 510), [7, 8, 9]);
-		assert!(s.paint_from_mask(&m, &tex, 4.0, Some(&[])).is_none());
+		assert!(s.paint_from_mask(&m, &tex, 4.0, 0.0, Some(&[])).is_none());
 	}
 	#[test]
 	fn texture_brush_repeats_the_texture() {

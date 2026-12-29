@@ -30,12 +30,13 @@ function sample(h: Float32Array, ncols: number, nrows: number, cell: number, x: 
 }
 
 // Move an object up by `d` meters.
-function lift(st: ObjectStore, id: number, d: number): Change {
+function lift(st: ObjectStore, id: number, d: number, ground = true): Change {
 	const before = st.snapshot(id)!;
 	const after = { ...before, t: before.t.slice() };
 	after.t[10] += d;
-	// A raw line of a relative text import stays correct (the height above the terrain does not change). An absolute one does not.
-	if (st.layers[before.layer]?.textMode !== "relative") after.raw = undefined;
+	// A raw line of a relative text import stays correct when the object moves with the ground (the height above the terrain does not
+	// change). An absolute one does not.
+	if (!ground || st.layers[before.layer]?.textMode !== "relative") after.raw = undefined;
 	return { id, before, after };
 }
 
@@ -377,13 +378,14 @@ export class HeightBrush {
 
 	// After a stroke, a stamp, or a shape action (the last undo step of the heights in the core): move the objects in the area with the
 	// ground, and put one undo step on the editor.
-	// `stay`: the objects that do not move with the ground (their id and position).
-	async finish(r: Rect, shown = false, stay?: (id: number, x: number, y: number) => boolean) {
+	// `own`: the objects that do not move with the ground (from their id and position). Gives the meters that the object moves up, 0 for
+	// an object that stays, or undefined for an object that moves with the ground.
+	async finish(r: Rect, shown = false, own?: (id: number, x: number, y: number) => number | undefined) {
 		if (!shown) await this.show(r);
 		const t = this.viewer.terrain!;
 		const st = this.ed.store;
 		const changes: Change[] = [];
-		if (this.follow) {
+		if (this.follow || own) {
 			// The heights of the area before the change, with two cells around it for the interpolation at its edge.
 			const [c0, r0, c1, r1] = [Math.max(0, r[0] - 2), Math.max(0, r[1] - 2), Math.min(t.ncols, r[2] + 2), Math.min(t.nrows, r[3] + 2)];
 			const old = await heightRegion([c0, r0, c1, r1], true);
@@ -395,9 +397,11 @@ export class HeightBrush {
 				const o = id * 12;
 				const [x, y] = [st.t[o + 9], st.t[o + 11]];
 				if (x < x0 - t.cell || x > x1 + t.cell || y < y0 - t.cell || y > y1 + t.cell) continue;
-				const d = sample(t.heights, t.ncols, t.nrows, t.cell, x, y) - sample(old, w, h, t.cell, x - c0 * t.cell, y - (t.nrows - r1) * t.cell);
-				if (Math.abs(d) < 1e-4 || stay?.(id, x, y)) continue;
-				changes.push(lift(st, id, d));
+				const move = own?.(id, x, y);
+				if (move === undefined && !this.follow) continue;
+				const d = move ?? sample(t.heights, t.ncols, t.nrows, t.cell, x, y) - sample(old, w, h, t.cell, x - c0 * t.cell, y - (t.nrows - r1) * t.cell);
+				if (Math.abs(d) < 1e-4) continue;
+				changes.push(lift(st, id, d, move === undefined));
 			}
 			st.apply(changes, true);
 		}

@@ -180,12 +180,12 @@ export class OutsideTool {
 		}
 	}
 
-	// Write the tinted satout as PNG next to its PAA (the satout path of the map files), convert it with Pal2PacE, and set the
+	// Write the tinted satout as PNG next to its PAA (the satout path of the map files), convert it to PAA, and set the
 	// satellite path of OutsideTerrain. The first save keeps the old PAA as .paa.bak.
-	async save(paa: string, exe: string, doc: ConfigDoc): Promise<string> {
+	async save(paa: string, exe: string | null, doc: ConfigDoc): Promise<string> {
 		const s = this.src;
 		if (!s) throw "No satout image";
-		if (!exe) throw "Set the PAA converter (Pal2PacE.exe) on the Export page first.";
+		if (exe === null) throw "Set the PAA converter on the Export page first.";
 		if (!/\.paa$/i.test(paa)) throw `The satout path must be a PAA file: ${paa}. Change it on the Map tab (Map files).`;
 		if (/^p:[\\/]a3[\\/]/i.test(paa)) throw `The satout path is a vanilla file: ${paa}. Set the satout of your map on the Map tab (Map files).`;
 		if (!onP(paa)) throw `The satout path must be on the work drive ${workDrive()} (the game root): ${paa}. Change it on the Map tab (Map files).`;

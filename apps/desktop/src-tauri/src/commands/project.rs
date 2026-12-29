@@ -41,9 +41,10 @@ pub(crate) fn set_undo_limits(sat_mb: usize, mask_mb: usize, heights_mb: usize, 
 /// Close the open map: the heights, the stamp, the Blend reference, the source mask image, layers.cfg, the mask, the satellite image, and the save versions. The model folders stay.
 /// The window loads the UI again after this ("New map": as a new start).
 #[tauri::command(async)]
-pub(crate) fn reset_state(terrain: State<'_, TerrainState>, input: State<'_, MaskInput>, mask: State<'_, MaskState>, sat: State<'_, SatState>, shade: State<'_, ShadeState>, blend: State<'_, BlendState>, saved: State<'_, Saved>) {
+pub(crate) fn reset_state(terrain: State<'_, TerrainState>, input: State<'_, MaskInput>, mask: State<'_, MaskState>, sat: State<'_, SatState>, shade: State<'_, ShadeState>, blend: State<'_, BlendState>, colors: State<'_, ColorState>, saved: State<'_, Saved>) {
 	*shade.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
 	*blend.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+	*colors.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
 	*input.0.lock().unwrap_or_else(PoisonError::into_inner) = (None, None, false);
 	*terrain.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
 	*terrain.1.lock().unwrap_or_else(PoisonError::into_inner) = None;

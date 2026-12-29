@@ -30,6 +30,11 @@ pub struct Brush {
 	pub paint: Paint,
 }
 
+/// The limits of a paint step: true for each pixel (x, y) that the step can change (see limits.rs).
+pub type Allow<'a> = &'a (dyn Fn(u32, u32) -> bool + Sync);
+/// No limits.
+pub const ALL: Allow = &|_, _| true;
+
 pub struct Mask {
 	pub width: u32,
 	pub height: u32,
@@ -50,6 +55,12 @@ pub(crate) fn rnd(x: u32, y: u32, seed: u32) -> f64 {
 	h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
 	h ^= h >> 31;
 	(h >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// The pixels that a brush line can change: x0, y0, x1, y1.
+pub fn line_box(a: [f64; 2], z: [f64; 2], b: &Brush) -> [i64; 4] {
+	let r = b.radius.max(0.5);
+	[(a[0].min(z[0]) - r).floor() as i64, (a[1].min(z[1]) - r).floor() as i64, (a[0].max(z[0]) + r).ceil() as i64 + 1, (a[1].max(z[1]) + r).ceil() as i64 + 1]
 }
 
 /// Brush strength from 0 to 1 at the distance d (0 to 1 of the radius): full in the hard part, then a linear fall to the edge.
@@ -190,6 +201,25 @@ impl Mask {
 		let (t, o) = self.s.index(x, y);
 		self.s.tiles[t][o]
 	}
+	/// Call `f` with the palette index of each run of equal pixels in the rectangle, row by row in each store tile.
+	pub(crate) fn each_run(&self, x0: u32, y0: u32, x1: u32, y1: u32, mut f: impl FnMut(u8)) {
+		for y in y0..y1 {
+			let mut x = x0;
+			while x < x1 {
+				let (t, o) = self.s.index(x, y);
+				let n = (TILE - x % TILE).min(x1 - x);
+				let row = &self.s.tiles[t][o..o + n as usize];
+				let mut last = None;
+				for &v in row {
+					if last != Some(v) {
+						f(v);
+						last = Some(v);
+					}
+				}
+				x += n;
+			}
+		}
+	}
 	/// Call `f(x, y, current, imported)` for each pixel in the rectangle. `Some(v)` sets the pixel.
 	fn apply(&mut self, r: [i64; 4], mut f: impl FnMut(u32, u32, u8, u8) -> Option<u8>) -> Option<Rect> {
 		self.s.apply(r, |x, y, cur, orig, out| match f(x, y, cur[0], orig[0]) {
@@ -213,14 +243,14 @@ impl Mask {
 	/// Paint one dab. In the hard part of the radius, opacity 1 sets each pixel. Elsewhere a pixel changes when its random value
 	/// is less than the brush strength. So each pixel keeps an exact palette color (a dithered edge).
 	pub fn dab(&mut self, cx: f64, cy: f64, b: &Brush, seed: u32) -> Option<Rect> {
-		self.line([cx, cy], [cx, cy], b, seed)
+		self.line([cx, cy], [cx, cy], b, seed, ALL)
 	}
 	/// Paint the brush along a line in one pass: the strength of a pixel comes from its distance to the line (the same as the dabs
 	/// along it, without the gaps between them). A pixel changes when its random value is less than the strength, so all lines of a
 	/// stroke (with the same seed) together never set a pixel two times. A large brush uses all CPU cores.
-	pub fn line(&mut self, a: [f64; 2], z: [f64; 2], b: &Brush, seed: u32) -> Option<Rect> {
+	pub fn line(&mut self, a: [f64; 2], z: [f64; 2], b: &Brush, seed: u32, allow: Allow) -> Option<Rect> {
 		let r = b.radius.max(0.5);
-		let rect = [(a[0].min(z[0]) - r).floor() as i64, (a[1].min(z[1]) - r).floor() as i64, (a[0].max(z[0]) + r).ceil() as i64 + 1, (a[1].max(z[1]) + r).ceil() as i64 + 1];
+		let rect = line_box(a, z, b);
 		let (hard, opacity, paint) = (b.hardness.clamp(0.0, 1.0), b.opacity.clamp(0.0, 1.0), b.paint);
 		self.apply_par(rect, |x, y, _, orig| {
 			let d = seg_dist([x as f64 + 0.5, y as f64 + 0.5], a, z).0 / r;
@@ -228,7 +258,7 @@ impl Mask {
 				return None;
 			}
 			let p = opacity * falloff(d, hard);
-			if p < 1.0 && rnd(x, y, seed) >= p {
+			if p < 1.0 && rnd(x, y, seed) >= p || !allow(x, y) {
 				return None;
 			}
 			Some(match paint {
@@ -242,7 +272,7 @@ impl Mask {
 		self.s.end_step();
 	}
 	/// Flood fill (4 neighbours) from one pixel: all connected pixels with the same value. This is one undo step.
-	pub fn fill(&mut self, x: u32, y: u32, paint: Paint) -> Option<Rect> {
+	pub fn fill(&mut self, x: u32, y: u32, paint: Paint, allow: Allow) -> Option<Rect> {
 		self.end_step();
 		if x >= self.width || y >= self.height {
 			return None;
@@ -278,7 +308,7 @@ impl Mask {
 				done[bit(x) / 64] |= 1 << (bit(x) % 64);
 				let (t, o) = self.s.index(x, sy);
 				let v = value(self, t, o);
-				if v != self.s.tiles[t][o] {
+				if v != self.s.tiles[t][o] && allow(x, sy) {
 					self.s.tile_mut(t)[o] = v;
 				}
 			}
@@ -389,8 +419,8 @@ impl Mask {
 		}
 	}
 	/// Fill a polygon (even-odd rule). A pixel is in the polygon when its centre is. Polygon and lasso use this. This is one undo step.
-	pub fn polygon(&mut self, pts: &[[f64; 2]], paint: Paint) -> Option<Rect> {
-		self.polygons(std::slice::from_ref(&pts.to_vec()), paint)
+	pub fn polygon(&mut self, pts: &[[f64; 2]], paint: Paint, allow: Allow) -> Option<Rect> {
+		self.rings(std::slice::from_ref(&pts.to_vec()), paint, allow)
 	}
 	/// Call `f(x, y, new, imported)` for each pixel that the last undo step changed (the new and the imported palette index).
 	pub fn last_changes(&self, mut f: impl FnMut(u32, u32, u8, u8)) {
@@ -485,12 +515,15 @@ impl Mask {
 	}
 	/// Paint the inside of each polygon (pixel coordinates), as one undo step.
 	pub fn polygons(&mut self, rings: &[Vec<[f64; 2]>], paint: Paint) -> Option<Rect> {
+		self.rings(rings, paint, ALL)
+	}
+	fn rings(&mut self, rings: &[Vec<[f64; 2]>], paint: Paint, allow: Allow) -> Option<Rect> {
 		self.end_step();
-		let r = rings.iter().filter_map(|pts| self.polygon_step(pts, paint)).fold(None, |a, b| Some(union(a, b)));
+		let r = rings.iter().filter_map(|pts| self.polygon_step(pts, paint, allow)).fold(None, |a, b| Some(union(a, b)));
 		self.end_step();
 		r
 	}
-	fn polygon_step(&mut self, pts: &[[f64; 2]], paint: Paint) -> Option<Rect> {
+	fn polygon_step(&mut self, pts: &[[f64; 2]], paint: Paint, allow: Allow) -> Option<Rect> {
 		if pts.len() < 3 {
 			return None;
 		}
@@ -509,7 +542,7 @@ impl Mask {
 			xs.sort_by(f64::total_cmp);
 			for s in xs.chunks_exact(2) {
 				let span = [(s[0] - 0.5).ceil() as i64, y as i64, (s[1] - 0.5).ceil() as i64, y as i64 + 1];
-				if let Some(d) = self.apply(span, |_, _, _, orig| Some(if let Paint::Color(c) = paint { c } else { orig })) {
+				if let Some(d) = self.apply(span, |x, y, _, orig| allow(x, y).then_some(if let Paint::Color(c) = paint { c } else { orig })) {
 					dirty = Some(union(dirty, d));
 				}
 			}
@@ -750,7 +783,7 @@ mod tests {
 		assert!((0..1300).all(|y| (0..1100).all(|x| r.get(x, y) == f(x, y))));
 		// The source image of a mask is the imported mask, without the paint changes.
 		let mut r = Mask::import(&path, &cfg).unwrap().0;
-		r.fill(0, 600, Paint::Color(2));
+		r.fill(0, 600, Paint::Color(2), ALL);
 		let src = r.source();
 		assert_eq!((src.width, src.height), (1100, 1300));
 		let (back, inexact) = Mask::import_rows(src.rows(), &cfg).unwrap();
@@ -864,7 +897,7 @@ mod tests {
 			opacity: 1.0,
 			paint: Paint::Color(2),
 		};
-		m.line([100.0, 100.0], [140.0, 100.0], &soft, 7);
+		m.line([100.0, 100.0], [140.0, 100.0], &soft, 7, ALL);
 		m.end_step();
 		let n = count(&m, 2);
 		let px = m.region(0, 0, 0, 512, 512);
@@ -900,21 +933,22 @@ mod tests {
 				paint: Paint::Color(2),
 			},
 			0,
+			ALL,
 		);
 		m.end_step();
 		assert_eq!(count(&m, 2), 600);
-		assert_eq!(m.fill(10, 10, Paint::Color(1)), Some([0, 0, 100, 600]));
+		assert_eq!(m.fill(10, 10, Paint::Color(1), ALL), Some([0, 0, 100, 600]));
 		assert_eq!(m.get(99, 599), 1);
 		assert_eq!(m.get(101, 0), 0);
 		assert_eq!(count(&m, 1), 100 * 600 + 550 * 600);
 		// Fill with the same color does nothing. Erase fills back to the import.
-		assert_eq!(m.fill(10, 10, Paint::Color(1)), None);
-		assert!(m.fill(10, 10, Paint::Erase).is_some());
+		assert_eq!(m.fill(10, 10, Paint::Color(1), ALL), None);
+		assert!(m.fill(10, 10, Paint::Erase, ALL).is_some());
 		assert_eq!(m.get(10, 10), 0);
 		m.undo();
 		assert_eq!(m.get(10, 10), 1);
 		// Triangle (0,0), (10,0), (0,10): pixel centres with x + y + 1 < 10.
-		let r = m.polygon(&[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Paint::Color(2)).unwrap();
+		let r = m.polygon(&[[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]], Paint::Color(2), ALL).unwrap();
 		assert_eq!(r, [0, 0, 9, 9]);
 		assert_eq!((m.get(0, 8), m.get(1, 8), m.get(4, 4), m.get(5, 4)), (2, 1, 2, 1));
 		assert_eq!(count(&m, 2), 600 + 45);
@@ -1007,7 +1041,7 @@ mod bench {
 			let t = std::time::Instant::now();
 			for i in 0..50 {
 				let x = 5000.0 + i as f64 * 20.0;
-				m.line([x, 5000.0], [x + 20.0, 5000.0], &b, 7);
+				m.line([x, 5000.0], [x + 20.0, 5000.0], &b, 7, ALL);
 			}
 			m.end_step();
 			eprintln!("radius {radius} hardness {hardness}: {:.2} ms for each 20 px segment", t.elapsed().as_secs_f64() * 1000.0 / 50.0);
