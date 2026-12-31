@@ -109,12 +109,6 @@ pub(crate) async fn game_export(
 	r?
 }
 
-/// Move files into a new folder. Gives the number of files.
-#[tauri::command]
-pub(crate) async fn move_files(files: Vec<PathBuf>, to: PathBuf) -> Result<usize, String> {
-	tauri::async_runtime::spawn_blocking(move || game::move_files(&files, &to)).await.map_err(|e| e.to_string())?
-}
-
 /// The path of the converter program. An empty text is the writer of the tool.
 fn converter(exe: &str) -> Option<&Path> {
 	(!exe.trim().is_empty()).then(|| Path::new(exe))

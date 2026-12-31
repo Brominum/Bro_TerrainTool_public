@@ -29,6 +29,10 @@ export interface Wall {
 	short?: [string, number];
 	corner?: Corner;
 	out?: boolean;
+	// A set of pieces that fit only on a grid: the pieces have no overlap and no gap, and all corners are 90 degrees. The ends of the mud
+	// wall are wider at the ground (0.68 m past the joint) than at the top (0.07 m), so each other distance or angle shows. On Takistan and
+	// Zargabad, 8500 joints have 0.00 m between the pieces.
+	grid?: boolean;
 	door?: string;
 	wealth?: [number, number];
 }
@@ -142,7 +146,7 @@ const greekSite: Wall[] = [
 ];
 
 // The mud wall of Takistan.
-const MUD: Partial<Wall> = { short: ["wall_l_2m5_ep1", 2.5], corner: { name: "wall_l_2m5_corner_ep1", at: [-0.975, 0.975], arms: [1.53, 1.53], first: 90 } };
+const MUD: Partial<Wall> = { grid: true, short: ["wall_l_2m5_ep1", 2.5], corner: { name: "wall_l_2m5_corner_ep1", at: [-0.975, 0.975], arms: [1.53, 1.53], first: 90 } };
 
 export const STYLES: Style[] = [
 	{
@@ -496,6 +500,7 @@ export interface WallKit {
 	short?: Pick & { length: number };
 	corner?: Corner & Pick;
 	out?: boolean;
+	grid?: boolean;
 	door?: Pick;
 	wealth: [number, number];
 }
@@ -550,7 +555,7 @@ export function resolveStyle(style: Style, find: (name: string) => string | unde
 		// A gate of two leaves needs both of them.
 		const gate = names(k.gate);
 		if (!panels.length) return [];
-		return [{ weight: k.weight, pitch: k.pitch, panels, bad: names(k.bad), pole: names(k.pole ? [k.pole] : [])[0], gate: gate.length === k.gate?.length ? gate : [], opening: k.opening, short: k.short && names([k.short[0]]).map((p) => ({ ...p, length: k.short![1] }))[0], out: k.out, corner: k.corner && names([k.corner.name]).map((p) => ({ ...k.corner!, ...p }))[0], door: names(k.door ? [k.door] : [])[0], wealth: k.wealth ?? [0, 1] }];
+		return [{ weight: k.weight, pitch: k.pitch, panels, bad: names(k.bad), pole: names(k.pole ? [k.pole] : [])[0], gate: gate.length === k.gate?.length ? gate : [], opening: k.opening, short: k.short && names([k.short[0]]).map((p) => ({ ...p, length: k.short![1] }))[0], out: k.out, grid: k.grid, corner: k.corner && names([k.corner.name]).map((p) => ({ ...k.corner!, ...p }))[0], door: names(k.door ? [k.door] : [])[0], wealth: k.wealth ?? [0, 1] }];
 	};
 	const flat = (l: Flat[]) => l.flatMap((d) => (find(d.name) !== undefined ? [{ ...d, model: find(d.name)! }] : []));
 	const roles = Object.fromEntries((["house", "block", "shed", "garage", "barn", "shop", "civic", "hall"] as Role[]).map((r) => [r, list(style.roles[r])])) as Record<Role, Pick[]>;

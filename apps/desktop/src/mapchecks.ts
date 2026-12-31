@@ -20,6 +20,8 @@ export interface Issue {
 	text: string;
 	// The model path of an object (see byModel).
 	model?: string;
+	// The number of its objects that were not in this group in the last check (see markNew).
+	fresh?: number;
 }
 
 export interface CheckGroup {
@@ -213,6 +215,15 @@ export function modelRole(path: string): "wire" | "bridge" | "rock" | null {
 // The distance from the edge (meters) for the road points that Move inside moves.
 export const ROAD_PAD = 2;
 
+// Give each issue the number of its objects that were not in the same group in the last check. Without a last check, nothing is new.
+// So the user sees the difference between a new problem and one that was there before (for example the last object of a model: its row
+// has a different text than the row of the model had).
+export function markNew(groups: CheckGroup[], last: CheckGroup[] | null): CheckGroup[] {
+	if (!last) return groups;
+	const before = new Map(last.map((g) => [g.key, new Set(g.items.flatMap((i) => i.ids))]));
+	return groups.map((g) => ({ ...g, items: g.items.map((i) => ({ ...i, fresh: i.ids.filter((id) => !before.get(g.key)?.has(id)).length })) }));
+}
+
 // The issues of each model as one issue with all their objects. A model with one issue, and an issue without a model, stay as they are.
 export function byModel(items: Issue[]): (Issue & { items?: Issue[] })[] {
 	const models = new Map<string | Issue, Issue[]>();
@@ -221,7 +232,7 @@ export function byModel(items: Issue[]): (Issue & { items?: Issue[] })[] {
 		if (list) list.push(i);
 		else models.set(i.model ?? i, [i]);
 	}
-	return [...models.values()].map((list) => (list.length === 1 ? list[0] : { ...list[0], ids: list.flatMap((i) => i.ids), text: `${list[0].model!.split(/[\\/]/).pop()} (${list.length} objects)`, items: list }));
+	return [...models.values()].map((list) => (list.length === 1 ? list[0] : { ...list[0], ids: list.flatMap((i) => i.ids), text: `${list[0].model!.split(/[\\/]/).pop()} (${list.length} objects)`, fresh: list.reduce((n, i) => n + (i.fresh ?? 0), 0), items: list }));
 }
 
 // The groups without the objects that were deleted after the check. An ID in `freed` can be a new object now: it counts only when the

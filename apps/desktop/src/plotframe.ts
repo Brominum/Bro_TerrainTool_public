@@ -85,6 +85,28 @@ export function inset(quad: number[][], p: number[]): number {
 	return least;
 }
 
+// `inset` for many points: a test if a point is more than `d` meters in the quad (a negative d: or not more than that far out of it).
+export function insetTest(quad: number[][], d: number): (p: number[]) => boolean {
+	const sides = quad.map((a, i) => {
+		const b = quad[(i + 1) % quad.length];
+		const [x, y] = [b[0] - a[0], b[1] - a[1]];
+		return [a[0], a[1], x, y, Math.hypot(x, y) || 1];
+	});
+	return (p) => {
+		for (const [ax, ay, x, y, l] of sides) if (!((x * (p[1] - ay) - y * (p[0] - ax)) / l > d)) return false;
+		return true;
+	};
+}
+
+// A point is in a convex, counterclockwise ring (inset > 0).
+export function has(quad: number[][], p: number[]): boolean {
+	for (let i = 0; i < quad.length; i++) {
+		const [a, b] = [quad[i], quad[i + 1 < quad.length ? i + 1 : 0]];
+		if (!((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0)) return false;
+	}
+	return true;
+}
+
 // The ground that a step or a cut at a corner takes from a quad: `ring` is the quad with three or two points in the place of one corner.
 // Counterclockwise.
 export function notch(quad: number[][], ring: number[][]): number[][][] {
@@ -96,6 +118,14 @@ export function notch(quad: number[][], ring: number[][]): number[][][] {
 	const k = [i, i + 1, i + 2, i + 3, i + 4, i + 5].find((x) => quad.includes(ring[(x + n - 1) % n]) && !quad.includes(ring[x % n]))!;
 	const [a, b, d] = [0, 1, 2].map((e) => ring[(k + e) % n]);
 	return [n > 5 ? [a, c, d, b] : [a, c, b]];
+}
+
+// The ground of a way from a to b, for the mask. It goes a little over its two ends.
+export function band(a: number[], b: number[], width: number): number[][] {
+	const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+	const [x, y] = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
+	const [e, w] = [width / 4, width / 2 + 0.3];
+	return [[-e, w], [-e, -w], [l + e, -w], [l + e, w]].map(([u, v]) => [a[0] + x * u - y * v, a[1] + y * u + x * v]);
 }
 
 // Rows of plants in a quad: `across` meters between the rows, `along` meters between two plants, `part` of the places have a plant.

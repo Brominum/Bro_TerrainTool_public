@@ -4,17 +4,20 @@
 // same seed gives the same result, and each part of a plot has its own random numbers: a change of the props does not move the houses.
 // The plots come first: a plot is a quad between two lines that go from the road into the land. Two plots that follow each other have
 // the same line between them, also along a curve. The roads come from the shapes (lines with a RoadsLib ID); each road ID has a tier
-// (main, side, track), and the settings choose the tiers that get plots.
+// (main, side, track), and the settings choose the tiers that get plots. The settlement goes up to a radius, or it stays in a boundary (see
+// boundary.ts).
+import { Boundary, EDGE, triangles } from "./boundary";
 import { grow, lineLength, nearest, overlap, pointAt, type Placement, type Road } from "./buildings";
-import { cornerPiece, fenceRun, onePole, whole } from "./fences";
+import { clash, entrance, households, onGrid, outline, type Drawn } from "./drawn";
+import { cornerPiece, fenceRun, onePole, PAST, TEE, whole } from "./fences";
 import { boxOf, Grid } from "./footprints";
-import { buildPlot, gateWidth, panel, thick, type Item, type PlotPlan, type Spec } from "./plot";
-import { across, byWeight, choose, inset, stand } from "./plotframe";
+import { buildPlot, gateWidth, inward, panel, thick, type Item, type PlotPlan, type Spec } from "./plot";
+import { across, band, byWeight, choose, has, inset, stand } from "./plotframe";
 import { FACE, JOBS, type Use } from "./settlescenes";
-import type { Kit, Pick, WallKit } from "./settlestyles";
+import type { Kit, Pick, Style, WallKit } from "./settlestyles";
 import { random } from "./shapes";
 import { merge } from "./toolstate";
-import { alleys, between, BLUNT, fields, leaning, stepped } from "./village";
+import { alleys, between, BLUNT, bump, fields, leaning, stepped } from "./village";
 import { merged, onSide, type Join } from "./walled";
 
 export type Tier = "main" | "side" | "track" | "none";
@@ -39,10 +42,19 @@ export interface SettleSettings {
 	footRoad: boolean;
 	footTurn: number;
 	footGap: number;
+	// The settlement goes up to the radius around the point, or it stays in a shape (SettleSaved.shape).
+	area: "radius" | "shape";
 	radius: number;
+	// The shape group whose polygons are drawn compounds ("": none), for the styles with walled compounds. The number of buildings in them
+	// (1: usual).
+	compounds: string;
+	compoundFill: number;
 	seed: number;
 	// 0 to 1: the part of the road sides with a plot, the wealth of the households, and the condition of the yards and the fences.
 	density: number;
+	// The distance from the road edge to the front side of a plot (meters: smallest, largest). -1: the usual distance of the style.
+	setbackMin: number;
+	setbackMax: number;
 	wealth: number;
 	condition: number;
 	// The tiers that get plots, and plots on the two sides of each road.
@@ -65,9 +77,10 @@ export interface SettleSettings {
 	maxSlope: number;
 	// The fence pieces stand straight up (pitch and roll 0). Off: they turn to the slope.
 	fenceUpright: boolean;
-	// Terrain: flatten under each building (footprint plus the margin), with the feather. The ground on the roads that are there can stay.
-	// Cut and fill on the new roads.
+	// Terrain: flatten each plot with its buildings, or only the ground under each building (footprint plus the margin), with the feather.
+	// The ground on the roads that are there can stay. Cut and fill on the new roads.
 	flatten: boolean;
+	flattenLots: boolean;
 	keepRoads: boolean;
 	margin: number;
 	feather: number;
@@ -95,9 +108,14 @@ export const DEFAULT_SETTLE: SettleSettings = {
 	footRoad: false,
 	footTurn: 0,
 	footGap: 0,
+	area: "radius",
 	radius: 150,
+	compounds: "",
+	compoundFill: 1,
 	seed: 1,
 	density: 0.7,
+	setbackMin: -1,
+	setbackMax: -1,
 	wealth: 0.5,
 	condition: 0.6,
 	tiers: ["main", "side", "track"],
@@ -115,9 +133,10 @@ export const DEFAULT_SETTLE: SettleSettings = {
 	maxSlope: 15,
 	fenceUpright: true,
 	flatten: true,
+	flattenLots: true,
 	keepRoads: true,
-	margin: 1,
-	feather: 4,
+	margin: 2,
+	feather: 20,
 	paint: true,
 	yardColor: -2,
 	wornColor: -2,
@@ -169,24 +188,33 @@ export interface SettlePlan {
 	fields: number;
 	// The new roads: the connector road and the side roads (local meters).
 	roads: number[][][];
+	// The drives that are roads: from the middle of the road to the gate.
+	driveways: number[][][];
+	// The number of drawn compounds, and the ones that are not used.
+	compounds: number;
+	refused: { ring: number[][]; why: string }[];
+	// The largest height difference of the ground in a drawn compound (meters).
+	fall: number;
 	// Footprints: the footprints without a building, the footprints with a random model, and the number of parts without space (each model overlaps a building, or no space for the gap).
 	missed?: number[][][];
 	poor?: number[][][];
 	skipped?: number;
 }
 
-export const emptyPlan = (): SettlePlan => ({ houses: [], sheds: [], yards: [], uses: [], fences: [], props: [], plants: [], decals: [], worn: [], beds: [], fields: 0, roads: [] });
+export const emptyPlan = (): SettlePlan => ({ houses: [], sheds: [], yards: [], uses: [], fences: [], props: [], plants: [], decals: [], worn: [], beds: [], fields: 0, roads: [], driveways: [], compounds: 0, refused: [], fall: 0 });
 
-// The arc intervals of a line that are within `r` meters of p (in steps of `step` meters).
-export function within(line: number[][], p: number[], r: number, step = 4): number[][] {
+// The arc intervals of a line that are within `r` meters of p.
+export const within = (line: number[][], p: number[], r: number) => spans(line, (q) => Math.hypot(q[0] - p[0], q[1] - p[1]) <= r);
+
+// The arc intervals of a line where `ok` is true for its points (in steps of `step` meters).
+function spans(line: number[][], ok: (q: number[]) => boolean, step = 4): number[][] {
 	const len = lineLength(line);
 	const out: number[][] = [];
 	let start: number | null = null;
 	let last = 0;
 	for (let a = 0; a <= len + step; a += step) {
 		const at = Math.min(a, len);
-		const { q } = pointAt(line, at);
-		const ins = Math.hypot(q[0] - p[0], q[1] - p[1]) <= r;
+		const ins = ok(pointAt(line, at).q);
 		if (ins) {
 			if (start === null) start = at;
 			last = at;
@@ -228,12 +256,26 @@ function quadToLine(quad: number[][], line: number[][], max: number): number {
 	return best;
 }
 
+// The range of the distance from the road edge to the plots (meters).
+export function setbackOf(s: SettleSettings, style: Style): [number, number] {
+	// A wall does not stand on the road edge.
+	const min = s.setbackMin < 0 ? style.verge[0] : Math.max(0.5, s.setbackMin);
+	return [min, Math.max(min, s.setbackMax < 0 ? style.verge[1] : s.setbackMax)];
+}
+// A plot that is farther from the road than this has a drive on open ground, and no other plot stands on it.
+const DRIVE = 3;
+// With the side roads on, the drive of a plot that is at least this far from the road is a road too, with cut and fill. Its mean grade is not
+// more than GRADE.
+const ROADWAY = 15;
+const GRADE = 0.2;
+
 // The use, the main building, and the size of a plot at the distance `t` (0 at the point, 1 at the radius).
 function spec(use: Use, kit: Kit, s: SettleSettings, rnd: () => number): Spec | null {
 	const near = (v: number) => Math.max(0, Math.min(1, v + (rnd() + rnd() - 1) * 0.35));
 	const [wealth, condition] = [near(s.wealth), near(s.condition)];
 	const st = kit.style;
-	const sp: Spec = { use, face: 180, width: 0, depth: 0, wealth, condition, job: choose(JOBS, (j) => j[1], rnd)![0], setback: 0, beside: 0, verge: st.verge[0] + (st.verge[1] - st.verge[0]) * rnd() };
+	const [v0, v1] = setbackOf(s, st);
+	const sp: Spec = { use, face: 180, width: 0, depth: 0, wealth, condition, job: choose(JOBS, (j) => j[1], rnd)![0], setback: 0, beside: 0, roadway: 0, verge: v0 + (v1 - v0) * rnd() };
 	const fence = (list: WallKit[]) => choose(list, (k) => (wealth >= k.wealth[0] && wealth <= k.wealth[1] ? k.weight : 0), rnd) ?? choose(list, (k) => k.weight, rnd);
 	const walled = st.walled && (use === "home" || use === "farm" || use === "block");
 	// Almost each compound has a wall.
@@ -305,22 +347,38 @@ function spec(use: Use, kit: Kit, s: SettleSettings, rnd: () => number): Spec | 
 	return sp;
 }
 
-// The use of the next plot of a kind of settlement. `count` has the number of plots of each use up to now.
-function useAt(kind: Kind, t: number, radius: number, count: Record<Use, number>, kit: Kit, rnd: () => number): Use {
+// Below this density, the plots become sparse quickly: single homes with a lot of land between them. Below LONELY, there is no shop and no
+// church: there is no village around them.
+const SPARSE = 0.3;
+const LONELY = 0.15;
+
+// The chance (0 to 1) of a plot at each place along a road, at the distance `t` from the point (0) to the radius (1). A sparse settlement has
+// no center: its homes are about as frequent at the edge as at the point.
+export function chance(density: number, t: number): number {
+	const full = (d: number) => Math.max(0.05, Math.min(1, d + 0.25 - 0.6 * t * (1.2 - d)));
+	const q = Math.max(0, density) / SPARSE;
+	return q >= 1 ? full(density) : q ** 1.2 * (q * full(SPARSE) + (1 - q) * 0.11);
+}
+
+// The parts of a road that are in the settlement: in this part of the radius, and in the boundary or next to it.
+type Along = (road: Road, part: number) => number[][];
+
+// The use of the next plot of a kind of settlement. `radius`: the size of the settlement. `count` has the number of plots of each use up to now. `lonely`: no shop and no church.
+function useAt(kind: Kind, t: number, radius: number, lonely: boolean, count: Record<Use, number>, kit: Kit, rnd: () => number): Use {
 	const has = (r: Pick[]) => r.length > 0;
 	const r = rnd();
 	const { shop, civic, barn, hall, block } = kit.roles;
 	if (kind === "industrial") return has(hall) && (r < 0.85 || t < 0.5) ? "hall" : "home";
 	if (kind === "farms") return has(barn) && (count.farm < Math.max(1, Math.round(radius / 110)) && (!count.farm || r < 0.6)) ? "farm" : r < 0.25 ? "orchard" : "home";
 	const homes = count.home + count.block;
-	if (has(civic) && radius >= 110 && count.civic < Math.max(1, Math.floor(radius / 260)) && homes >= 3 && t < 0.6 && r < 0.4) return "civic";
+	if (has(civic) && !lonely && radius >= 110 && count.civic < Math.max(1, Math.floor(radius / 260)) && homes >= 3 && t < 0.6 && r < 0.4) return "civic";
 	if (kind === "town") {
-		if (has(shop) && t < 0.65 && r < 0.12) return "shop";
+		if (has(shop) && !lonely && t < 0.65 && r < 0.12) return "shop";
 		if (has(block) && rnd() < 1.15 - 1.35 * t) return "block";
 		if (has(hall) && t > 0.75 && r > 0.92) return "hall";
 		return "home";
 	}
-	if (has(shop) && radius >= 90 && count.shop < Math.max(1, Math.floor(radius / 200)) && homes >= 1 && t < 0.5 && r < 0.5) return "shop";
+	if (has(shop) && !lonely && radius >= 90 && count.shop < Math.max(1, Math.floor(radius / 200)) && homes >= 1 && t < 0.5 && r < 0.5) return "shop";
 	if (has(barn) && t > 0.6 && r < 0.2) return "farm";
 	return r > 0.95 ? "orchard" : "home";
 }
@@ -330,22 +388,16 @@ function alleyUse(kind: Kind, t: number, kit: Kit, rnd: () => number): Use {
 	return rnd() < 0.05 ? "orchard" : kind === "town" && kit.roles.block.length && rnd() < 0.7 - 0.8 * t ? "block" : "home";
 }
 
-// A part of an alley from a to b, for the mask.
-function band(a: number[], b: number[], width: number): number[][] {
-	const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-	const [x, y] = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
-	const [e, w] = [width / 4, width / 2 + 0.3];
-	return [[-e, w], [-e, -w], [l + e, -w], [l + e, w]].map(([u, v]) => [a[0] + x * u - y * v, a[1] + y * u + x * v]);
-}
-
 // The side roads: from the roads into the land, about at right angles, with a small curve. They stay away from the other roads.
-function sideRoads(p: number[], s: SettleSettings, roads: SettleRoad[], width: number, clear: (q: number[]) => boolean, height: (x: number, y: number) => number | null, rnd: () => number): SettleRoad[] {
+function sideRoads(p: number[], s: SettleSettings, roads: SettleRoad[], along: Along, width: number, clear: (q: number[]) => boolean, height: (x: number, y: number) => number | null, rnd: () => number): SettleRoad[] {
 	const out: SettleRoad[] = [];
 	for (const r of roads) {
 		if (!s.tiers.includes(r.tier) || r.tier === "none") continue;
-		for (const [a0, a1] of within(r.line, p, s.radius * 0.85)) {
+		for (const [a0, a1] of along(r, 0.85)) {
 			let side = rnd() < 0.5 ? 1 : -1;
 			for (let a = a0 + 25 + rnd() * 40; a < a1 - 20; a += (75 + rnd() * 45) * Math.sqrt(s.plotSize), side = -side) {
+				// A sparse settlement has fewer side roads.
+				if (s.density < SPARSE && rnd() * SPARSE >= s.density) continue;
 				const { q, dir } = pointAt(r.line, a);
 				let yaw = Math.atan2(-dir[1] * side, dir[0] * side) + (rnd() - 0.5) * 0.4;
 				const bend = (rnd() - 0.5) * 0.09;
@@ -366,6 +418,20 @@ function sideRoads(p: number[], s: SettleSettings, roads: SettleRoad[], width: n
 	return out;
 }
 
+// The plot of a grid wall: a rectangle of an exact size on the front corners of a quad. With the side line of the last plot, it continues
+// from there in the same direction. `first`: the last plot is on the left.
+function square(q: number[][], width: number, depth: number, first: boolean, line?: Join): number[][] {
+	const turn = ([x, y]: number[]) => (first ? [y, -x] : [-y, x]);
+	const one = (a: number[], b: number[]) => [(b[0] - a[0]) / Math.hypot(b[0] - a[0], b[1] - a[1]), (b[1] - a[1]) / Math.hypot(b[0] - a[0], b[1] - a[1])];
+	const start = line?.[0] ?? q[first ? 0 : 1];
+	// `n`: into the land. `x`: along the front side, away from the start.
+	const x = line ? turn(one(line[0], line[1])) : one(start, q[first ? 1 : 0]);
+	const n = first ? [-x[1], x[0]] : [x[1], -x[0]];
+	const at = (u: number, v: number) => [start[0] + x[0] * u + n[0] * v, start[1] + x[1] * u + n[1] * v];
+	const [near, far] = [[line?.[0] ?? at(0, 0), at(0, depth)], [at(width, 0), at(width, depth)]];
+	return first ? [near[0], far[0], far[1], near[1]] : [far[0], near[0], near[1], far[1]];
+}
+
 // A ring with ragged sides, for the mask: a point each 1.5 m at most, moved by up to `m` meters.
 export function rough(ring: number[][], m: number, rnd: () => number): number[][] {
 	return ring.flatMap((a, i) => {
@@ -382,17 +448,32 @@ export function rough(ring: number[][], m: number, rnd: () => number): number[][
 // The settings of a saved settlement or recipe. A value of a wrong type becomes the default. One from before the styles has other names for the density and the fences.
 export function openSettings(saved: Partial<SettleSettings> & { densityCenter?: number; compound?: number }): SettleSettings {
 	const old = saved.style === undefined;
-	const s = merge({ ...DEFAULT_SETTLE, ...(old && { density: saved.densityCenter ?? DEFAULT_SETTLE.density, fences: saved.compound ?? DEFAULT_SETTLE.fences, wornColor: -1 }) }, saved);
+	// Settings from before the flat plots keep the pads under the buildings.
+	const s = merge({ ...DEFAULT_SETTLE, flattenLots: false, ...(old && { density: saved.densityCenter ?? DEFAULT_SETTLE.density, fences: saved.compound ?? DEFAULT_SETTLE.fences, wornColor: -1 }) }, saved);
 	return { ...s, kind: s.kind in KIND_PRESETS ? s.kind : DEFAULT_SETTLE.kind };
 }
 
 // The settlement plan for a point. `height` gives the terrain (null outside), `existing` the footprints of the buildings that are there,
 // `newWidth` the width of the new roads. `extra`: props of
-// the user, for the homes.
-export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], kit: Kit, extra: Pick[], height: (x: number, y: number) => number | null, existing: number[][][], newWidth: number): SettlePlan {
+// the user, for the homes. `area`: the boundary. The settlement is then as dense at the point, and as sparse at the corner that is farthest
+// from it, as at the center and the edge of a radius. Only the distance to the point counts: a long and narrow shape is not sparse along
+// its sides, and a road can be the boundary. `drawn`: the drawn compounds. They come before the other plots, which leave their ground free.
+export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], kit: Kit, extra: Pick[], height: (x: number, y: number) => number | null, existing: number[][][], newWidth: number, area?: Boundary, drawn: Drawn[] = []): SettlePlan {
 	// Smaller plots have no space for a house, and a size of 0 has no end.
-	const s = { ...wanted, plotSize: Math.max(0.25, wanted.plotSize) };
+	const s = { ...wanted, plotSize: Math.max(0.25, wanted.plotSize), ...(area && { radius: area.reach(p) }) };
+	const [v0, v1] = setbackOf(s, kit.style);
+	const along: Along = (r, part) => (area ? spans(r.line, (q) => area.near(q, r.width / 2 + v0 + EDGE)) : within(r.line, p, s.radius * part));
 	const out = emptyPlan();
+	// The drawn compounds of this settlement: more than half of the outline is in it.
+	const zones = (kit.style.walled ? drawn : []).flatMap((d) => {
+		const shape = new Boundary(d.ring);
+		const part = shape.sides.filter(([q]) => (area ? area.near(q) : Math.hypot(q[0] - p[0], q[1] - p[1]) < s.radius)).length / shape.sides.length;
+		if (part > 0 && part <= 0.5) out.refused.push({ ring: d.ring, why: "most of it is outside of the settlement" });
+		return part > 0.5 ? [{ ...d, shape }] : [];
+	});
+	// The drawn compounds that have their place.
+	const placed: Boundary[] = [];
+	const apart = (q: number[], d: number) => !zones.some((z) => z.shape.near(q, d));
 	const roads = [...given];
 	const main = random(s.seed);
 	// The connector road: when no road is near, a straight road from the point to the nearest point of a road.
@@ -403,10 +484,10 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 		out.roads.push(line);
 		roads.push({ line, width: newWidth, tier: "side" });
 	}
+	let lanes: SettleRoad[] = [];
 	if (s.lanes) {
-		const far = (q: number[]) => !existing.some((e) => inset(e, q) > -8 || e.some((c) => Math.hypot(c[0] - q[0], c[1] - q[1]) < 8));
-		const lanes = sideRoads(p, s, roads, newWidth, far, height, random(s.seed ^ 0x51de));
-		out.roads.push(...lanes.map((l) => l.line));
+		const far = (q: number[]) => (!area || area.near(q)) && apart(q, newWidth / 2 + 5) && !existing.some((e) => inset(e, q) > -8 || e.some((c) => Math.hypot(c[0] - q[0], c[1] - q[1]) < 8));
+		lanes = sideRoads(p, s, roads, along, newWidth, far, height, random(s.seed ^ 0x51de));
 		roads.push(...lanes);
 	}
 	const slope = Math.tan((s.maxSlope * Math.PI) / 180);
@@ -417,33 +498,41 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 	};
 	// The alleys of a walled village. More of them start near the point.
 	const at = (q: number[]) => Math.hypot(q[0] - p[0], q[1] - p[1]) / Math.max(1, s.radius);
-	const fill = (t: number) => Math.max(0.05, Math.min(1, s.density + 0.25 - 0.6 * t * (1.2 - s.density)));
+	const fill = (t: number) => chance(s.density, t);
+	// A sparse settlement also has fewer alleys, and fewer compounds along them.
+	const more = Math.min(1, s.density / SPARSE);
 	if (kit.style.walled && (s.kind === "village" || s.kind === "town")) {
 		const rnd = random(s.seed ^ 0x2f6b);
 		const used = roads.filter((r) => s.tiers.includes(r.tier) && r.tier !== "none");
 		const near = roads.filter((r) => (nearest([r], p)?.dist ?? Infinity) < s.radius + 60);
-		const clear = (q: number[]) => at(q) < 1 && !existing.some((e) => Math.abs(e[0][0] - q[0]) < 40 && Math.abs(e[0][1] - q[1]) < 40 && inset(e, q) > -3);
+		const clear = (q: number[]) => (area ? area.near(q) : at(q) < 1) && apart(q, 3) && !existing.some((e) => Math.abs(e[0][0] - q[0]) < 40 && Math.abs(e[0][1] - q[1]) < 40 && inset(e, q) > -3);
 		const rise = (a: number[], b: number[]) => {
 			const [h0, h1] = [height(a[0], a[1]), height(b[0], b[1])];
 			return h0 !== null && h1 !== null && h1 > 0.5 && Math.abs(h1 - h0) <= 0.22 * Math.hypot(b[0] - a[0], b[1] - a[1]);
 		};
-		const list = alleys(used.flatMap((road) => within(road.line, p, s.radius * 0.9).map(([a0, a1]) => ({ road, a0, a1 }))), near, s.kind === "town" ? 110 : 85, Math.sqrt(s.plotSize), (q) => rnd() < fill(at(q)) + 0.1, clear, rise, rnd);
-		roads.push(...list.map((a): SettleRoad => ({ ...a, tier: "side", alley: true })));
+		const list = alleys(used.flatMap((road) => along(road, 0.9).map(([a0, a1]) => ({ road, a0, a1 }))), near, s.kind === "town" ? 110 : 85, Math.sqrt(s.plotSize), (q) => rnd() < fill(at(q)) + 0.1 * more, clear, rise, rnd);
+		// An alley does not leave the boundary, or go through a drawn compound, to go to a road.
+		const out = ({ line }: (typeof list)[number]) => {
+			const [q, e] = line.slice(-2);
+			return (area && !area.near(e, EDGE)) || zones.some((z) => z.shape.crosses(q, e));
+		};
+		roads.push(...list.map((a): SettleRoad => ({ ...a, ...(out(a) && { line: a.line.slice(0, -1), through: false }), tier: "side", alley: true })));
 	}
 	// The plots, the footprints that are there, and the roads (in parts of 8 segments) in grids.
 	const quads = new Grid<number[][]>(64);
 	const blocks = new Grid<number[][]>(64);
 	for (const e of existing) blocks.add(boxOf(e), e);
-	const parts = new Grid<{ road: SettleRoad; line: number[][] }>(32);
+	const parts = new Grid<{ road: SettleRoad; line: number[][]; box: number[] }>(32);
 	const wide = (box: number[], m: number) => [box[0] - m, box[1] - m, box[2] + m, box[3] + m];
 	for (const road of roads) for (let i = 0; i + 1 < road.line.length; i += 8) {
 		const line = road.line.slice(i, i + 9);
-		parts.add(wide(boxOf(line), road.width / 2), { road, line });
+		// `box`: the ground near the part (see ahead).
+		parts.add(wide(boxOf(line), road.width / 2), { road, line, box: wide(boxOf(line), road.width / 2 + 0.6) });
 	}
 	// True when a ring is `m` meters or more from the edge of each road. `m` can be different for each road.
 	const offRoads = (ring: number[][], m: (o: SettleRoad) => number) => [...parts.near(wide(boxOf(ring), 1))].every((o) => quadToLine(ring, o.line, o.road.width / 2 + 1) >= o.road.width / 2 + m(o.road));
 	// `left` and `right`: the wall on the side of a plot. Two plots that follow each other have only one fence between them.
-	const plots: { plan: PlotPlan; left?: WallKit; right?: WallKit }[] = [];
+	const plots: { plan: PlotPlan; road?: SettleRoad; left?: WallKit; right?: WallKit }[] = [];
 	// The buildings in the wall lines.
 	const joins = new Grid<Join>(32);
 	const buildings = new Grid<number[][]>(32);
@@ -454,10 +543,23 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 		for (let d = 1; d < max; d++) {
 			const e = [q[0] + n[0] * d, q[1] + n[1] * d];
 			const box = [...e, ...e];
-			if ([...quads.near(box)].some((o) => inset(o, e) > 0) || [...blocks.near(box)].some((o) => inset(o, e) > 0) || [...parts.near(box)].some((o) => (nearest([{ line: o.line, width: 0 }], e)?.dist ?? Infinity) < o.road.width / 2 + 0.5)) return d;
+			if ([...quads.near(box)].some((o) => has(o, e)) || [...blocks.near(box)].some((o) => has(o, e)) || [...parts.near(box)].some((o) => e[0] > o.box[0] && e[1] > o.box[1] && e[0] < o.box[2] && e[1] < o.box[3] && nearest([{ line: o.line, width: 0 }], e, o.road.width / 2 + 0.5))) return d;
 		}
 		return max;
 	};
+	const streams = (seed: number) => (layer: string) => random((seed ^ [...layer].reduce((h, c) => Math.imul(h, 31) + c.charCodeAt(0), 7)) >>> 0);
+	// The ends of the drives of the drawn compounds, at the middle of the road or the alley.
+	const ends: number[][] = [];
+	for (const z of zones) {
+		const why = compound(z);
+		if (why) out.refused.push({ ring: z.ring, why });
+		else {
+			out.compounds++;
+			placed.push(z.shape);
+			const h = z.shape.sides.map(([q]) => height(q[0], q[1]) ?? 0);
+			out.fall = Math.max(out.fall, h.reduce((a, b) => Math.max(a, b)) - h.reduce((a, b) => Math.min(a, b)));
+		}
+	}
 	// The nearest roads come first: the shop and the church stand near the point. The alleys come after the roads.
 	const order = roads.map((r, k) => ({ r, k, d: nearest([r], p)?.dist ?? Infinity })).filter((x) => x.r.tier !== "none" && (x.r.alley || s.tiers.includes(x.r.tier)) && x.d < s.radius).sort((a, b) => Number(!!a.r.alley) - Number(!!b.r.alley) || a.d - b.d);
 	// A walled village: a second pass with small compounds fills the free parts of the alleys.
@@ -481,7 +583,7 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 			};
 			return [corner(l, verge), corner(e, verge), corner(e, verge + depth + skew[1]), corner(l, verge + depth + skew[0])];
 		};
-		for (const [a0, a1] of within(r.line, p, s.radius)) {
+		for (const [a0, a1] of along(r, 1)) {
 			for (const side of s.both ? [1, -1] : [1]) {
 				const start = Math.max(a0, Math.min(a1, mid));
 				// The first plot of the first row, when it begins at the start: the row to the other side can share its fence.
@@ -496,12 +598,12 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 					let alley: number[][] | null = null;
 					for (let guard = 0; guard < 2000 && (dir > 0 ? a < a1 : a > a0); guard++) {
 						const t = at(pointAt(r.line, a).q);
-						if (rnd() >= fill(t) + (r.alley ? 0.15 : 0)) {
+						if (rnd() >= fill(t) + (r.alley ? 0.15 * more : 0)) {
 							a += dir * (r.alley ? 4 + rnd() * 6 : 8 + rnd() * 16) * s.plotSize;
 							last = alley = null;
 							continue;
 						}
-						const use = tiny || r.alley ? alleyUse(s.kind, t, kit, rnd) : useAt(s.kind, t, s.radius, count, kit, rnd);
+						const use = tiny || r.alley ? alleyUse(s.kind, t, kit, rnd) : useAt(s.kind, t, area?.size ?? s.radius, s.density < LONELY, count, kit, rnd);
 						const sp = tiny ? [0, 1, 2].map(() => spec(use, kit, s, rnd)).reduce((x, y) => (x && y && y.width < x.width ? y : (x ?? y))) : spec(use, kit, s, rnd);
 						if (!sp) {
 							// No model for this use: the next pick can have another one.
@@ -511,7 +613,14 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 						// The front wall stands at the alley.
 						if (r.alley) sp.verge = 0.3 + rnd() * 0.4;
 						// About each second compound has an alley next to it: 2 to 4 m wide, for people and carts.
-						if (last && sp.family && last.plan.spec.family && rnd() < 0.5) {
+						// A grid wall shares a side only with the same type of wall: neighbors build with the same one.
+						const other = last?.plan.spec.wall;
+						if (sp.wall && other && !sp.wall.grid !== !other.grid) {
+							sp.wall = other;
+							if (!other.grid) [sp.width, sp.depth] = [whole(sp.width, other, gateWidth(other), 2), whole(sp.depth, other)];
+						}
+						const grid = !!sp.wall?.grid;
+						if (last && (grid !== !!last.plan.spec.wall?.grid || (sp.family && last.plan.spec.family && rnd() < 0.5))) {
 							const q = last.plan.quad;
 							alley = q;
 							last = null;
@@ -520,8 +629,22 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 							const { dir: d } = pointAt(r.line, a);
 							a += dir * (2 + rnd() * 2 + Math.max(0, ((back[0] - front[0]) * d[0] + (back[1] - front[1]) * d[1]) * dir));
 						}
-						// Plots in a row have the same front line.
+						// Plots in a row have the same front line. With a wide range of the setback, the rows are short.
+						if (last && !sp.family && v1 - v0 > DRIVE && rnd() < 0.5) {
+							a += dir * (1 + rnd() * 3);
+							last = null;
+						}
 						if (last) [sp.verge, sp.beside] = [verge, thick(last.plan.spec.wall)];
+						// The size of a plot with a grid wall is a number of whole pieces.
+						const [unit, arm] = [panel(sp.wall), Math.max(0, ...(sp.wall?.corner?.arms ?? []))];
+						if (grid) {
+							const fixed = gateWidth(sp.wall) + arm + (last ? TEE : arm);
+							sp.width = fixed + Math.max(2, Math.ceil((sp.width - fixed) / unit - 0.01)) * unit;
+							sp.ends = [arm, arm];
+							if (last) sp.ends[side * dir > 0 ? 0 : 1] = TEE;
+							sp.shared = last ? (side * dir > 0 ? 3 : 1) : undefined;
+						}
+						if (s.lanes && sp.verge >= ROADWAY) sp.roadway = newWidth;
 						const seed = Math.floor(rnd() * 2 ** 31);
 						// The back side of a yard is not always parallel to the road: one side can be longer by some panels.
 						const step = sp.wall?.pitch ?? 4;
@@ -548,17 +671,35 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 							if (f < (i ? 0 : 0.55)) return false;
 							let depth = sp.wall ? whole(sp.depth * f, sp.wall) : sp.depth * f;
 							if (!i && sp.wall && depth > fit + 0.01) depth -= panel(sp.wall);
-							const b = a + dir * sp.width;
+							// Not deeper than the last plot: the side of the last plot is the wall between the two.
+							if (grid) {
+								const most = last ? Math.hypot(last.plan.quad[2][0] - last.plan.quad[1][0], last.plan.quad[2][1] - last.plan.quad[1][1]) : Infinity;
+								depth = 2 * arm + Math.floor((Math.min(most, i ? depth : Math.min(depth, fit)) - 2 * arm) / unit + 0.01) * unit;
+								if (depth < 2 * arm + 2 * unit) return false;
+							}
+							let b = a + dir * sp.width;
+							// Far from a road with a curve, the front side has a different length than the part of the road.
+							if (sp.verge > DRIVE && !grid) for (let j = 0; j < 4; j++) {
+								const [q0, q1] = quadOf(a, b, side, depth, sp.verge, skew);
+								b = a + (b - a) * Math.max(0.5, Math.min(2, sp.width / (Math.hypot(q1[0] - q0[0], q1[1] - q0[1]) || 1)));
+							}
 							if (dir > 0 ? b > a1 + sp.width / 2 || b > total : b < a0 - sp.width / 2 || b < 0) return false;
 							const first = side * dir > 0;
 							const line: Join | undefined = last ? [last.plan.quad[first ? 1 : 0], last.plan.quad[first ? 2 : 3]] : undefined;
 							const form = (v: number) => {
 								const q = quadOf(a, b, side, depth, v, skew);
+								if (grid) return square(q, sp.width, depth, first, line);
 								// The side next to the last plot is a part of its side line.
 								if (sp.family) return leaning(q, depth, lean, [0, 1].map((i) => (i === longer ? step : 0)), first ? 0 : 1, line);
 								return last?.plan.spec.family ? leaning(q, depth, [0, 0], skew, first ? 0 : 1, line) : q;
 							};
 							let quad = form(sp.verge);
+							if (grid) {
+								// The row goes on in a straight line. The road can turn away from it.
+								const far = nearest([r], quad[first ? 1 : 0])!;
+								if (line && far.dist - r.width / 2 > sp.verge + 2.5) return false;
+								if (Math.abs(far.at - a) > 1) b = far.at;
+							}
 							// On the inner side of a curve, the front line comes too near to the road.
 							const short = r.width / 2 + Math.min(1, sp.verge) - [...parts.near(wide(boxOf(quad), 1))].reduce((d, o) => (o.road === r ? Math.min(d, quadToLine(quad, o.line, d)) : d), r.width / 2 + 1);
 							if (short > 0.05) {
@@ -567,23 +708,50 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 							}
 							const [front, back] = [Math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]), Math.hypot(quad[2][0] - quad[3][0], quad[2][1] - quad[3][1])];
 							if (back < front * (sp.family ? 0.5 : 0.6) || back > front * 1.7 || front < sp.width * 0.85) return false;
+							if (area && !area.holdsPlot(quad)) return false;
 							const small = grow(quad, -0.15);
 							// Between two plots that do not have the same side line, there is space for two fences.
 							const large = grow(quad, 0.5);
 							const box = boxOf(large);
 							if ([...quads.near(box)].some((q) => overlap(q, last?.plan.quad === q ? small : large)) || [...blocks.near(box)].some((e) => overlap(e, large))) return false;
 							if (!offRoads(quad, (o) => (o === r ? 0.3 : 0.8))) return false;
+							// The smallest setback also counts for the other roads, for example for the compounds at the start of an alley.
+							if (v0 > DRIVE && [...parts.near(wide(box, v0))].some((o) => o.road !== r && !o.road.alley && quadToLine(quad, o.line, o.road.width / 2 + v0) < o.road.width / 2 + v0 - 0.5)) return false;
 							if (!level(quad, slope * 1.4)) return false;
 							// A step only on a side that no other plot has: the next plot gets an alley then.
-							const ring = sp.family && sp.wall ? stepped(quad, sp.wall, notched, last || (a === start && dir > 0) ? (first ? [1, 2] : [0, 3]) : [0, 1, 2, 3]) : quad;
-							const made = buildPlot({ ...sp, depth, last: line && { side: line, wall: last!.plan.spec.wall } }, quad, ring, [...joins.near(wide(boxOf(quad), 1))], [...buildings.near(boxOf(quad))], kit, place, (layer) => random((seed ^ [...layer].reduce((h, c) => Math.imul(h, 31) + c.charCodeAt(0), 7)) >>> 0), use === "home" ? extra : [], (ring) => level(ring, slope), (ring) => offRoads(ring, () => 0.05));
+							const free = last || (a === start && dir > 0) ? (first ? [1, 2] : [0, 3]) : [0, 1, 2, 3];
+							let ring = sp.family && sp.wall && !grid ? stepped(quad, sp.wall, notched, free) : quad;
+							const build = (ring: number[][], part?: ReturnType<typeof bump>) => buildPlot({ ...sp, depth: part ? Math.hypot(part.quad[2][0] - part.quad[1][0], part.quad[2][1] - part.quad[1][1]) : depth, blocked: part?.blocked, pass: part?.pass, street: r, last: line && { side: line, wall: last!.plan.spec.wall } }, part?.quad ?? quad, ring, [...joins.near(wide(boxOf(quad), 1))], [...buildings.near(boxOf(quad))], kit, place, streams(seed), use === "home" ? extra : [], (ring) => level(ring, slope), (ring) => offRoads(ring, () => 0.05));
+							// A compound with a grid wall: a part that stands out, in place of a step.
+							const part = grid && sp.family && shape() < 0.6 ? bump(quad, sp.wall!, notched, free.length > 2 ? [1, 2, 3] : first ? [1, 2] : [2, 3]) : null;
+							let made = part && build(part.ring, part);
+							if (!part || !made || made.houses.length < sp.family!.length / 2 || made.misfit > 0.01) {
+								// The plain rectangle, when the other one has space for less than half of the houses, or when its pieces fit better.
+								const plain = build(ring);
+								const more = (plain?.houses.length ?? 0) - (made?.houses.length ?? 0);
+								if (!made || (plain && (more > 0 || (!more && plain.misfit < made.misfit - 0.01)))) made = plain;
+							}
+							if (part && made && made.quad === part.quad) [quad, ring] = [part.quad, part.ring];
 							if (!made) return false;
+							if (sp.verge > DRIVE) {
+								// Only the ground up to the road edge: the drives from the two sides meet in the middle of the road.
+								const far = 1 - r.width / 2 / (r.width / 2 + sp.verge);
+								const drives = made.drives.map(([a, b, c, d]) => [a, b, ...[[b, c], [a, d]].map(([p, q]) => p.map((v, i) => v + (q[i] - v) * far))]).map((q) => ({ q, box: boxOf(q) }));
+								if (drives.some(({ q, box }) => [...quads.near(box), ...blocks.near(box)].some((o) => overlap(o, q)) || [...parts.near(box)].some((o) => o.road !== r && quadToLine(q, o.line, 0.1) < 0.1))) return false;
+								if (made.roadway) {
+									// The flat ground of the plot is at about its mean height.
+									const h0 = height(made.roadway[0][0], made.roadway[0][1]);
+									const h1 = quad.reduce((t, q) => t + (height(q[0], q[1]) ?? NaN), 0) / 4;
+									if (h0 === null || !(Math.abs(h1 - h0) <= GRADE * sp.verge)) return false;
+								}
+								for (const { q, box } of drives) blocks.add(box, q);
+							}
 							quads.add(boxOf(quad), quad);
 							for (const j of made.joins) joins.add(boxOf(j), j);
 							for (const h of [...made.houses, ...made.sheds]) buildings.add(boxOf(h.ring), h.ring);
 							if (alley) made.worn.push(between(alley, quad, first));
 							alley = null;
-							const plot: (typeof plots)[number] = { plan: made, left: sp.wall, right: sp.wall };
+							const plot: (typeof plots)[number] = { plan: made, road: r, left: sp.wall, right: sp.wall };
 							// The side between this plot and the last one: the longer side has the fence. The props of the last plot are
 							// there, so a wall that is thicker than its wall does not come next to them.
 							if (last && last.plan.spec.wall && sp.wall) {
@@ -614,31 +782,25 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 			}
 		}
 	}
-	// The worn ground of the alleys, up to the last compound or to the road at their end.
+	// A sparse settlement does not keep a side road without a plot.
+	const used = new Set(plots.map((x) => x.road));
+	out.roads.push(...lanes.filter((l) => s.density >= SPARSE || used.has(l)).map((l) => l.line));
+	// The worn ground of the alleys, from the middle of the road up to the last compound or to the middle of the road at their end.
 	for (const { r } of order) {
 		if (!r.alley) continue;
 		const n = r.line.length;
-		const used = r.line.map((q) => [...quads.near([q[0] - 5, q[1] - 5, q[0] + 5, q[1] + 5])].some((o) => inset(o, q) > -r.width / 2 - 2));
+		const used = r.line.map((q, i) => ends.some((e) => toSegment(e, q, r.line[Math.min(i + 1, n - 1)]) < 3) || [...quads.near([q[0] - 5, q[1] - 5, q[0] + 5, q[1] + 5])].some((o) => inset(o, q) > -r.width / 2 - 2));
 		const end = r.through && used.includes(true) ? n - 1 : Math.min(n - 1, used.lastIndexOf(true) + 1);
-		// Not on the roads.
-		const free = (q: number[]) => ![...parts.near([...q, ...q])].some((o) => !o.road.alley && nearest([{ line: o.line, width: 0 }], q)!.dist < o.road.width / 2 + 0.5);
-		for (let i = 0; i < end; i++) {
-			const [a, b] = [r.line[i], r.line[i + 1]];
-			if (free(a) && free(b)) out.worn.push(band(a, b, r.width));
-			else for (let t = 0; t < 4; t++) {
-				const [c, d] = [t, t + 1].map((k) => a.map((v, j) => v + ((b[j] - v) * k) / 4));
-				if (free(c) && free(d)) out.worn.push(band(c, d, r.width));
-			}
-		}
+		for (let i = 0; i < end; i++) out.worn.push(band(r.line[i], r.line[i + 1], r.width));
 	}
 	// The fields of a walled village: against the outer walls of the compounds.
 	if (kit.field.length && s.kind !== "industrial") {
 		const rnd = random(s.seed ^ 0x7e1d);
-		const list = plots.filter((x) => x.plan.spec.family).map((x) => x.plan);
+		const list = plots.filter((x) => x.plan.spec.family && !x.plan.spec.shape).map((x) => x.plan);
 		const fits = (q: number[][]) => {
 			const large = grow(q, 0.5);
 			const box = boxOf(large);
-			return at(q[2]) < 1.15 && ![...quads.near(box)].some((o) => overlap(o, q)) && ![...blocks.near(box)].some((o) => overlap(o, large)) && offRoads(q, () => 1.6) && level(q, slope * 1.4) && (quads.add(boxOf(q), q), true);
+			return (area ? area.holds(q) : at(q[2]) < 1.15) && ![...quads.near(box)].some((o) => overlap(o, q)) && ![...blocks.near(box)].some((o) => overlap(o, large)) && offRoads(q, () => 1.6) && level(q, slope * 1.4) && (quads.add(boxOf(q), q), true);
 		};
 		const made = fields(list, Math.round(list.length * { village: 0.45, town: 0.15, farms: 0.9 }[s.kind] * (1.4 - s.density * 0.6)), kit, s.plants, fits, (a, b, wall, gap) => fenceRun(a, b, wall, gap ? [{ from: gap[0], to: gap[1], models: [] }] : [], s.condition, rnd), rnd);
 		out.fields = made.length;
@@ -658,7 +820,8 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 		out.props.push(...q.props);
 		out.plants.push(...q.plants);
 		out.decals.push(...q.decals);
-		out.worn.push(...q.worn);
+		out.worn.push(...q.worn, ...q.drives);
+		if (q.roadway) out.driveways.push(q.roadway);
 		out.beds.push(...q.beds);
 		for (const { a, b, wall, gap } of q.inner) out.fences.push(...fenceRun(a, b, wall, gap ? [{ from: gap[0], to: gap[1], models: [] }] : [], q.spec.condition, main));
 		const w = q.spec.wall;
@@ -676,20 +839,23 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 		// a building.
 		const cuts = ring.map((a, i) => {
 			const b = ring[(i + 1) % n];
-			const off = Math.hypot(a[0] - quad[0][0], a[1] - quad[0][1]);
+			const off = Math.hypot(a[0] - q.front[0][0], a[1] - q.front[0][1]);
 			const l = Math.hypot(b[0] - a[0], b[1] - a[1]);
 			const gates = i ? [] : q.gaps.map((g) => ({ ...g, from: g.from - off, to: g.to - off }));
 			const built = merged([...joins.near(wide(boxOf([a, b]), 1))].flatMap((j) => [onSide(a, b, j) ?? []]).filter((x): x is [number, number] => x.length > 0));
-			return [...gates, ...built.map(([from, to]) => ({ from: from < 0.05 ? 0 : from + 0.1, to: to > l - 0.05 ? l : to - 0.1, models: [] as Pick[] }))];
+			return [...gates, ...built.map(([from, to]) => ({ from: from < 0.05 ? 0 : from + 0.1, to: to > l - 0.05 ? l : to - 0.1, models: [] as Pick[], soft: true }))];
 		});
 		const length = ring.map((a, i) => Math.hypot(ring[(i + 1) % n][0] - a[0], ring[(i + 1) % n][1] - a[1]));
 		// The lengths that a corner piece fills, on the side before each corner and on the side after it. A corner piece stands between two
 		// sides of this plot with the same wall. There is none next to a building or a gate at the corner.
+		const inner = inward(ring);
 		const arms = ring.map((c, i): number[] => {
 			const p = (i + n - 1) % n;
 			const k = sides[i];
 			const before = sides[p];
 			const own = k ?? before;
+			if (own?.grid && !(k && before)) return [TEE, TEE];
+			if (own?.grid && q.spec.pass && inner[i]) return q.spec.pass.includes(i) ? [TEE, -PAST] : [-PAST, TEE];
 			// A wall that ends at the middle of the wall of a neighbor: the foot of the mud wall does not come out at the other side.
 			if (own?.corner && !(k && before)) return across(own.panels[0].info!, 0).width < own.pitch + 0.5 || [...quads.near([...c, ...c])].some((o) => o !== quad && o.some((e) => Math.hypot(e[0] - c[0], e[1] - c[1]) < 0.3)) ? [0, 0] : [0.3, 0.3];
 			if (!k?.corner || before !== k) return [0, 0];
@@ -704,27 +870,117 @@ export function plan(p: number[], wanted: SettleSettings, given: SettleRoad[], k
 		sides.forEach((k, i) => k && out.fences.push(...fenceRun(ring[i], ring[(i + 1) % n], k, cuts[i], q.spec.condition, main, [arms[i][1], arms[(i + 1) % n][0]])));
 	}
 	out.fences = onePole(out.fences, corners, [...kit.walls, ...kit.site, ...kit.inner]);
-	if (s.lamps) lamps(p, s, order.filter((x) => !x.r.alley).map((x) => x.r), plots.map((x) => x.plan), roads, kit, out);
+	if (s.lamps) lamps(s, along, (c) => (!area || area.near(c, EDGE)) && apart(c, 0.5), order.filter((x) => !x.r.alley).map((x) => x.r), plots.map((x) => x.plan), roads, kit, out);
 	return out;
+
+	// Make a drawn compound. The result is the reason when it is not used.
+	function compound(z: (typeof zones)[number]): string {
+		const rnd = random((s.seed ^ Math.imul(z.id, 0x9e3779b1)) >>> 0);
+		if (z.full) return "a different settlement is in it";
+		if (placed.some((o) => clash(o, z.shape))) return "it overlaps a different compound";
+		// A road in it, or a road that its wall would stand on.
+		const onRoad = (shape: Boundary) => [...parts.near(wide(boxOf(shape.ring), 1))].some((o) => o.line.slice(1).some((b, i) => {
+			const a = o.line[i];
+			const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 2));
+			return Array.from({ length: n + 1 }, (_, k) => a.map((v, j) => v + ((b[j] - v) * k) / n)).some((q) => shape.near(q, o.road.width / 2 - 1));
+		}));
+		if (onRoad(z.shape)) return "a road is in it or too near to it";
+		const box = boxOf(z.ring);
+		const near = existing.filter((e) => e.some((q) => q[0] > box[0] - 15 && q[0] < box[2] + 15 && q[1] > box[1] - 15 && q[1] < box[3] + 15));
+		const used = roads.filter((r) => r.tier !== "none");
+		// The way of a drive is free of the other compounds and of the buildings that are there.
+		const clear = (a: number[], b: number[]) => !zones.some((o) => o !== z && (o.shape.crosses(a, b) || o.shape.near(a))) && ![...blocks.near(boxOf([a, b]))].some((e) => overlap([a, b], e));
+		const ok = (ring: number[][]) => (s.flatten && s.flattenLots ? ring.every((q) => (height(q[0], q[1]) ?? 0) > 0.2) : level(ring, slope)) && offRoads(ring, () => 0);
+		let why = "";
+		let best: { made: PlotPlan; road?: SettleRoad; ring: number[][] } | undefined;
+		for (let i = 0; i < 6; i++) {
+			// The household, with a wall in each case.
+			const sp = spec("home", kit, { ...s, fences: 1 }, rnd);
+			if (!sp?.wall) return "the style has no walls";
+			let ring = outline(z.ring, sp.wall);
+			// A grid wall needs an outline that its pieces fit. Else the compound gets a different wall: its posts hide the other angles.
+			let square = ring && sp.wall.grid ? onGrid(ring, sp.wall) : null;
+			// It is a little different from the outline of the user: it does not go onto a road or into a neighbor.
+			const moved = square && new Boundary(square.ring, true);
+			if (moved && (onRoad(moved) || placed.some((o) => clash(o, moved)))) square = null;
+			if (ring && sp.wall.grid && (!square || i > 3)) {
+				const others = kit.walls.filter((k) => !k.grid);
+				const wall = choose(others, (k) => (sp.wealth >= k.wealth[0] && sp.wealth <= k.wealth[1] ? k.weight : 0), rnd) ?? choose(others, (k) => k.weight, rnd);
+				if (wall) [sp.wall, ring] = [wall, outline(z.ring, wall)];
+			} else if (square) ring = square.ring;
+			const pass = sp.wall.grid ? square?.pass.map((k) => square!.ring[k]) : undefined;
+			const way = ring && entrance(ring, sp.wall, used, clear);
+			if (!ring || !way) {
+				why = ring ? "no side is long enough for the gate" : "it is too small, or its sides cross";
+				continue;
+			}
+			const [a, b, c] = way.quad;
+			const family = households(ring, kit, s.compoundFill, rnd);
+			const mean = ring.reduce((t, q) => t + (height(q[0], q[1]) ?? NaN), 0) / ring.length;
+			const make = (road?: SettleRoad) => {
+				const verge = road ? Math.max(0, way.dist - road.width / 2) : 0;
+				const mid = [0, 1].map((k) => (way.ring[0][k] + way.ring[1][k]) / 2);
+				const start = road && nearest([road], mid)!.q;
+				const h = start && height(start[0], start[1]);
+				// As for the other plots: a long drive is a road, when it is not too steep.
+				const roadway = s.lanes && road && !road.alley && verge >= ROADWAY && typeof h === "number" && Math.abs(mean - h) <= GRADE * verge ? newWidth : 0;
+				const size = { width: Math.hypot(b[0] - a[0], b[1] - a[1]), depth: Math.hypot(c[0] - b[0], c[1] - b[1]) };
+				return buildPlot({ ...sp, ...size, main: family[0], family, verge, beside: 0, roadway, street: road, shape: new Boundary(way.ring, true), pass: pass?.map((q) => way.ring.indexOf(q)) }, way.quad, way.ring, [], [...near, ...[...buildings.near(wide(box, 1))]], kit, place, streams(Math.floor(rnd() * 2 ** 31)), extra, ok, (r) => offRoads(r, () => 0.05));
+			};
+			// The gate is not in the middle of its side: test the way again.
+			const free = ({ drives, spec }: PlotPlan) => drives.every(([a, b, c, d]) => {
+				const [from, to] = [[a, b], [c, d]].map(([p, q]) => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]);
+				const l = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
+				const out = from.map((v, k) => v + ((to[k] - v) / l) * Math.min(l, 1.8));
+				return !spec.shape!.crosses(out, to) && clear(out, to);
+			});
+			let made = make(way.road);
+			if (made && !free(made)) made = make();
+			if (!made) {
+				why = "no building has a place in it";
+				continue;
+			}
+			if (!best || made.misfit < best.made.misfit) best = { made, road: way.road, ring: way.ring };
+			if (made.misfit < 0.01) break;
+		}
+		if (best) {
+			const { made, road, ring } = best;
+			for (const j of made.joins) joins.add(boxOf(j), j);
+			for (const h of [...made.houses, ...made.sheds]) buildings.add(boxOf(h.ring), h.ring);
+			// The other plots stay 1.5 m away.
+			for (const t of [...triangles(ring), ...ring.map((q, i) => band(q, ring[(i + 1) % ring.length], 2.4)), ...made.drives]) blocks.add(boxOf(t), t);
+			for (const [, , c, d] of made.drives) ends.push(c.map((v, k) => (v + d[k]) / 2));
+			plots.push({ plan: made, road: made.spec.street && road, left: made.spec.wall, right: made.spec.wall });
+			count.home++;
+			return "";
+		}
+		return why;
+	}
 }
 
 // Street lamps along the roads with plots: on one side, near the road edge, nearer to each other near the point. A lamp does not stand in
 // front of a gate or on another road.
-function lamps(p: number[], s: SettleSettings, used: SettleRoad[], plots: PlotPlan[], roads: SettleRoad[], kit: Kit, out: SettlePlan) {
+function lamps(s: SettleSettings, along: Along, ok: (c: number[]) => boolean, used: SettleRoad[], plots: PlotPlan[], roads: SettleRoad[], kit: Kit, out: SettlePlan) {
 	const list = kit.parts.lamp ?? [];
 	const reach = { village: 0.65, town: 1, farms: 0.2, industrial: 0.9 }[s.kind];
 	if (!list.length || !plots.length) return;
 	const rnd = random(s.seed ^ 0x1a3f);
 	const one = byWeight(list, rnd)!;
 	const gates = plots.flatMap((q) => {
-		const [a, b] = q.quad;
+		const [a, b] = q.front;
 		const l = Math.hypot(b[0] - a[0], b[1] - a[1]);
 		return q.gaps.map((g) => ({ c: [a[0] + ((b[0] - a[0]) * (g.from + g.to)) / 2 / l, a[1] + ((b[1] - a[1]) * (g.from + g.to)) / 2 / l], r: (g.to - g.from) / 2 + 0.8 }));
 	});
+	// The plots near a place, for the tests below.
+	const grid = new Grid<PlotPlan>(64);
+	for (const x of plots) {
+		const b = boxOf(x.quad);
+		grid.add([b[0] - 40, b[1] - 40, b[2] + 40, b[3] + 40], x);
+	}
 	const front = FACE[one.model.split(/[\\/]/).pop()!.replace(/\.p3d$/i, "").toLowerCase()] ?? 180;
 	for (const r of used) {
 		const side = rnd() < 0.5 ? 1 : -1;
-		for (const [a0, a1] of within(r.line, p, s.radius * reach)) {
+		for (const [a0, a1] of along(r, reach)) {
 			for (let a = a0 + 6 + rnd() * 10; a < a1; a += 34 + rnd() * 8) {
 				for (const shift of [0, 3, -3, 6, -6, 9]) {
 					if (a + shift < a0 || a + shift > a1) continue;
@@ -732,12 +988,13 @@ function lamps(p: number[], s: SettleSettings, used: SettleRoad[], plots: PlotPl
 					const n = [-dir[1] * side, dir[0] * side];
 					const off = r.width / 2 + 0.75 - Math.max(0, across(one.info!, front).depth / 2 - 0.35);
 					const c = [q[0] + n[0] * off, q[1] + n[1] * off];
+					const plots = [...grid.near([...c, ...c])];
 					// The pole is at the end of the lamp that is away from the road. It does not stand in a fence.
 					const foot = off + Math.max(0, across(one.info!, front).depth / 2 - 0.35);
 					const pole = [q[0] + n[0] * foot, q[1] + n[1] * foot];
 					if (plots.some((x) => x.spec.wall && inset(x.quad, pole) > -thick(x.spec.wall) - 0.15)) continue;
 					// Only in the settlement: a plot is near.
-					if (!plots.some((x) => inset(x.quad, c) > -14) || gates.some((g) => Math.hypot(g.c[0] - c[0], g.c[1] - c[1]) < g.r + 1.2)) continue;
+					if (!ok(c) || !plots.some((x) => inset(x.quad, c) > -14) || gates.some((g) => Math.hypot(g.c[0] - c[0], g.c[1] - c[1]) < g.r + 1.2)) continue;
 					if (roads.some((o) => o !== r && quadToLine([[c[0] - 0.3, c[1] - 0.3], [c[0] + 0.3, c[1] - 0.3], [c[0] + 0.3, c[1] + 0.3], [c[0] - 0.3, c[1] + 0.3]], o.line, o.width) < o.width / 2 + 0.4)) continue;
 					if (out.props.some((x) => Math.hypot(x.x - c[0], x.y - c[1]) < 1.2)) continue;
 					const pl = stand(one, c, (Math.atan2(-n[0], -n[1]) * 180) / Math.PI - front, front);

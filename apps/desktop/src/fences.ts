@@ -1,14 +1,24 @@
 // The fences and walls of a settlement (pure part): the panels along a line, the corner pieces, and the poles. World meters.
 import { toWorld } from "./buildings";
 import { Grid } from "./footprints";
-import { debris, type Item } from "./plot";
+import { debris, panel, type Item } from "./plot";
 import { across, byWeight, stand } from "./plotframe";
 import type { Pick, WallKit } from "./settlestyles";
+
+// A grid wall (Wall.grid): a gap that does not show, and how far a piece goes into a building (meters).
+export const SLACK = 0.12;
+export const INTO = 0.9;
+// The distance from the middle of a wall to the end of a grid wall that comes to its side.
+export const TEE = 0.3;
+// The end of a grid wall that goes past the wall that comes to its side: at a part that stands out of the outline (see bump), the two
+// ends of the main wall have the 0.56 m between them that the corner pieces are longer than whole pieces.
+export const PAST = 0.282;
+type End = "corner" | "gate" | "building";
 
 // The panels of a wall family from a to b (world meters). The yard is on the left side of the direction. `gaps` are the parts without
 // panels, with the models of the gate or the door that stands there. The panels have the usual distance of the family: when the
 // length is not a number of whole panels, they stand a little closer. `trim`: the lengths at the two ends that corner pieces fill.
-export function fenceRun(a: number[], b: number[], kit: WallKit, gaps: { from: number; to: number; models: Pick[] }[], condition: number, rnd: () => number, trim = [0, 0]): Item[] {
+export function fenceRun(a: number[], b: number[], kit: WallKit, gaps: { from: number; to: number; models: Pick[]; soft?: boolean }[], condition: number, rnd: () => number, trim = [0, 0]): Item[] {
 	const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
 	const items: Item[] = [];
 	if (len < 0.5) return items;
@@ -35,9 +45,10 @@ export function fenceRun(a: number[], b: number[], kit: WallKit, gaps: { from: n
 	const wide = Math.max(...kit.panels.map((p) => Math.max(p.info!.footprint[2] - p.info!.footprint[0], p.info!.footprint[3] - p.info!.footprint[1])));
 	let pos = trim[0];
 	const cuts = [...gaps].sort((x, y) => x.from - y.from).map((g) => ({ ...g, from: Math.max(0, g.from), to: Math.min(len, g.to) }));
-	const run = (from: number, to: number) => {
+	const run = (from: number, to: number, soft: End[] = ["corner", "corner"]) => {
 		const l = to - from;
 		if (l <= 0) return;
+		if (kit.grid) return gridRun(from, to, soft);
 		const unit = kit.short?.length ?? kit.pitch;
 		// A panel that is much longer than the space goes into the gate. There, a pole stands at the gate.
 		if (l < unit * (kit.short ? 0.3 : 0.6)) return void (l > 0.25 && pole(from > trim[0] ? from : to));
@@ -68,8 +79,47 @@ export function fenceRun(a: number[], b: number[], kit: WallKit, gaps: { from: n
 		if (from > trim[0] || !trim[0]) pole(from);
 		if (to < len - trim[1] || !trim[1]) pole(to);
 	};
+	// The pieces of a grid wall have no gap and no overlap. A length that is not a number of whole pieces: the rest goes into the building at
+	// a `soft` end (up to INTO). What is left is one overlap, next to the last piece at that end, or at a corner. The pieces next to a gate
+	// do not move: their foot would go into the doorway.
+	const gridRun = (from: number, to: number, ends: End[]) => {
+		const soft = ends.map((e) => e === "building");
+		// The end that can move more: a building, then a corner.
+		const [a, b] = soft[0] === soft[1] && ends[0] !== ends[1] ? ends.map((e) => e !== "gate") : soft;
+		const unit = panel(kit);
+		const l = to - from;
+		if (l < SLACK) return;
+		const n = Math.max(1, Math.ceil((l - SLACK) / unit));
+		let rest = n * unit - l;
+		// A small gap stays at the soft end, or half of it at each end.
+		if (rest <= 0) [from, to] = a === b ? [from - rest / 2, to + rest / 2] : a ? [from - rest, to] : [from, to + rest];
+		else {
+			const at = soft.map((s) => (s ? Math.min(INTO, rest / (soft[0] && soft[1] ? 2 : 1)) : 0));
+			[from, to] = [from - at[0], to + at[1]];
+			rest = Math.max(0, rest - at[0] - at[1]);
+			// One piece between two ends that do not move.
+			if (n === 1 && rest > 0) [from, to] = a === b ? [from - rest / 2, to + rest / 2] : a ? [from - rest, to] : [from, to + rest];
+		}
+		if (!(rest > 0.01) || n === 1) rest = 0;
+		// The overlap is at the last piece: at the end of the run, or at its start. That piece is a short one.
+		const back = a && !b;
+		const free = rest ? n - 1 : n;
+		const per = Math.round(kit.pitch / unit);
+		const list = [...Array.from({ length: Math.floor(free / per) }, () => per), ...Array.from({ length: free % per }, () => 1)];
+		if (rnd() < 0.5) list.reverse();
+		let at = back ? to : from;
+		const place = (k: number, c: number) => put(k > 1 || !kit.short ? byWeight(kit.panels, rnd)! : kit.short, c, 0, kit.out);
+		for (const k of list) {
+			place(k, at + ((back ? -1 : 1) * k * unit) / 2);
+			at += (back ? -1 : 1) * k * unit;
+		}
+		if (rest) place(1, back ? from + unit / 2 : to - unit / 2);
+	};
+	let before: End = "corner";
 	for (const g of cuts) {
-		run(pos, g.from);
+		const end = g.soft ? "building" : "gate";
+		run(pos, g.from, [before, end]);
+		before = end;
 		const total = g.models.reduce((t, m) => t + m.info!.footprint[2] - m.info!.footprint[0], 0);
 		let at = (g.from + g.to - total) / 2;
 		for (const m of g.models) {
@@ -79,7 +129,7 @@ export function fenceRun(a: number[], b: number[], kit: WallKit, gaps: { from: n
 		}
 		pos = Math.max(pos, g.to);
 	}
-	run(pos, len - trim[1]);
+	run(pos, len - trim[1], [before, "corner"]);
 	return items;
 }
 

@@ -74,8 +74,7 @@ fn items<'a>(ch: &Class, clutter: impl Fn(&str) -> Option<&'a Class>) -> Vec<Ite
 /// shortcut: the clutter classes come from any vanilla world, not only from the parents of the world. A class name is the same class in
 /// each vanilla world. The Config tab uses the correct parent (worldClutter in mapconfig.ts), and shows the classes that are missing.
 pub fn layer_surfaces(root: &Class, files: &[Vec<String>], vanilla: &[Vanilla]) -> (Vec<Option<Vec<Item>>>, Option<f64>) {
-	let world = world_of(root);
-	let own = world.and_then(|w| w.class("Clutter"));
+	let own = world_of(root).and_then(|w| w.class("Clutter"));
 	let character = |n: &str| std::iter::once(root).chain(vanilla.iter().map(|v| &v.root)).find_map(|r| r.class("CfgSurfaceCharacters")?.class(n));
 	let clutter = |n: &str| match own {
 		Some(c) => c.class(n),
@@ -88,7 +87,9 @@ pub fn layer_surfaces(root: &Class, files: &[Vec<String>], vanilla: &[Vanilla]) 
 			Some(s.str("character").and_then(character).map(|ch| items(ch, clutter)).unwrap_or_default())
 		})
 		.collect();
-	(layers, world.and_then(|w| w.nums("clutterGrid")).and_then(|v| v.first().copied()))
+	// The last world with a value: a map without a class Clutter has its own grid too.
+	let grid = root.class("CfgWorlds").and_then(|w| w.classes().filter_map(|w| w.nums("clutterGrid")?.first().copied()).last());
+	(layers, grid)
 }
 
 /// The clutter of each layer from the text of a map config. A layer without a surface has no clutter.
@@ -130,8 +131,8 @@ pub fn load_vanilla(configs: &[std::path::PathBuf]) -> Vec<Vanilla> {
 pub fn vanilla_clutter(vanilla: &[Vanilla], paths: &[String]) -> Option<Vec<Item>> {
 	let folder = paths.iter().find_map(|p| vanilla_folder(p))?;
 	let prefer: Vec<&str> = match folder.as_str() {
-		"map_data" => vec!["map_altis", "map_stratis"],
-		"map_data_exp" => vec!["map_tanoa"],
+		"map_data" => vec!["map_altis", "map_stratis", "map_data"],
+		"map_data_exp" => vec!["map_tanoabuka", "map_data_exp"],
 		f => vec![f],
 	};
 	let rank = |v: &Vanilla| prefer.iter().position(|f| *f == v.folder).unwrap_or(prefer.len());
@@ -215,6 +216,20 @@ class CfgSurfaceCharacters {
 		let files = [vec!["m\\m_dirt_co.paa".to_string()]];
 		let n = |clutter: &str| layer_surfaces(&map(clutter), &files, std::slice::from_ref(&v)).0[0].as_ref().unwrap().len();
 		assert_eq!((n(""), n(r#"class Clutter { class GrassB { model="b.p3d"; }; };"#)), (1, 0));
+		// The grid of a world without a class Clutter.
+		assert_eq!(layer_surfaces(&map("clutterGrid=1.3;"), &files, &[]).1, Some(1.3));
+	}
+
+	#[test]
+	fn a_map_data_texture_has_the_surface_of_map_data() {
+		// The surface of Tanoa matches the texture too, and it can be first in the list.
+		let v = |f: &str, name: &str, files: &str| Vanilla {
+			folder: f.into(),
+			root: cfg::parse(&format!(r#"class CfgWorlds {{ class W {{ class Clutter {{ class {name} {{ model="{name}.p3d"; }}; }}; }}; }}; class CfgSurfaces {{ class S {{ files="{files}"; character="{name}Char"; }}; }}; class CfgSurfaceCharacters {{ class {name}Char {{ probability[]={{0.2}}; names[]={{"{name}"}}; }}; }};"#)).unwrap(),
+		};
+		let vanilla = [v("map_tanoabuka", "Fern", "gdt_forest_*"), v("map_data", "Pine", "gdt_forest_pine_*")];
+		let one = |p: &str| vanilla_clutter(&vanilla, &[p.to_string()]).unwrap()[0].model.clone();
+		assert_eq!((one("a3\\map_data\\gdt_forest_pine_co.paa"), one("a3\\map_data_exp\\gdt_forest_co.paa")), ("Pine.p3d".into(), "Fern.p3d".into()));
 	}
 
 	#[test]

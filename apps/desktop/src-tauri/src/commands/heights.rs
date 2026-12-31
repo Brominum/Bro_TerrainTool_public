@@ -190,6 +190,13 @@ pub(crate) async fn height_flatten_buildings(rings: Vec<Vec<[f64; 2]>>, margin: 
 	with_heights(&state, move |h| Ok(h.flatten_buildings(&rings, margin, feather, &roads))).await
 }
 
+/// Flatten the ground of whole plots with their buildings (local meters), as one undo step. The ground on the roads does not change.
+/// See Heights::flatten_lots.
+#[tauri::command]
+pub(crate) async fn height_flatten_lots(lots: Vec<height::Lot>, margin: f64, feather: f64, roads: Vec<height::Road>, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	with_heights(&state, move |h| Ok(h.flatten_lots(&lots, margin, feather, &roads))).await
+}
+
 /// Put the ground at the level of objects: a flat pad under each outline, as one undo step. The ground on the roads does not change.
 /// With `free`, the levels can move too. The result has the changed area and the level of each pad. See Heights::pads.
 #[tauri::command]
@@ -209,6 +216,14 @@ pub(crate) async fn height_offset(dh: f32, state: State<'_, TerrainState>) -> Re
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn height_road(lines: Vec<Vec<[f64; 2]>>, width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: Vec<Vec<[f64; 2]>>, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
 	with_heights(&state, move |h| Ok(h.roads(&lines, width, feather, smooth, max_slope, max_tilt, &keep))).await
+}
+
+/// Cut or fill along drives (local meters), as one undo step: each one goes from a road to a flat plot. The ground on the roads `beds` and
+/// in the outlines `keep` does not change. See Heights::drives.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn height_drives(lines: Vec<Vec<[f64; 2]>>, width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: Vec<Vec<[f64; 2]>>, beds: Vec<height::Road>, state: State<'_, TerrainState>) -> Result<Option<Rect>, String> {
+	with_heights(&state, move |h| Ok(h.drives(&lines, width, feather, smooth, max_slope, max_tilt, &keep, &beds))).await
 }
 
 /// Set the heights of the Deformer edits in a mission.sqm (text or binarized), as one undo step.

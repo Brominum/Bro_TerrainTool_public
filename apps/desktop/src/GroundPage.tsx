@@ -75,12 +75,13 @@ export function GroundBrowser({ doc, layers, mask, redraw }: { doc: ConfigDoc; l
 					const f = layers.find((x) => same(x.name, l.name));
 					const c = lc.find((x) => same(x.layer.name, l.name));
 					const sum = c?.character?.items.reduce((a, x) => a + x.p, 0) ?? 0;
-					const bad = !f?.picture ? "This layer has no texture" : doc.cfg?.world && (!c?.surface ? "No surface matches the texture" : c.classes.some((x) => !x) ? "Clutter classes are missing" : sum > MAX_SUM ? "The clutter probabilities add up to more than 1" : "");
+					const bad = !f?.picture ? "This layer has no texture" : f.noRvmat ? `The RVMAT ${l.material} is not on the disk` : doc.cfg?.world && (!c?.surface ? "No surface matches the texture" : c.classes.some((x) => !x) ? "Clutter classes are missing" : sum > MAX_SUM ? "The clutter probabilities add up to more than 1" : "");
 					return (
 						<li key={l.name} className={doc.layer === i ? "active" : ""} onClick={() => ((doc.layer = i), redraw())} title={bad || l.material}>
 							<span className="swatch" style={{ background: css(l.colors[0]) }} />
 							{f?.picture ? <Thumb path={f.picture} size={28} /> : <span className="thumb none" />}
 							<span className="name">{l.name}</span>
+							{c?.from === "vanilla" && !!c.character?.items.length && <span className="muted" title={`Vanilla clutter (${c.character.name})`}><Icon name="plant-line" /></span>}
 							{bad && <Icon name="error-warning-line" />}
 							<span className="muted">{shares ? pct(shares.get(l.name.toLowerCase()) ?? 0) : ""}</span>
 						</li>
@@ -201,6 +202,7 @@ function TexturePart({ doc, layer, material, file, look, editAll }: { doc: Confi
 				<div className="selectable muted">
 					{file?.picture ? file.files[0] : `No texture. The RVMAT ${material || "(empty)"} is not on the disk.`}
 					{pending && file?.picture && <div>Copy of {file.picture}. Save writes the files.</div>}
+					{file?.noRvmat && <div className="warn-text">The RVMAT {material} is not on the disk. The view uses the texture with the same name. The tile export needs the RVMAT: write the correct path in layers.cfg, or use Change texture.</div>}
 				</div>
 			</div>
 			<Btn icon="image-edit-line" on={open} onClick={() => setOpen(!open)} title="Select a ground texture from the asset folders. The 3D view shows it at once.">Change texture</Btn>
@@ -391,6 +393,7 @@ function ClutterPart({ doc, layers, file, models, meters, editAll, openClass }: 
 	return (
 		<>
 			<b className="sub">Clutter</b>
+			{l.from === "vanilla" && <div className="muted">{items.length ? `Using vanilla clutter (${l.character!.name}): config.cpp has no surface for this texture.` : `The vanilla surface ${l.surface!.cls} has no clutter.`}</div>}
 			<Patch texture={file.picture} repeat={meters} grid={grid} items={items.flatMap((it, i) => (l.classes[i] ? [{ model: l.classes[i].model, probability: it.p, scaleMin: l.classes[i].scaleMin, scaleMax: l.classes[i].scaleMax }] : []))} />
 			{items.map((it, i) => (
 				<div key={i} className="clutter-row">

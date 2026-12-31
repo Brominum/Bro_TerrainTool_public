@@ -1,9 +1,11 @@
 // The layout of a village of walled compounds (pure part of the settlement generator): the alleys from the roads into the land, the
 // outlines of the compounds, and the fields next to them. World meters, yaw in degrees clockwise from north.
 import { nearest, pointAt, type Road } from "./buildings";
+import { PAST, TEE } from "./fences";
 import { gateWidth, panel, type Item, type PlotPlan } from "./plot";
 import { byWeight, choose, range, rows, type Rnd } from "./plotframe";
 import type { Kit, WallKit } from "./settlestyles";
+import { segDist } from "./shapes";
 import type { Join } from "./walled";
 
 // The smallest distance between two alleys: two compounds have space between them.
@@ -34,18 +36,18 @@ export function alleys(from: { road: Road; a0: number; a1: number }[], roads: Ro
 			const n = [e[0] + Math.sin(yaw) * STEP, e[1] + Math.cos(yaw) * STEP];
 			if (!clear(n) || !rise(e, n)) break;
 			// Another road that is near: the alley goes to it.
-			const far = nearest(roads.filter((r) => r !== start), n);
+			const far = nearest(roads.filter((r) => r !== start), n, 24);
 			if (far && far.dist < 24) {
 				if (l > 16 && rise(n, far.q)) own.through = line.push(n, far.q) > 0;
 				break;
 			}
-			const other = nearest(out.filter((r) => r !== start), n);
+			const other = nearest(out.filter((r) => r !== start), n, APART);
 			// Not the start of an alley at the other side of the same road.
 			if (other && other.dist < APART && other.at > 1) {
 				if (l > 16 && rnd() < 0.4 && rise(n, other.q)) own.through = line.push(n, other.q) > 0;
 				break;
 			}
-			const back = l > 24 ? nearest([start], n) : null;
+			const back = l > 24 ? nearest([start], n, 20) : null;
 			if (back && back.dist < 20) break;
 			line.push(n);
 		}
@@ -105,7 +107,7 @@ export function stepped(quad: number[][], wall: WallKit, r: number[], free: numb
 	const more = (k: number) => (r[(c + k) % 4] * 7) % 1;
 	const set = (l: number[][]) => (c ? [...quad.slice(0, c), ...l, ...quad.slice(c + 1)] : [l[l.length - 1], ...quad.slice(1), ...l.slice(0, -1)]);
 	// A cut corner (one or two panels at 45 degrees): it looks like the round corners of old walls.
-	if (more(3) < 0.4) {
+	if (more(3) < 0.4 && !wall.grid) {
 		// With some space for the foot of a mud wall at the two ends (see BLUNT).
 		const d = (wall.pitch * (more(1) < 0.5 ? 1 : 2) + BLUNT * 2) / Math.SQRT2;
 		return Math.min(room(p), room(e)) > d ? set([toward(p, d), toward(e, d)]) : quad;
@@ -119,6 +121,50 @@ export function stepped(quad: number[][], wall: WallKit, r: number[], free: numb
 	if (!a || !b) return quad;
 	const [u, v] = [toward(p, a), toward(e, b)];
 	return set([u, u.map((x, i) => x + v[i] - o[i]), v]);
+}
+
+// The outline of a compound with a grid wall: a part that stands out in the middle of one of the `free` sides (1: right, 2: back, 3: left).
+// All its sides hold whole pieces. An outline with a step at a corner cannot do this: the two short sides are always 0.56 m off. Gives the
+// new box around it (a little smaller), the wall line, the ground of the box out of it, and `pass` (see Spec.pass).
+export function bump(quad: number[][], wall: WallKit, r: number[], free: number[]): { quad: number[][]; ring: number[][]; blocked: number[][][]; pass: number[] } | null {
+	const unit = panel(wall);
+	const arm = Math.max(0, ...(wall.corner?.arms ?? []));
+	const side = free[Math.floor(r[0] * free.length)];
+	if (side === undefined) return null;
+	const [o, e] = [quad[0], quad[1]];
+	const size = (a: number[], b: number[]) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+	const [w, h] = [size(o, e), size(quad[1], quad[2])];
+	const x = [(e[0] - o[0]) / w, (e[1] - o[1]) / w];
+	const at = (u: number, v: number) => [o[0] + x[0] * u - x[1] * v, o[1] + x[1] * u + x[0] * v];
+	// Along the side: `l` its length, `d` the depth of the part, `n` pieces before it, `m` pieces in its outer side.
+	const [l, deep] = side === 2 ? [w, h] : [h, w];
+	const count = Math.floor((l - 2 * arm) / unit + 0.01);
+	const k = 1 + Math.floor(r[1] * 2.99);
+	const d = TEE + arm + k * unit;
+	// The main part keeps two pieces and more, and the box gets a little smaller, so that the main part has whole pieces.
+	const main = 2 * arm + Math.floor((deep - d - 2 * arm) / unit + 0.01) * unit;
+	const m = 1 + Math.floor(r[2] * Math.max(1, count - 3));
+	const wide = 2 * arm + m * unit;
+	const open = count - m - 1;
+	if (main < 2 * arm + 2 * unit || open < 2) return null;
+	const n = 1 + Math.floor(r[3] * (open - 1));
+	const s0 = arm + n * unit - PAST;
+	const s1 = s0 + wide;
+	const all = main + d;
+	if (side === 2) {
+		const q = [quad[0], quad[1], at(w, all), at(0, all)];
+		const ring = [q[0], q[1], at(w, main), at(s1, main), at(s1, all), at(s0, all), at(s0, main), at(0, main)];
+		return { quad: q, ring, blocked: [[at(s1, main), at(w, main), q[2], at(s1, all)], [at(0, main), at(s0, main), at(s0, all), q[3]]], pass: [6] };
+	}
+	if (side === 1) {
+		const q = [quad[0], at(all, 0), at(all, h), quad[3]];
+		const ring = [q[0], at(main, 0), at(main, s0), at(all, s0), at(all, s1), at(main, s1), at(main, h), q[3]];
+		return { quad: q, ring, blocked: [[at(main, 0), q[1], at(all, s0), at(main, s0)], [at(main, s1), at(all, s1), q[2], at(main, h)]], pass: [5] };
+	}
+	const [a, b] = [w - all, w - main];
+	const q = [at(a, 0), quad[1], quad[2], at(a, h)];
+	const ring = [at(b, 0), q[1], q[2], at(b, h), at(b, s1), at(a, s1), at(a, s0), at(b, s0)];
+	return { quad: q, ring, blocked: [[at(a, s1), at(b, s1), at(b, h), q[3]], [q[0], at(b, 0), at(b, s0), at(a, s0)]], pass: [7] };
 }
 
 // The ground of the alley between two compounds, up to the back of the shorter one. `first`: the second one is on the right.
@@ -141,7 +187,14 @@ export interface Field {
 export function fields(compounds: PlotPlan[], count: number, kit: Kit, plants: number, fits: (quad: number[][]) => boolean, run: (a: number[], b: number[], wall: WallKit, gap: [number, number] | null) => Item[], rnd: Rnd): Field[] {
 	const out: Field[] = [];
 	// The sides of the compounds in a random order. The front sides look to a road.
-	const list = compounds.flatMap(({ quad }) => [1, 2, 3].map((i) => ({ a: quad[i], b: quad[(i + 1) % 4], key: rnd() * (i === 2 ? 0.7 : 1) }))).sort((x, y) => x.key - y.key);
+	const list = compounds.flatMap(({ quad, ring, spec }) => [1, 2, 3].flatMap((i) => {
+		const [a, b] = [quad[i], quad[(i + 1) % 4]];
+		const key = rnd() * (i === 2 ? 0.7 : 1);
+		if (!spec.blocked) return [{ a, b, key }];
+		// With a part that stands out: the walls that are on this side of the box around the compound.
+		const on = (q: number[]) => segDist(q[0], q[1], a, b) < 0.1;
+		return ring.flatMap((p, k) => (on(p) && on(ring[(k + 1) % ring.length]) ? [{ a: p, b: ring[(k + 1) % ring.length], key }] : []));
+	})).sort((x, y) => x.key - y.key);
 	for (const { a, b } of list) {
 		if (out.length >= count) break;
 		const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;

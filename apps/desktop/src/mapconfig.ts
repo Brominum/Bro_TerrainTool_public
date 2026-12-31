@@ -414,6 +414,8 @@ export interface LayerFiles {
 	files: string[];
 	// The texture file that has the picture of the layer now (a new texture is not in the map before the save).
 	picture?: string;
+	// The RVMAT of the layer is not on the disk. The texture is the one with the same name.
+	noRvmat?: boolean;
 }
 
 // A clutter class of the world for a model: the class that the world has, else a copy of the vanilla class with the model, else a new class

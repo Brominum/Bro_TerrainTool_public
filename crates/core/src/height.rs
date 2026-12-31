@@ -191,6 +191,13 @@ pub struct Pad {
 	pub level: f64,
 }
 
+/// The ground of a settlement plot (local meters): its outline, and the outlines of its buildings. See `Heights::flatten_lots`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Lot {
+	pub ring: Vec<[f64; 2]>,
+	pub buildings: Vec<Vec<[f64; 2]>>,
+}
+
 /// The distance between two convex rings, 0 when they touch or overlap.
 fn convex_dist(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
 	let edges = |r: &[[f64; 2]]| -> Vec<[[f64; 2]; 2]> { (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]]).collect() };
@@ -208,6 +215,54 @@ fn convex_dist(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
 	let near = |pts: &[[f64; 2]], edges: &[[[f64; 2]; 2]]| pts.iter().flat_map(|p| edges.iter().map(move |e| crate::mask::seg_dist(*p, e[0], e[1]).0)).fold(f64::MAX, f64::min);
 	near(a, &eb).min(near(b, &ea))
 }
+
+/// True when a point is in a ring.
+fn in_ring(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+	let mut c = false;
+	for (i, a) in ring.iter().enumerate() {
+		let z = ring[(i + 1) % ring.len()];
+		if (a[1] > p[1]) != (z[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (z[1] - a[1]) * (z[0] - a[0]) {
+			c = !c;
+		}
+	}
+	c
+}
+
+/// The ground that a drive does not change because a road is between them: without this, a wide feather also changes the other side of the
+/// road that the drive starts from.
+struct Shade {
+	/// The drive without the part on a road.
+	line: Vec<[f64; 2]>,
+	/// The segments of the roads near it.
+	beds: Vec<[[f64; 2]; 2]>,
+}
+
+impl Shade {
+	fn new(line: &[[f64; 2]], beds: &[Road], reach: f64) -> Shade {
+		let near = |p: [f64; 2], w: &[[f64; 2]]| crate::mask::seg_dist(p, w[0], w[1]).0;
+		let length: f64 = line.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+		let mid = line[line.len() / 2];
+		let beds: Vec<[[f64; 2]; 2]> = beds.iter().flat_map(|b| b.line.windows(2)).filter(|w| near(mid, w) <= length + reach).map(|w| [w[0], w[1]]).collect();
+		let mut points: Vec<[f64; 2]> = Vec::new();
+		for w in line.windows(2) {
+			let n = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]).ceil().max(1.0) as usize;
+			points.extend((0..=n).map(|i| [0, 1].map(|k| w[0][k] + (w[1][k] - w[0][k]) * i as f64 / n as f64)));
+		}
+		// 1 m from the center line of a road is enough: then the side of the road is clear.
+		let first = points.iter().position(|p| beds.iter().all(|w| near(*p, w) >= 1.0)).unwrap_or(0);
+		Shade { line: points.split_off(first), beds }
+	}
+	/// True when a road goes between a point and the nearest point of the drive.
+	fn hides(&self, p: [f64; 2]) -> bool {
+		let far = |q: &[f64; 2]| (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2);
+		let Some(q) = self.line.iter().copied().min_by(|a, b| far(a).total_cmp(&far(b))) else { return false };
+		let side = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+		self.beds.iter().any(|&[a, b]| (side(a, b, p) > 0.0) != (side(a, b, q) > 0.0) && (side(p, q, a) > 0.0) != (side(p, q, b) > 0.0))
+	}
+}
+
+/// The outlines and the roads whose ground stays. See `Heights::drives`.
+type Hold<'a> = (&'a [Vec<[f64; 2]>], &'a [Road]);
 
 /// Heights along a line: distance from the start, height.
 struct Profile(Vec<(f64, f64)>);
@@ -316,12 +371,16 @@ type Cells = Vec<(usize, usize, f64)>;
 struct Area {
 	cells: Cells,
 	level: f64,
+	/// A plot: a road counts more than its floor, but not in its buildings (distance below 0).
+	lot: bool,
 }
 
 /// One cell of the mask of all flat areas. See `Heights::flatten_areas`.
 struct Spot {
 	/// The area that the cell is in (its floor).
 	floor: Option<usize>,
+	/// The floor counts more than a road and than the open ground of a plot.
+	firm: bool,
 	/// An area that reaches this cell.
 	area: usize,
 	/// 1 - the mask: the product of 1 - weight of all areas (0: full change, 1: no change).
@@ -748,11 +807,34 @@ impl Heights {
 		let areas: Vec<Area> = rings.iter().filter_map(|ring| self.polygon_cells(ring, margin + f)).collect();
 		self.flatten_areas(&areas, margin, f, true, roads).0
 	}
+	/// `flatten_buildings` for whole plots: the ground in the outline of each plot and under its buildings is one flat area. The ground
+	/// on `roads` does not change, also in a plot, but a building on it counts more.
+	pub fn flatten_lots(&mut self, lots: &[Lot], margin: f64, feather: f64, roads: &[Road]) -> Option<Rect> {
+		let (margin, f) = (margin.max(0.0), feather.max(0.0));
+		let areas: Vec<Area> = lots
+			.iter()
+			.filter_map(|l| {
+				let area = self.polygon_cells(&l.ring, margin + f);
+				let buildings: Vec<Area> = l.buildings.iter().filter_map(|b| self.polygon_cells(b, margin + f)).collect();
+				let level = area.as_ref().or(buildings.first())?.level;
+				let mut cells: std::collections::HashMap<(usize, usize), f64> = std::collections::HashMap::new();
+				let all = area.iter().flat_map(|a| &a.cells).copied().chain(buildings.iter().flat_map(|b| &b.cells).map(|&(c, r, d)| (c, r, if d <= 0.0 { -1.0 } else { d })));
+				for (c, r, d) in all {
+					let e = cells.entry((c, r)).or_insert(d);
+					*e = e.min(d);
+				}
+				let mut cells: Cells = cells.into_iter().map(|((c, r), d)| (c, r, d)).collect();
+				cells.sort_unstable_by_key(|q| (q.1, q.0));
+				Some(Area { cells, level, lot: true })
+			})
+			.collect();
+		self.flatten_areas(&areas, margin, f, true, roads).0
+	}
 	/// Make flat areas in the ground, as one undo step. The floor of each area is flat. Where floors overlap, the lowest level counts.
 	/// All areas together make a mask: 1 in the areas and up to `margin` meters from them, then it falls to 0 across `feather` meters.
 	/// Where feathers overlap, the mask is higher than each of them. The mask tells how much the ground can change. The heights come
 	/// from one solution for all areas that touch each other (`Net`), so the space between two floors gets an even slope.
-	/// `free`: the levels of the floors can move too. The result also has the new level of each area. The ground on `roads` does not change (a floor on a road counts more).
+	/// `free`: the levels of the floors can move too. The result also has the new level of each area. The ground on `roads` does not change (a floor on a road counts more, but not the open ground of a plot).
 	fn flatten_areas(&mut self, areas: &[Area], margin: f64, feather: f64, free: bool, roads: &[Road]) -> (Option<Rect>, Vec<f64>) {
 		self.end_step();
 		let mut spots: std::collections::HashMap<(usize, usize), Spot> = std::collections::HashMap::new();
@@ -767,9 +849,11 @@ impl Heights {
 		}
 		for (i, a) in areas.iter().enumerate() {
 			for &(c, r, d) in a.cells.iter().filter(|q| q.2 <= 0.0 || q.2 < margin + feather) {
-				let s = spots.entry((c, r)).or_insert(Spot { floor: None, area: i, stay: 1.0, near: f64::MAX, road: false });
-				if d <= 0.0 && s.floor.is_none_or(|f| a.level < areas[f].level) {
+				let s = spots.entry((c, r)).or_insert(Spot { floor: None, firm: false, area: i, stay: 1.0, near: f64::MAX, road: false });
+				let firm = d <= 0.0 && (!a.lot || d < 0.0);
+				if d <= 0.0 && s.floor.is_none_or(|f| (firm && !s.firm) || (firm == s.firm && a.level < areas[f].level)) {
 					s.floor = Some(i);
+					s.firm = firm;
 				}
 				s.stay *= if d <= margin { 0.0 } else { 1.0 - feather_weight((d - margin) / feather) };
 				s.near = s.near.min(d.max(0.0));
@@ -792,7 +876,7 @@ impl Heights {
 					for (c, r, x, y, _) in self.cells((a[0] + z[0]) / 2.0, (a[1] + z[1]) / 2.0, len / n as f64 / 2.0 + half + self.cellsize, 1.0) {
 						if crate::mask::seg_dist([x, y], a, z).0 <= half {
 							if let Some(s) = spots.get_mut(&(c, r)) {
-								s.road = s.floor.is_none();
+								s.road = !s.firm;
 							}
 						}
 					}
@@ -853,9 +937,9 @@ impl Heights {
 			.map(|&q| {
 				let s = &spots[&q];
 				let at = match s.floor {
+					_ if s.road => At::Fixed(self.get(q.0, q.1) as f64),
 					Some(f) if free => *floors.entry(f).or_insert_with(|| At::Node(net.node(areas[f].level, areas[f].level, 0.0))),
 					Some(f) => *floors.entry(f).or_insert(At::Fixed(areas[f].level)),
-					None if s.road => At::Fixed(self.get(q.0, q.1) as f64),
 					None => {
 						let h = self.get(q.0, q.1) as f64;
 						// Never 0: a cell between NODATA cells can have no links.
@@ -913,16 +997,6 @@ impl Heights {
 		if ring.len() < 3 {
 			return None;
 		}
-		let inside = |p: [f64; 2]| {
-			let mut c = false;
-			for (i, a) in ring.iter().enumerate() {
-				let z = ring[(i + 1) % ring.len()];
-				if (a[1] > p[1]) != (z[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (z[1] - a[1]) * (z[0] - a[0]) {
-					c = !c;
-				}
-			}
-			c
-		};
 		let edge = |p: [f64; 2]| (0..ring.len()).map(|i| crate::mask::seg_dist(p, ring[i], ring[(i + 1) % ring.len()]).0).fold(f64::MAX, f64::min);
 		let (lo, hi) = ring
 			.iter()
@@ -935,7 +1009,7 @@ impl Heights {
 			if h == self.nodata {
 				continue;
 			}
-			if inside([x, y]) {
+			if in_ring(ring, [x, y]) {
 				sum += h;
 				n += 1;
 				out.push((c, row, 0.0));
@@ -946,7 +1020,7 @@ impl Heights {
 				}
 			}
 		}
-		(n > 0).then(|| Area { cells: out, level: sum / n as f64 })
+		(n > 0).then(|| Area { cells: out, level: sum / n as f64, lot: false })
 	}
 	/// Put the ground at the level of each pad, as one undo step. All terrain triangles that touch the outline become flat, also when the
 	/// cells are larger than the pad. The ground is nearly flat up to `grow` meters from the outline where no other pad is near. Then the change
@@ -980,7 +1054,7 @@ impl Heights {
 					}
 				}
 			}
-			Area { cells, level: p.level }
+			Area { cells, level: p.level, lot: false }
 		};
 		let areas = crate::par_map(good.len(), |k| area(&pads[good[k]]));
 		let (r, moved) = self.flatten_areas(&areas, grow, f, free, roads);
@@ -1005,6 +1079,16 @@ impl Heights {
 	/// change falls to 0 at the building.
 	#[allow(clippy::too_many_arguments)]
 	pub fn roads(&mut self, lines: &[Vec<[f64; 2]>], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: &[Vec<[f64; 2]>]) -> Option<Rect> {
+		self.cut_lines(lines, width, feather, smooth, max_slope, max_tilt, keep, None)
+	}
+	/// `roads` for drives: each line goes from a road to a flat plot. The ground on the roads `beds` does not change, as the ground in the
+	/// outlines `keep` (plots). A line has the height of the road and of the plot where it touches them, so there is no step.
+	#[allow(clippy::too_many_arguments)]
+	pub fn drives(&mut self, lines: &[Vec<[f64; 2]>], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: &[Vec<[f64; 2]>], beds: &[Road]) -> Option<Rect> {
+		self.cut_lines(lines, width, feather, smooth, max_slope, max_tilt, keep, Some(beds))
+	}
+	#[allow(clippy::too_many_arguments)]
+	fn cut_lines(&mut self, lines: &[Vec<[f64; 2]>], width: f64, feather: f64, smooth: f64, max_slope: f64, max_tilt: f64, keep: &[Vec<[f64; 2]>], beds: Option<&[Road]>) -> Option<Rect> {
 		self.end_step();
 		let mut blend = Blend::new(width.max(0.0) / 2.0, feather.max(0.0), self.cellsize);
 		// The distance from each cell to the nearest line. In a bend and between two lines, the change can go a little farther than
@@ -1015,9 +1099,10 @@ impl Heights {
 		let mut lines: Vec<_> = lines.iter().filter(|l| l.len() > 1).collect();
 		lines.sort_by(|a, b| length(b).total_cmp(&length(a)));
 		for line in lines {
-			let profile = self.profile(line, smooth, max_slope, &blend);
+			let profile = self.profile(line, smooth, max_slope, &blend, beds.map(|b| (keep, b)));
 			let mut at = 0.0;
 			let mut samples: Vec<Sample> = Vec::new();
+			let shade = beds.map(|b| Shade::new(line, b, reach));
 			for w in line.windows(2) {
 				let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
 				let len = dx.hypot(dy);
@@ -1034,7 +1119,7 @@ impl Heights {
 					let (a, z) = (point(i as f64 / n as f64), point((i + 1) as f64 / n as f64));
 					for (c, r, x, y, _) in self.cells((a[0] + z[0]) / 2.0, (a[1] + z[1]) / 2.0, len / n as f64 / 2.0 + reach + self.cellsize, 1.0) {
 						let d = crate::mask::seg_dist([x, y], a, z).0;
-						if d <= reach {
+						if d <= reach && !shade.as_ref().is_some_and(|s| s.hides([x, y])) {
 							let e = near.entry((c, r)).or_insert(f64::MAX);
 							*e = e.min(d);
 						}
@@ -1049,6 +1134,24 @@ impl Heights {
 			if near.contains_key(&(c, r)) {
 				let e = walls.entry((c, r)).or_insert(f64::MAX);
 				*e = e.min(d);
+			}
+		}
+		// The same for the roads that stay.
+		for road in beds.unwrap_or_default() {
+			let half = road.width.max(0.0) / 2.0 + self.cellsize;
+			for w in road.line.windows(2) {
+				let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+				let mid = [(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0];
+				if len <= blend.range && blend.around(blend.square(mid)).is_empty() {
+					continue;
+				}
+				for (c, r, x, y, _) in self.cells(mid[0], mid[1], len / 2.0 + half + reach, 1.0) {
+					let d = crate::mask::seg_dist([x, y], w[0], w[1]).0 - half;
+					if d <= reach && near.contains_key(&(c, r)) {
+						let e = walls.entry((c, r)).or_insert(f64::MAX);
+						*e = e.min(d.max(0.0));
+					}
+				}
 			}
 		}
 		// The cells of each square of the blend.
@@ -1086,8 +1189,13 @@ impl Heights {
 		dirty
 	}
 	/// The target heights along a line. See `road`. `done` has the lines before this one: where the line is on their roadbed (a
-	/// junction), it has exactly their height.
-	fn profile(&self, line: &[[f64; 2]], smooth: f64, max_slope: f64, done: &Blend) -> Profile {
+	/// junction), it has exactly their height. `hold`: the outlines and the roads whose ground stays, the line has its height there.
+	fn profile(&self, line: &[[f64; 2]], smooth: f64, max_slope: f64, done: &Blend, hold: Option<Hold>) -> Profile {
+		let held = |p: [f64; 2]| {
+			hold.is_some_and(|(keep, beds)| {
+				beds.iter().any(|b| b.line.windows(2).any(|w| crate::mask::seg_dist(p, w[0], w[1]).0 <= b.width / 2.0 + self.cellsize)) || keep.iter().any(|r| in_ring(r, p))
+			})
+		};
 		// One sample each cell along the line (distance from the start, height), and the height of the other road at a junction.
 		let mut prof: Vec<(f64, f64)> = Vec::new();
 		let mut fixed: Vec<Option<f64>> = Vec::new();
@@ -1095,7 +1203,7 @@ impl Heights {
 			prof.push((s, self.at(p[0], p[1])));
 			let around = done.around(done.square(p));
 			let d = around.iter().map(|q| (q.p[0] - p[0]).hypot(q.p[1] - p[1])).fold(f64::MAX, f64::min);
-			fixed.push(if d <= done.flat { done.at(p, d, &around).map(|v| v.0) } else { None });
+			fixed.push(if d <= done.flat { done.at(p, d, &around).map(|v| v.0) } else { held(p).then(|| self.at(p[0], p[1])) });
 		};
 		let mut s0 = 0.0;
 		for w in line.windows(2) {
@@ -1141,12 +1249,21 @@ impl Heights {
 		}
 		// Grade limit: forward, then backward. After the backward pass each pair of samples keeps the limit. The junctions stay.
 		if max_slope > 0.0 {
+			// Between a road and a plot that stay, a line that is too short for the limit gets one even ramp and no step.
+			let mut limit = vec![max_slope; prof.len()];
+			if hold.is_some() {
+				for w in on.windows(2) {
+					let ((i, a), (j, b)) = (w[0], w[1]);
+					let need = (b - a).abs() / (prof[j].0 - prof[i].0).max(1e-9) * 1.001;
+					limit[i..=j].iter_mut().for_each(|l| *l = l.max(need));
+				}
+			}
 			for i in (1..prof.len()).filter(|&i| fixed[i].is_none()) {
-				let g = max_slope * (prof[i].0 - prof[i - 1].0);
+				let g = limit[i] * (prof[i].0 - prof[i - 1].0);
 				smoothed[i] = smoothed[i].clamp(smoothed[i - 1] - g, smoothed[i - 1] + g);
 			}
 			for i in (0..prof.len() - 1).rev().filter(|&i| fixed[i].is_none()) {
-				let g = max_slope * (prof[i + 1].0 - prof[i].0);
+				let g = limit[i] * (prof[i + 1].0 - prof[i].0);
 				smoothed[i] = smoothed[i].clamp(smoothed[i + 1] - g, smoothed[i + 1] + g);
 			}
 		}
@@ -1657,6 +1774,57 @@ mod tests {
 		// It keeps the mean height under it, and its margin is nearly flat (1.2 m of slope in the terrain).
 		assert!((h.at(406.0, 206.0) - 82.4).abs() < 0.01, "{}", h.at(406.0, 206.0));
 		assert!((h.at(406.0, 206.0) - h.at(406.0, 214.0)).abs() < 0.5, "{}", h.at(406.0, 214.0));
+	}
+	#[test]
+	fn lots_are_flat_with_their_buildings_and_do_not_change_roads() {
+		// Two plots of 24 x 24 m on a slope of 40 %, with one line between them. A house of the first one goes 4 m over its back side. A road
+		// goes along the front side of the plots, 1 m from it.
+		let ring = |x: f64, y: f64, w: f64, d: f64| vec![[x, y], [x + w, y], [x + w, y + d], [x, y + d]];
+		let house = ring(205.0, 218.0, 10.0, 10.0);
+		let lots = [super::Lot { ring: ring(200.0, 200.0, 24.0, 24.0), buildings: vec![house.clone()] }, super::Lot { ring: ring(224.0, 200.0, 24.0, 24.0), buildings: vec![] }];
+		let road = super::Road { line: vec![[150.0, 196.0], [300.0, 196.0]], width: 6.0 };
+		let mut h = hill();
+		assert!(h.flatten_lots(&lots, 2.0, 20.0, &[road]).is_some());
+		let spread = |x: f64, y: f64, w: f64, d: f64| {
+			let v: Vec<f64> = (0..=10).flat_map(|i| (0..=10).map(move |j| (i, j))).map(|(i, j)| h.at(x + w * i as f64 / 10.0, y + d * j as f64 / 10.0)).collect();
+			v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min)
+		};
+		// The yards, up to the cells next to the road, and the house.
+		assert!(spread(202.0, 206.0, 20.0, 16.0) < 1e-3 && spread(226.0, 206.0, 20.0, 16.0) < 1e-3);
+		assert!(spread(206.0, 208.0, 8.0, 18.0) < 1e-3);
+		for x in 150..=300 {
+			for y in [193.0, 196.0, 199.0] {
+				assert_eq!(h.at(x as f64, y), hill().at(x as f64, y), "{x} {y}");
+			}
+		}
+		assert!(steepest(&h) < 1.8, "{}", steepest(&h));
+		// One undo step.
+		h.undo();
+		assert_eq!(h.values(), hill().values());
+	}
+	#[test]
+	fn a_drive_joins_a_road_and_a_plot_and_changes_none_of_them() {
+		// A road along y = 200 m, a plot 60 m from it, and a ditch 6 m deep between them.
+		let start = || {
+			let data: Vec<f32> = (0..256 * 256).map(|i| (i / 256) as f32 * 2.0).map(|y| 80.0 + y * 0.05 - (6.0 - (y - 232.0).abs() * 0.6).max(0.0)).collect();
+			Heights::from_asc(&Asc::from_south_rows(256, 256, &data, 0.0, 0.0, 2.0))
+		};
+		let road = super::Road { line: vec![[100.0, 200.0], [300.0, 200.0]], width: 6.0 };
+		let plot = vec![[190.0, 260.0], [214.0, 260.0], [214.0, 284.0], [190.0, 284.0]];
+		let mut h = start();
+		h.flatten_lots(&[super::Lot { ring: plot.clone(), buildings: vec![] }], 2.0, 20.0, &[]);
+		let before = h.values();
+		assert!(h.drives(&[vec![[200.0, 200.0], [200.0, 262.0]]], 5.0, 30.0, 30.0, 0.25, 0.05, &[plot], &[road]).is_some());
+		let grade = |h: &Heights| (0..58).map(|i| (h.at(200.0, 201.0 + i as f64) - h.at(200.0, 200.0 + i as f64)).abs()).fold(0.0, f64::max);
+		assert!(grade(&start()) > 0.55 && grade(&h) < 0.3, "{}", grade(&h));
+		let after = h.values();
+		for i in 0..256 * 256 {
+			let (x, y) = ((i % 256) as f64 * 2.0, (255 - i / 256) as f64 * 2.0);
+			// The road, the other side of it, and the plot.
+			if y <= 203.0 || ((190.0..=214.0).contains(&x) && (260.0..=284.0).contains(&y)) {
+				assert_eq!(before[i], after[i], "{x} {y}");
+			}
+		}
 	}
 	#[test]
 	fn free_pads_find_their_levels_together() {

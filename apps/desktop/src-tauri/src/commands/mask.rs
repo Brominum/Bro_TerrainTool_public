@@ -259,6 +259,7 @@ pub(crate) async fn mask_resize(size: u32, input: State<'_, MaskInput>, state: S
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LayerDetail {
 	/// The `_co` texture of each layer (game path), empty when the layer RVMAT is not in the model folders.
 	co: Vec<String>,
@@ -269,6 +270,8 @@ pub(crate) struct LayerDetail {
 	repeat: f64,
 	/// Layers whose RVMAT did not load, with the reason.
 	missing: Vec<String>,
+	/// Layers whose RVMAT is not on the disk, but the `_co` texture with the same name is: the view and the surface use that texture.
+	no_rvmat: Vec<String>,
 	/// The mid detail texture (midDetailTexture of the world in the map config.cpp, else the vanilla one).
 	mid: String,
 	/// terrainBlendMaxDarkenCoef and terrainBlendMaxBrightenCoef of the world: how much the layer textures can change the satellite color.
@@ -314,11 +317,14 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, tex
 	let copy = |m: &str| copies.get(&m.trim_start_matches('\\').to_ascii_lowercase());
 	let db = models.0.lock().unwrap_or_else(PoisonError::into_inner);
 	let mut missing = Vec::new();
+	// The texture of each layer without an RVMAT (see Db::layer_texture).
+	let by_name: Vec<Option<String>> = cfg.layers.iter().map(|l| if copy(&l.material).is_none() && db.file(&l.material).is_none() { db.layer_texture(&l.material) } else { None }).collect();
 	let mats: Vec<Option<rvmat::LayerMat>> = cfg
 		.layers
 		.iter()
-		.map(|l| {
-			if copy(&l.material).is_some() {
+		.zip(&by_name)
+		.map(|(l, named)| {
+			if copy(&l.material).is_some() || named.is_some() {
 				return None;
 			}
 			let r = db
@@ -330,7 +336,7 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, tex
 		})
 		.collect();
 	// The first layer whose RVMAT is on the disk. A map with only new layers gets the values of a new RVMAT (see ground.ts).
-	let first = if copies.is_empty() { mats.first().cloned().flatten() } else { mats.iter().flatten().next().cloned() };
+	let first = mats.iter().flatten().next().cloned();
 	// The map config.cpp is in the folder of layers.cfg or in a parent folder (bro_laguna: data\Layers.cfg and config.cpp).
 	let text = config.or_else(|| Path::new(&layers_cfg).ancestors().skip(1).take(3).map(|d| d.join("config.cpp")).find(|p| p.is_file()).and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()));
 	let root = text.as_deref().and_then(|t| terrain_core::cfg::parse(t).ok());
@@ -340,7 +346,7 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, tex
 	let num = |k: &str| root.as_ref().and_then(|c| c.class("CfgWorlds")).and_then(|w| w.classes().filter_map(|w| w.nums(k).and_then(|n| n.first().copied())).filter(|n| n.is_finite()).last());
 	let blend = [num("terrainBlendMaxDarkenCoef").unwrap_or(0.35), num("terrainBlendMaxBrightenCoef").unwrap_or(0.35)];
 	let water = world("waterTexture").and_then(|t| rvmat::proc_color(&t));
-	let co: Vec<String> = mats.iter().zip(&cfg.layers).map(|(m, l)| m.as_ref().map(|m| m.co.clone()).or_else(|| copy(&l.material).cloned()).unwrap_or_default()).collect();
+	let co: Vec<String> = mats.iter().zip(&cfg.layers).zip(&by_name).map(|((m, l), named)| m.as_ref().map(|m| m.co.clone()).or_else(|| copy(&l.material).cloned()).or_else(|| named.clone()).unwrap_or_default()).collect();
 	let target: Vec<String> = co.iter().zip(&cfg.layers).map(|(c, l)| if copy(&l.material).is_some() { format!("{}_co.paa", l.material.trim_end_matches(".rvmat")) } else { c.clone() }).collect();
 	// A surface matches the _co texture or the RVMAT file name of a layer.
 	let files: Vec<Vec<String>> = target.iter().zip(&cfg.layers).map(|(c, l)| vec![c.clone(), l.material.clone()]).collect();
@@ -373,6 +379,7 @@ pub(crate) async fn layer_detail(layers_cfg: String, config: Option<String>, tex
 		diffuse: first.as_ref().map_or(1.0, |m| m.diffuse),
 		repeat: first.as_ref().map_or(if copies.is_empty() { 5.0 } else { 10.0 }, |m| m.repeat),
 		missing,
+		no_rvmat: cfg.layers.iter().zip(&by_name).filter(|(_, n)| n.is_some()).map(|(l, _)| l.name.clone()).collect(),
 	})
 }
 

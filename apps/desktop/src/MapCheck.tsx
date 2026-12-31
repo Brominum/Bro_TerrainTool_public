@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useToolState } from "./toolstate";
 import { modelsOtherPath, type Terrain } from "./data";
 import type { Editor } from "./editor";
-import { byModel, checkMap, facePoints, floorPoints, liveGroups, modelRole, ROAD_PAD, type CheckGroup, type Issue } from "./mapchecks";
+import { byModel, checkMap, facePoints, floorPoints, liveGroups, markNew, modelRole, ROAD_PAD, type CheckGroup, type Issue } from "./mapchecks";
 import { clipModel } from "./clipping";
 import { skewMatrix } from "./skew";
 import { moveInside, pointsOutside, roadId } from "./shapes";
@@ -18,6 +18,9 @@ import type { ObjectStore } from "./store";
 import { Icon, NumInput } from "./ui";
 import type { Viewer } from "./viewer";
 import type { Say } from "./messages";
+
+// The number of new objects of these issues (see markNew).
+const fresh = (items: Issue[]) => items.reduce((n, i) => n + (i.fresh ?? 0), 0);
 
 // Rows that show in each group (Group by model: in each model).
 const ROWS = 200;
@@ -35,8 +38,10 @@ interface Result {
 	// The picked rows of the open group (row numbers), and the last clicked row (for Shift+click). `count`: the items of the group at the
 	// click. With another count, the row numbers are not correct any more.
 	picked: { group: string; rows: Set<number>; last: number; count: number } | null;
+	// The models whose building data did not read: they are not in all groups.
+	unread: string[];
 }
-const EMPTY: Result = { groups: null, version: 0, open: null, model: null, picked: null };
+const EMPTY: Result = { groups: null, version: 0, open: null, model: null, picked: null, unread: [] };
 const results = new WeakMap<ObjectStore, Result>();
 
 export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed: Editor; viewer: Viewer; shapes: ShapeEditor | null; terrain?: Terrain; onError: Say; onBusy: (label: string) => void }) {
@@ -49,7 +54,7 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 	const [clipPct, setClipPct] = useToolState("mapCheck.clipping", 25);
 	const [grouped, setGrouped] = useToolState("mapCheck.byModel", false);
 	const [, redraw] = useState(0);
-	const { groups: found, version, open, model, picked } = results.get(ed.store) ?? EMPTY;
+	const { groups: found, version, open, model, picked, unread } = results.get(ed.store) ?? EMPTY;
 	const set = (c: Partial<Result>, st = ed.store) => {
 		results.set(st, { ...(results.get(st) ?? EMPTY), ...c });
 		redraw((n) => n + 1);
@@ -77,7 +82,8 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 			})));
 			const names = used.map((m) => st.models[m]);
 			const other = await modelsOtherPath(names);
-			// The floor points of the buildings, for the Ground in buildings group.
+			// The floor points of the buildings, for the Ground in buildings group. A model that did not read before gets one more try.
+			ed.forgetFailed();
 			await ed.loadInfos(names);
 			const floors = new Map(used.map((m) => {
 				const i = ed.infos.get(st.models[m]);
@@ -115,7 +121,9 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 			});
 			// The same group stays open when it still has rows.
 			const old = results.get(st)?.open;
-			set({ groups: g, version, open: (g.find((x) => x.key === old && x.items.length) ?? g.find((x) => x.items.length))?.key ?? null, picked: null }, st);
+			const red = new Set(viewer.failed.map((m) => m.name));
+			const unread = names.filter((n) => ed.infos.get(n) === null && !red.has(n));
+			set({ groups: markNew(g, results.get(st)?.groups ?? null), unread, version, open: (g.find((x) => x.key === old && x.items.length) ?? g.find((x) => x.items.length))?.key ?? null, picked: null }, st);
 		} catch (e) {
 			onError(String(e), "error");
 		} finally {
@@ -191,11 +199,12 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 			<label title="One row for each model in each group. Click the row to select all its objects. The arrow shows them."><input type="checkbox" checked={grouped} onChange={(e) => (setGrouped(e.target.checked), set({ picked: null }))} />Group by model</label>
 			<button onClick={run} title="Check the objects again"><Icon name="search-eye-line" /> {groups ? "Check again" : "Check the map"}</button>
 			{groups && <div className="muted">{total ? `${total} problem(s).` : "No problems."}</div>}
+			{groups && !!unread.length && <div className="muted" title={unread.join("\n")}>The building data of {unread.length} model(s) did not read. Their objects are not in Ground in buildings, and Clipping has only a part of them: {unread.slice(0, 5).map((n) => n.split(/[\\/]/).pop()).join(", ")}{unread.length > 5 ? ", ..." : ""}</div>}
 			{stale && <div className="muted">The map changed after this check. Deleted objects are not in the list, but new problems show only after Check again.</div>}
 			{groups?.map((g) => (
 				<div key={g.key} className="check-group">
 					<div className="row">
-						<button className={`name ${open === g.key ? "on" : ""}`} disabled={!g.items.length} onClick={() => set({ open: open === g.key ? null : g.key })} title={g.help}><Icon name={open === g.key ? "arrow-down-s-line" : "arrow-right-s-line"} /> {g.title} ({g.items.length})</button>
+						<button className={`name ${open === g.key ? "on" : ""}`} disabled={!g.items.length} onClick={() => set({ open: open === g.key ? null : g.key })} title={g.help}><Icon name={open === g.key ? "arrow-down-s-line" : "arrow-right-s-line"} /> {g.title} ({g.items.length}{fresh(g.items) ? `, ${fresh(g.items)} new` : ""})</button>
 						{g.items.some((i) => i.ids.length) && <button onClick={() => (ed.select(g.items.flatMap((i) => i.ids)), set({ picked: { group: g.key, rows: new Set(rowsOf(g).map((_, k) => k)), last: 0, count: g.items.length } }), ed.focus())} title="Select all objects of this group (Delete deletes them)">Select all</button>}
 						{!!g.items.length && g.fix === "delete" && <button onClick={() => fixDelete(g)} title="Delete the copies in this group (one undo step). One object of each stays. Objects in locked layers stay."><Icon name="delete-bin-line" /> Delete duplicates</button>}
 						{!!g.items.length && g.fix === "upright" && <button onClick={() => fixUpright(g)} title="Set the pitch and roll of the objects in this group to 0 (one undo step). The yaw, the scale, and the height above the ground stay. Objects in locked layers stay."><Icon name="ruler-line" /> Make upright</button>}
@@ -207,7 +216,7 @@ export function MapCheck({ ed, viewer, shapes, terrain, onError, onBusy }: { ed:
 							{rows.map((i, k) => (
 								<li key={k} className={isPicked(g) && picked!.rows.has(k) ? "picked" : ""} style={grouped && model && i.model === model && !i.items ? { paddingLeft: 24 } : undefined} onClick={(e) => click(g, k, e)} title="Click: go to the object (or the objects) and select it. Ctrl+click: add or remove the row. Shift+click: add the rows from the last clicked row.">
 									{i.items && <button onClick={(e) => (e.stopPropagation(), set({ model: i.model === model ? null : i.model!, picked: null }))} title="Show or hide the objects of this model"><Icon name={i.model === model ? "arrow-down-s-line" : "arrow-right-s-line"} /></button>}
-									{i.text}
+									{i.text}{!!i.fresh && <b title="Not in this group in the last check"> {i.ids.length > 1 ? `${i.fresh} new` : "new"}</b>}
 								</li>
 							))}
 						</ul>

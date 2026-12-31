@@ -38,7 +38,7 @@ import { ScatterBrush } from "./scatter";
 import { ShapesPanel, shapeFiles } from "./ShapesPanel";
 import { GameExport, defaultSettings, exportTiles, paaConverter, type ExportResult, type GameSettings, type TileView } from "./GameExport";
 import { MapFilesPanel, pictureSources } from "./MapFilesPanel";
-import { checkMapFiles, dirOf, folderChains, gltfFolderOf, joinPath, modFolders, resolveMapFiles, samePath, type MapFiles } from "./mapfiles";
+import { checkMapFiles, folderChains, gltfFolderOf, joinPath, modFolders, resolveMapFiles, samePath, type MapFiles } from "./mapfiles";
 import type { FillSettings } from "./data";
 import { Viewer } from "./viewer";
 import { MaskView, stepRadius } from "./maskview";
@@ -910,7 +910,7 @@ export function App() {
 			const doc = configDoc.current;
 			const d = await layerDetail(cfg, doc?.path ? doc.text : undefined, doc?.ground);
 			if (!live) return;
-			setLayerFiles(d.names.map((name, i) => ({ name, files: [d.target[i], d.materials[i]].filter(Boolean), picture: d.co[i] || undefined })));
+			setLayerFiles(d.names.map((name, i) => ({ name, files: [d.target[i], d.materials[i]].filter(Boolean), picture: d.co[i] || undefined, noRvmat: d.noRvmat.includes(name) })));
 			setGroundMat({ repeat: d.repeat, diffuse: d.diffuse });
 			if (!mask) return;
 			// The mask keeps its palette until the save: find the new layer of each mask color.
@@ -927,7 +927,11 @@ export function App() {
 			v.setPalette(mask.colors, paletteLayer.current);
 			v.setClutter(d.clutter, library, clutterMissing);
 			v.setWaterColor(d.water);
-			if (d.missing.length) say(`Ground detail without: ${d.missing.join(", ")}`, "warning");
+			const warn = [
+				d.missing.length && `Ground detail without: ${d.missing.join(", ")}`,
+				d.noRvmat.length && `These layers of layers.cfg have an RVMAT that does not exist: ${d.noRvmat.join(", ")}. The view uses the textures with the same names, but the tile export needs the RVMAT files`,
+			].filter(Boolean);
+			if (warn.length) say(warn.join(". "), "warning");
 		})().catch((e) => live && fail(e));
 		return () => void (live = false);
 	}, [mask, library, layerSize, cfgRev, cfgOnly, groundKey]);
@@ -1496,7 +1500,7 @@ export function App() {
 					)}
 					{settingsOn && <SettingsPage theme={theme} setTheme={setTheme} recent={recent.length} clearRecent={clearRecent} mayDiscard={() => live.current.mayDiscard()} onMessage={say} />}
 					{stage === "export" && ed && shpFiles && exportPage === "files" && <div className="export-page"><div className="dialog game-export layers">{exportHead}<ExportFiles ed={ed} terrain={terrain} hasAsc={coreHeights.current} mask={mask} hasMaskSrc={!!maskSrc} sat={sat} hasShapes={shapeEd.current!.shapes.some((x) => !x.deleted)} decimals={decimals} setDecimals={setDecimals} exportAsc={exportAsc} exportTer={exportTer} exportMask={exportMask} exportSat={exportSat} exportShp={shpFiles.exportShp} relative={relative} setRelative={setRelative} busy={busy} onBusy={setBusy} onError={say} /></div></div>}
-					{stage === "export" && exportPage === "game" && game && ed && shapeEd.current && <GameExport head={exportHead} settings={game} paths={{ wrp: mapRes.files.wrp, layersDir: mapRes.files.layersDir, prefix: mapRes.prefix, roadsDir: mapRes.files.roadsDir, satout: mapRes.files.satout }} onChange={setGame} store={ed.store} shapes={shapeEd.current.shapes} terrain={terrain} layersCfg={cfgPath.current} searchRoots={[...savedRoots(), ...projectRoots]} mask={mask} sat={sat} frame={tbProject.current?.mapFrame} tileView={tileView} version={ed.version} busy={busy} onBusy={setBusy} result={gameResult} setResult={setGameResult} trash={projectPath.current && joinPath(dirOf(projectPath.current), "_to_delete")} />}
+					{stage === "export" && exportPage === "game" && game && ed && shapeEd.current && <GameExport head={exportHead} settings={game} paths={{ wrp: mapRes.files.wrp, layersDir: mapRes.files.layersDir, prefix: mapRes.prefix, roadsDir: mapRes.files.roadsDir, satout: mapRes.files.satout }} onChange={setGame} store={ed.store} shapes={shapeEd.current.shapes} terrain={terrain} layersCfg={cfgPath.current} searchRoots={[...savedRoots(), ...projectRoots]} mask={mask} sat={sat} frame={tbProject.current?.mapFrame} tileView={tileView} version={ed.version} busy={busy} onBusy={setBusy} result={gameResult} setResult={setGameResult} />}
 				</div>
 				{/* Properties: the settings of the tab, the selected item, or the active tool. */}
 				<div className="side props" style={{ display: right && hasProps ? "flex" : "none", gridColumn: 3 }}>

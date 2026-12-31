@@ -1,9 +1,11 @@
 // The buildings of a walled compound (pure part of the settlement generator): each building stands in the line of the wall with a closed
 // side to the outside, and its entrance looks into the yard. The wall has a gap there, and joins the sides of the building.
 // Directions are degrees clockwise. In a model: from +z. In the world: from north.
+import type { Boundary } from "./boundary";
 import { overlap, type Placement } from "./buildings";
 import type { BuildingInfo } from "./data";
-import { across, deg, Frame, inset, norm, range, stand, type Rnd } from "./plotframe";
+import { INTO, SLACK } from "./fences";
+import { across, deg, Frame, inset, insetTest, norm, range, stand, type Rnd } from "./plotframe";
 import type { Pick } from "./settlestyles";
 
 // A side of a building that can be a part of a wall: its direction, the distance from the edge of the footprint to the face of the
@@ -91,6 +93,12 @@ export interface Line {
 	arm: number;
 	// The side line of the last plot, with the same two values of its wall.
 	last?: { side: [number[], number[]]; least: number; arm: number };
+	// A drawn compound: its outline. The quad is then only a box around it.
+	shape?: Boundary;
+	// The cells of the grid of the ways that are in the yard (1) or not (-1). The tries of one compound share them.
+	cells?: Int8Array;
+	// A grid wall: for each side, the distance from its two ends to the first and to the last piece.
+	grid?: [number, number][];
 }
 
 // The two ends of a join along the side a to b, or null when it is not on this side. `over`: how far the side goes on at its two ends.
@@ -127,8 +135,8 @@ interface Built {
 // Put the buildings in the wall line. A building without a closed side stands free in the yard, and one without a place is left out.
 // `blocked`: the ground that is not in the yard. `lane`: the ground behind the gate. `ok` tests the ground under a building. The result
 // has a path from the gate to each entrance (world points).
-export function enclose(list: Pick[], quad: number[][], line: Line, blocked: number[][][], lane: number[][], rnd: Rnd, ok: (ring: number[][]) => boolean): { houses: { place: Placement; pick: Pick }[]; joins: Join[]; paths: number[][][] } {
-	const { ring, gate, least, arm } = line;
+export function enclose(list: Pick[], quad: number[][], line: Line, blocked: number[][][], lane: number[][], rnd: Rnd, ok: (ring: number[][]) => boolean): { houses: { place: Placement; pick: Pick }[]; joins: Join[]; paths: number[][][]; misfit: number } {
+	const { ring, gate, least, arm, shape, grid } = line;
 	const n = ring.length;
 	const sides = ring.map((a, i) => {
 		const b = ring[(i + 1) % n];
@@ -158,12 +166,26 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 	// The free parts of a wall line hold one panel or more, and the corner pieces. Between a corner and a gate, the corner piece is enough.
 	const fits = (i: number, own: [number, number][]) => {
 		const { least, arm, over } = sides[i];
+		if (grid) return parts(i, own).every((f) => Math.abs(f) < SLACK || f > least - INTO);
 		const l = sides[i].l + over[1];
 		const cuts = merged([...own, ...sides[i].next, ...(i ? [] : [gate])]);
 		return [...cuts, [l, l]].every(([from], k) => {
 			const free = from - (k ? cuts[k - 1][1] : -over[0]);
 			return free < 0.05 || (k === 0 && Math.abs(free - arm) < 0.05) || (k === cuts.length && Math.abs(free - arm) < 0.05) || free > least + (k ? 0 : arm) + (k === cuts.length ? arm : 0) - 0.01;
 		});
+	};
+	// A grid wall: the lengths of the free parts of a side, without the corner pieces.
+	const parts = (i: number, own: [number, number][], cuts = merged([...own, ...sides[i].next, ...(i ? [] : [gate])])) => {
+		const { l, over } = sides[i];
+		// A building in the corner has no corner piece.
+		return [...cuts, [l + over[1], l + over[1]]].map(([from], k) => from - (k ? cuts[k - 1][1] : -over[0]) - (k || from < 0.05 - over[0] ? 0 : grid![i][0]) - (k < cuts.length || (k && cuts[k - 1][1] > l + over[1] - 0.05) ? 0 : grid![i][1]));
+	};
+	// The length by which the pieces do not fit, for the whole side: two pieces overlap there, and this shows. A building hides a part of it.
+	const misfit = (i: number, own: [number, number][]) => {
+		const cuts = merged([...own, ...sides[i].next, ...(i ? [] : [gate])]);
+		const list = parts(i, own, cuts);
+		const house = (c?: [number, number]) => (c && (i || Math.abs(c[0] - gate[0]) > 0.01 || c[1] > gate[1] + 0.01) ? 1 : 0);
+		return list.reduce((t, f, k) => t + (f < SLACK ? 0 : Math.max(0, Math.ceil((f - SLACK) / least) * least - f - INTO * (house(cuts[k - 1]) + house(cuts[k])) - 0.02)), 0);
 	};
 	const go = at(0, (gate[0] + gate[1]) / 2, 1.2);
 	// Test a building that has its center at c and its model yaw. `used`: its sides of the ring.
@@ -177,7 +199,9 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 		const core = box(width - 0.9, -depth / 2 + 0.45, depth / 2 - 0.45);
 		const large = box(width + PASS * 2, -depth / 2 - PASS, depth / 2 + PASS);
 		const room = box(Math.min(width, 3), depth / 2, depth / 2 + ROOM);
-		if (sides.some((s, i) => !used.includes(i) && [...small, ...room].some((q, k) => (q[1] - s.a[1]) * s.d[0] - (q[0] - s.a[0]) * s.d[1] < (k < 4 ? PASS : 0.3) && inset(quad, q) < PASS))) return null;
+		// In a drawn compound: only the sides that the building is a part of are near it.
+		if (shape && !(shape.deep(c, 0.5) && shape.holds(room) && !ring.some((q, i) => !used.includes(i) && overlap([q, ring[(i + 1) % n]], large)))) return null;
+		if (!shape && sides.some((s, i) => !used.includes(i) && [...small, ...room].some((q, k) => (q[1] - s.a[1]) * s.d[0] - (q[0] - s.a[0]) * s.d[1] < (k < 4 ? PASS : 0.3) && inset(quad, q) < PASS))) return null;
 		if (overlap(lane, small) || blocked.some((b) => overlap(b, room) || overlap(b, used.some((i) => inner.includes(i)) ? small : large))) return null;
 		if (built.some((b) => overlap(b.box, room) || overlap(b.room, small) || (b.sides.some((i) => used.includes(i)) ? overlap(b.core, core) : overlap(b.box, large)))) return null;
 		if (!ok(place.ring)) return null;
@@ -200,11 +224,14 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 		return true;
 	};
 	let paths: number[][][] = [];
+	const yard = shape ? (q: number[]) => shape.deep(q, 0.5) : insetTest(quad, 0.5);
 	// The widest ones first. One building of 16 stands free in the yard, as on the official maps, and each one without a closed side.
 	const all = [...list].sort((a, b) => across(b.info!, b.info!.front).width - across(a.info!, a.info!.front).width).map((p) => ({ p, wall: faces(p.info!).length > 0 && rnd() < 0.94 }));
-	for (const { p } of all.filter((x) => x.wall)) inWall(p);
-	for (const { p, wall } of all) if (!wall || !built.length) free(p);
-	return { houses: result, joins, paths };
+	const out = all.filter((x) => !x.wall || !inWall(x.p));
+	// A drawn compound can have sides that are shorter than a house: the houses without a place in the wall stand behind it.
+	for (const { p, wall } of out) if (!wall || shape || !built.length) free(p);
+	ways(true);
+	return { houses: result, joins, paths, misfit: grid ? sides.reduce((t, s, i) => t + misfit(i, s.own), 0) : 0 };
 
 	function inWall(p: Pick): boolean {
 		const info = p.info!;
@@ -226,10 +253,29 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 				for (const [a, b] of s.own) tries.push({ i, face, t: a - face.to, w, touch: next }, { i, face, t: b - face.from, w, touch: next });
 				if (!i) tries.push({ i, face, t: gate[0] - face.to, w: w * 1.5 }, { i, face, t: gate[1] - face.from, w: w * 1.5 });
 				// Whole panels from a corner to the building.
-				for (let l = s.arm + s.least; l + face.to - face.from < s.l; l += s.least) tries.push({ i, face, t: l - face.from, w }, { i, face, t: s.l - l - face.to, w });
+				if (grid) {
+					const [p, q] = grid[i];
+					for (let l = 0; l + face.to - face.from < s.l; l += least) tries.push({ i, face, t: p + l - face.from, w }, { i, face, t: s.l - q - l - face.to, w });
+				} else for (let l = s.arm + s.least; l + face.to - face.from < s.l; l += s.least) tries.push({ i, face, t: l - face.from, w }, { i, face, t: s.l - l - face.to, w });
 			}
 		});
-		const order = tries.map((x) => ({ ...x, key: rnd() ** (1 / x.w) + (x.touch ? 1 : 0) })).sort((a, b) => b.key - a.key);
+		// The places where the pieces of a grid wall fit come first.
+		const good = ({ i, face, side, t }: (typeof tries)[number]) => {
+			if (!grid) return 0;
+			const s = sides[i];
+			const low = t < s.l / 2;
+			const cut: [number, number] = [side && low ? 0 : t + face.from, side && !low ? s.l : t + face.to];
+			// Not a possible place: see below.
+			if (cut[0] < -0.01 || cut[1] > s.l + 0.01 || [...s.own, ...(i ? [] : [gate])].some(([a, b]) => cut[0] < b - 0.01 && cut[1] > a + 0.01)) return 0;
+			let sum = misfit(i, [...s.own, cut]);
+			if (side) {
+				const k = low ? (i + n - 1) % n : (i + 1) % n;
+				const into = across(info, face.out).depth / 2 - face.depth;
+				sum += misfit(k, [...sides[k].own, low ? [sides[k].l - into + side.from, sides[k].l] : [0, into + side.to]]);
+			}
+			return sum < 0.01 ? 3 : 0;
+		};
+		const order = tries.map((x) => ({ ...x, key: rnd() ** (1 / x.w) + (x.touch ? 1 : 0) + good(x) })).sort((a, b) => b.key - a.key);
 		return order.some(({ i, face, side, t }) => {
 			const s = sides[i];
 			const low = side && t < s.l / 2;
@@ -254,7 +300,14 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 	function free(p: Pick): boolean {
 		const { width, depth } = across(p.info!, p.info!.front);
 		const f = new Frame(quad);
-		for (let k = 0; k < 24; k++) {
+		for (let k = 0; k < (shape ? 80 : 24); k++) {
+			if (shape) {
+				// The back is to a side of the outline, mostly near it.
+				const s = sides[Math.floor(rnd() * n)];
+				const c = at(sides.indexOf(s), rnd() * s.l, depth / 2 + 1.1 + 8 * rnd() ** 3);
+				if (add(p, test(p, c, s.out + 180 - p.info!.front, []), [])) return true;
+				continue;
+			}
 			// The entrance looks to the gate or to a side of the yard.
 			const face = [180, 180, 90, 270][Math.floor(rnd() * 4)];
 			const [w, d] = face === 180 ? [width, depth] : [depth, width];
@@ -266,7 +319,8 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 	}
 
 	// The paths from the gate to the entrances, in steps of 0.7 m around the buildings. False: an entrance has no way to the gate.
-	function ways(): boolean {
+	// `last`: keep the paths too, only for the result.
+	function ways(last = false): boolean {
 		const STEP = 0.7;
 		const xs = ring.map((q) => q[0]);
 		const ys = ring.map((q) => q[1]);
@@ -274,24 +328,43 @@ export function enclose(list: Pick[], quad: number[][], line: Line, blocked: num
 		const [nx, ny] = [Math.ceil((Math.max(...xs) - x0) / STEP) + 1, Math.ceil((Math.max(...ys) - y0) / STEP) + 1];
 		const cell = (q: number[]) => Math.round((q[1] - y0) / STEP) * nx + Math.round((q[0] - x0) / STEP);
 		const point = (c: number) => [x0 + (c % nx) * STEP, y0 + Math.floor(c / nx) * STEP];
-		const open = (q: number[]) => inset(quad, q) > 0.5 && !blocked.some((b) => inset(b, q) > -0.5) && !built.some((b) => inset(b.box, q) > -0.4);
+		const known = (line.cells ??= new Int8Array(nx * ny));
+		const shut = [...blocked.map((b) => insetTest(b, -0.5)), ...built.map((b) => insetTest(b.box, -0.4))];
+		const open = (q: number[]) => !shut.some((t) => t(q)) && yard(q);
 		const from = new Int32Array(nx * ny).fill(-2);
 		const root = cell(go);
 		from[root] = -1;
+		// The yard stays the same, the buildings do not.
+		const enter = (e: number) => {
+			const q = point(e);
+			known[e] ||= yard(q) ? 1 : -1;
+			return known[e] > 0 && !shut.some((t) => t(q));
+		};
+		// The cells in front of the entrances. The search stops when it has them all.
+		const doors = new Set(built.map((b) => cell(b.door)));
+		for (const c of doors) if (c !== root && !(c >= 0 && c < from.length && enter(c))) return false;
+		doors.delete(root);
 		const queue = [root];
-		for (let k = 0; k < queue.length; k++) {
+		const step = (e: number, c: number) => {
+			if (e < 0 || e >= from.length || from[e] !== -2) return;
+			if (!enter(e)) return void (from[e] = -3);
+			from[e] = c;
+			doors.delete(e);
+			queue.push(e);
+		};
+		for (let k = 0; k < queue.length && doors.size; k++) {
 			const c = queue[k];
 			const x = c % nx;
-			for (const [e, on] of [[c - 1, x > 0], [c + 1, x < nx - 1], [c - nx, true], [c + nx, true]] as const) {
-				if (!on || e < 0 || e >= from.length || from[e] !== -2) continue;
-				from[e] = open(point(e)) ? c : -3;
-				if (from[e] === c) queue.push(e);
-			}
+			if (x > 0) step(c - 1, c);
+			if (x < nx - 1) step(c + 1, c);
+			step(c - nx, c);
+			step(c + nx, c);
 		}
+		if (doors.size) return false;
+		if (!last) return true;
 		const out: number[][][] = [];
 		for (const b of built) {
 			let c = cell(b.door);
-			if (!(from[c] >= -1)) return false;
 			const steps = [b.door];
 			for (; c >= 0; c = from[c]) steps.push(point(c));
 			steps.push(go);

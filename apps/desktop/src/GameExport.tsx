@@ -1,13 +1,12 @@
 // Export for the game (M9): the satellite and mask tiles, the tile RVMAT files, the editable WRP (heights, layer materials, the objects
 // of the shown layers), and roads.shp. The settings come from the TB project when one is open, and the project file keeps them.
-import { ask, open } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { gameExport, layersPaa, moveFiles, satoutPreview, maskTileCheck, maskTileFix, readBytes, shpWrite, writeBytes, type GameReport, type Project, type Rect, type Terrain, type TileCheck, type TileLayers } from "./data";
+import { gameExport, layersPaa, satoutPreview, maskTileCheck, maskTileFix, readBytes, shpWrite, writeBytes, type GameReport, type Project, type Rect, type Terrain, type TileCheck, type TileLayers } from "./data";
 import { tileName, type TileGridData } from "./tilegrid";
 import type { ObjectStore } from "./store";
 import { roadId, shpPoints, type Shape } from "./shapes";
 import { keyText } from "./keys";
-import { nameOf } from "./mapfiles";
 import { NumInput } from "./ui";
 
 // The WRP, the layers folder, and the roads folder come from the map files (Map tab, see mapfiles.ts), not from these settings.
@@ -172,11 +171,9 @@ interface Props {
 	onBusy: (label: string) => void;
 	result: ExportResult | null;
 	setResult: (r: ExportResult | null) => void;
-	// The folder for the tile files that the map does not use any more (null: the project has no file yet).
-	trash: string | null;
 }
 
-export function GameExport({ head, settings: s, paths, onChange, store, shapes, terrain, layersCfg, searchRoots, mask, sat, frame, tileView, version, busy, onBusy, result, setResult, trash }: Props) {
+export function GameExport({ head, settings: s, paths, onChange, store, shapes, terrain, layersCfg, searchRoots, mask, sat, frame, tileView, version, busy, onBusy, result, setResult }: Props) {
 	// Tile check: the layers of each tile, and for each tile with too many layers, the layers to replace (the fewest pixels first checked).
 	const [check, setCheck] = useState<TileCheck | null>(null);
 	const [drop, setDrop] = useState<Record<string, number[]>>({});
@@ -288,12 +285,6 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 				}
 				await shpWrite(path, "line", roads);
 				lines.push(`${path}: ${roads.length} roads`);
-			}
-			if (r.old.length) {
-				const to = trash && `${trash}\\layers ${new Date().toISOString().slice(0, 19).replace("T", " ").replace(/:/g, ".")}`;
-				const text = `${r.old.length.toLocaleString()} tile files in the layers folder are from an earlier export, and the map does not use them (first: ${nameOf(r.old[0])}).`;
-				if (to && (await ask(`${text}\n\nMove them to ${to}? When they stay, they go into the PBO.`, { title: "Old tile files", kind: "info", okLabel: "Move", cancelLabel: "Keep" }))) lines.push(`${await moveFiles(r.old, to)} old tile files moved to ${to}`);
-				else lines.push(text);
 			}
 			setResult({ ok: true, lines });
 		} catch (e) {

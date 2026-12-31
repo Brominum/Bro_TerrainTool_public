@@ -4,7 +4,7 @@
 import { useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readText, writeText, type MaskInfo } from "./data";
-import { KIND_PRESETS, openSettings, type Kind, type SettleSettings, type Tier } from "./settlement";
+import { KIND_PRESETS, openSettings, setbackOf, type Kind, type SettleSettings, type Tier } from "./settlement";
 import { STYLES } from "./settlestyles";
 import { newSeed, type SettleModel, type SettleTool } from "./settletool";
 import { Fold, Icon, NumInput } from "./ui";
@@ -58,10 +58,10 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 			<NumInput step={step} min={min} value={s[k] as number} onChange={(v) => set({ [k]: v })} />
 		</label>
 	);
-	const pct = (label: string, k: keyof SettleSettings, title: string, max = 100, min = 0) => (
+	const pct = (label: string, k: keyof SettleSettings, title: string, max = 100, min = 0, step = 5) => (
 		<label className="field-row" title={title}>
 			{label}
-			<NumInput step={5} min={min} max={max} value={Math.round((s[k] as number) * 100)} onChange={(v) => set({ [k]: v / 100 })} />
+			<NumInput step={step} min={min} max={max} value={Math.round((s[k] as number) * 100)} onChange={(v) => set({ [k]: v / 100 })} />
 		</label>
 	);
 	// A mask layer. -2: the layer with a fitting name (the settlement only).
@@ -105,10 +105,13 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 	if (st.foot) return <FootprintPanel st={st} busy={busy} redraw={redraw} onError={onError} run={run} set={set} list={list} setList={setList} num={num} pct={pct} layer={layer} keepRoads={keepRoads} />;
 	const style = STYLES.find((x) => x.id === s.style);
 	const r = st.result;
+	const [near, far] = setbackOf(s, style ?? STYLES[0]);
+	const groups = style?.walled ? st.polygonGroups() : [];
+	const shapes = s.area === "shape" && st.point ? st.shapesAt(st.point) : [];
 	return (
 		<>
 			<b>Settlement</b>
-			<div className="muted">Click a point near a road in the view. The outlines show the plan. Commit puts it on the map.</div>
+			<div className="muted">{s.area === "shape" ? "Click inside a polygon or a closed line (Shapes tab) that has a road in it or along its edge." : "Click a point near a road in the view."} The outlines show the plan. Commit puts it on the map.</div>
 			<label className="field-row" title="The region: its houses, fences, props, and plants. A style shows only when its models are in the model folders.">Style
 				<select value={s.style} onChange={(e) => set({ style: e.target.value })}>
 					{STYLES.map((x) => <option key={x.id} value={x.id} disabled={!st.hasStyle(x)}>{x.label}{st.hasStyle(x) ? "" : ` (${x.needs ? `needs ${x.needs}` : "no models"})`}</option>)}
@@ -122,18 +125,50 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 					<option value="industrial">Industrial</option>
 				</select>
 			</label>
-			{num("Size m", "radius", "The radius. The roads within this distance of the point get plots", 10, 10)}
-			{pct("Density %", "density", "The part of the road sides with a plot. There are more plots near the point than at the edge. Takistan: also the number of alleys")}
+			<label className="field-row" title="Radius: the settlement goes up to a distance from the point. Shape: it stays in a polygon or a closed line of the Shapes tab. The roads in the shape and along its edge get plots, on the inner side. It is densest at the point that you click">Area
+				<select value={s.area} onChange={(e) => set({ area: e.target.value as SettleSettings["area"] })}>
+					<option value="radius">Radius</option>
+					<option value="shape">Shape</option>
+				</select>
+			</label>
+			{s.area !== "shape" && num("Size m", "radius", "The radius. The roads within this distance of the point get plots", 10, 10)}
+			{shapes.length > 0 && <label className="field-row" title="The boundary: the shapes at the point, the smallest one first. Hidden shape layers, roads, and shapes below 1000 m² are not in the list">Shape
+				<select value={st.shape} onChange={(e) => ((st.shape = Number(e.target.value)), set({}))}>
+					{!shapes.some((x) => x.id === st.shape) && <option value={st.shape}>The saved boundary</option>}
+					{shapes.map((x) => <option key={x.id} value={x.id}>{x.name || `Shape ${x.id}`} ({x.group})</option>)}
+				</select>
+			</label>}
+			{style?.walled && <label className="field-row" title="Each polygon of this shape layer is the outline of one walled compound. Draw them in the Shapes tab, and put them in their own layer. They come first, and the settlement goes around them. A density of 0 makes only these compounds">Drawn compounds
+				<select value={s.compounds} onChange={(e) => set({ compounds: e.target.value })}>
+					<option value="">None</option>
+					{s.compounds && !groups.some(([g]) => g === s.compounds) && <option value={s.compounds}>{s.compounds} (no polygons)</option>}
+					{groups.map(([g, n]) => <option key={g} value={g}>{g} ({n})</option>)}
+				</select>
+			</label>}
+			{style?.walled && s.compounds && pct("Their buildings %", "compoundFill", "The number of houses in the drawn compounds. 100: the usual number for their size", 300, 10)}
+			{pct("Density %", "density", "The part of the road sides with a plot. 30 and more: a settlement, with more plots near the point than at the edge. Below 30: the plots become sparse quickly, in all of the area. 1 to 5: isolated homes and farms. Below 15, there is no shop and no church. Takistan: also the number of alleys", 100, 0, 1)}
+			<label className="field-row" title="The distance from the road edge to the front side of a plot (its fence or wall): the smallest and the largest value. Plots in a row have the same distance. With a range of more than 3 m, the rows are short. The plots along an alley stand at the alley">Setback m
+				<span className="row">
+					<NumInput late min={0} step={1} value={near} title="Smallest setback" onChange={(v) => set({ setbackMin: v, setbackMax: Math.max(v, far) })} />
+					<NumInput late min={0} step={1} value={far} title="Largest setback" onChange={(v) => set({ setbackMin: Math.min(v, near), setbackMax: v })} />
+				</span>
+			</label>
 			{pct("Wealth %", "wealth", "Low: old wooden fences, firewood, and junk. High: walls, garages, stone paths, and garden furniture. Each household is a little different")}
 			{pct("Condition %", "condition", "Low: poor but lived in, with damaged fences, scrap, and wild bushes (no ruins). High: clean yards")}
 			<label className="field-row" title="The same seed with the same settings gives the same settlement">Seed
 				<NumInput step={1} min={0} value={s.seed} onChange={(v) => set({ seed: v })} />
 			</label>
-			{check("Flatten under the buildings", "flatten", "The ground under each building is flat. The margin and the feather are in Terrain and mask")}
+			<label className="field-row" title="Whole plots: the ground of each plot is one flat area, up to its fence or wall. An orchard keeps its slope. Under the buildings: only the ground under each building is flat, and the yard keeps its slope. The margin and the feather are in Terrain and mask">Flatten
+				<select value={!s.flatten ? "off" : s.flattenLots ? "lots" : "buildings"} onChange={(e) => set({ flatten: e.target.value !== "off", flattenLots: e.target.value === "off" ? s.flattenLots : e.target.value === "lots" })}>
+					<option value="lots">Whole plots</option>
+					<option value="buildings">Under the buildings</option>
+					<option value="off">Off</option>
+				</select>
+			</label>
 			{check("Paint yards and drives on the mask", "paint", "Also the new roads. The layers are in Terrain and mask. Automatic selects the layers by their names")}
 			<label title="Fruit trees, trees, and bushes in the yards. The number is in Plots"><input type="checkbox" checked={s.plants > 0} onChange={(e) => set({ plants: e.target.checked ? 1 : 0 })} />Trees and bushes in the yards</label>
 			{check("Decals on drives and paths", "decals", "Worn ground on the drives, and stones on the paths of homes with money")}
-			{check("Side roads", "lanes", "Make new roads from the roads that are there into the land, with plots along them. They become road shapes with cut and fill")}
+			{check("Side roads and long drives", "lanes", "Make new roads from the roads that are there into the land, with plots along them. The drive of a plot that is 15 m or more from the road is a road too. They become road shapes with cut and fill")}
 			<b className="sub">Advanced</b>
 			<Fold id="settle.own" label={`Own houses and props${st.houses.length + st.props.length ? ` (${st.houses.length + st.props.length})` : ""}`}>
 				<div className="muted">The houses of this list replace the houses of the style {style?.label}. The props come in addition. Pick them in the model list, then add them.</div>
@@ -164,7 +199,7 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 				</div>
 				{check("Both sides of the road", "both", "Off: plots only on the left side of each road line")}
 				{check("Connect to the nearest road", "connect", "When no road is near the point, make a road from the point to the nearest road (a road shape with cut and fill)")}
-				<label className="field-row" title="The road type of the side roads and of the connection. Automatic: the narrowest road type">New roads
+				<label className="field-row" title="The road type of the side roads, the long drives, and the connection. Automatic: the narrowest road type">New roads
 					<select value={ids.includes(s.connectId) ? s.connectId : -1} onChange={(e) => set({ connectId: Number(e.target.value) })}>
 						<option value={-1}>Automatic</option>
 						{ids.map((id) => <option key={id} value={id}>ID {id}</option>)}
@@ -182,8 +217,8 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 				{check("Fences: no tilt or roll", "fenceUpright", "The fence pieces stand straight up. Clear it to turn the pieces to the slope of the terrain along their length. Models that the game skews to the terrain (LandContact, slope) always stay upright.")}
 			</Fold>
 			<Fold id="settle.ground" label="Terrain and mask">
-				{num("Flat margin m", "margin", "The ground is nearly flat up to this distance from the footprint. Between near buildings it is a slope", 0.5)}
-				{num("Feather m", "feather", "The flat pad falls to the terrain across this distance (also for the new roads)", 1)}
+				{num("Flat margin m", "margin", "The ground is nearly flat up to this distance from the plot (or from the building). Between near plots it is a slope", 0.5)}
+				{num("Feather m", "feather", "The flat ground falls to the terrain across this distance (also for the new roads). A larger value gives smaller steps on a hill", 1)}
 				{keepRoads}
 				{layer("Yard layer", "yardColor", "Mask layer for the yards")}
 				{layer("Worn ground layer", "wornColor", "Mask layer for the drives, the paths, the ground in front of the sheds, and the industrial yards")}
@@ -193,7 +228,9 @@ export function SettlementPanel({ st, mask, picked, shown, redraw, onError }: { 
 			</Fold>
 			<div className="foot">
 				{st.editing !== undefined && <div className="muted">Editing {st.ed.store.fills[st.editing]?.name}: Commit replaces it. {st.done ? "A click on the terrain starts a new settlement." : "A click on the terrain moves it."}</div>}
-				<div className="muted">{r ? `${r.yards.length} plots, ${r.houses.length + r.sheds.length} buildings, ${r.fences.length} fence pieces, ${r.props.length} props, ${r.plants.length} plants${r.fields ? `, ${r.fields} fields` : ""}${r.roads.length ? `, ${r.roads.length} new roads` : ""}` : "No plan."}</div>
+				{r && r.refused.length > 0 && <div className="muted">{r.refused.length} of {r.compounds + r.refused.length} drawn compounds not used (red): {[...new Set(r.refused.map((x) => x.why))].join("; ")}.</div>}
+				{r && r.fall > 6 && s.flatten && s.flattenLots && <div className="muted">The ground in a drawn compound falls by {Math.round(r.fall)} m: Whole plots makes it flat, with a high slope at its edge. Set Flatten to Under the buildings to keep the hill.</div>}
+				<div className="muted">{r ? `${r.yards.length} plots, ${r.compounds ? `${r.compounds} of them drawn, ` : ""}${r.houses.length + r.sheds.length} buildings, ${r.fences.length} fence pieces, ${r.props.length} props, ${r.plants.length} plants${r.fields ? `, ${r.fields} fields` : ""}${r.roads.length + r.driveways.length ? `, ${r.roads.length + r.driveways.length} new roads` : ""}` : "No plan."}</div>
 				<div className="row wrap">
 					<button disabled={busy || !st.point} onClick={() => run(() => st.generate(st.point, newSeed()))} title="A new plan at the same point with a new seed"><Icon name="refresh-line" /> Generate again</button>
 					<button disabled={busy || !st.result?.houses.length} onClick={() => run(async () => onError(await st.commit()))} title="Put the settlement on the map (one undo step)"><Icon name="check-line" /> Commit</button>

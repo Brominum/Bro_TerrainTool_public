@@ -66,11 +66,24 @@ interface Near {
 	dist: number;
 	side: number;
 }
-export function nearest(roads: Road[], p: number[]): Near | null {
+// `max`: only the points nearer than this (meters).
+export function nearest(roads: Road[], p: number[], max = Infinity): Near | null {
 	let best: Near | null = null;
 	roads.forEach((r, k) => {
 		let at = 0;
+		const boxes = r.line.length > RUN + 1 ? runs(r.line) : null;
 		for (let i = 0; i + 1 < r.line.length; i++) {
+			if (boxes && i % RUN === 0) {
+				// All of a run is farther than the best point.
+				const b = boxes[i / RUN];
+				const d = best?.dist ?? max;
+				const [x, y] = [Math.max(b[0] - p[0], 0, p[0] - b[2]), Math.max(b[1] - p[1], 0, p[1] - b[3])];
+				if (x * x + y * y > d * d * 1.000001) {
+					at = b[4];
+					i += RUN - 1;
+					continue;
+				}
+			}
 			const [a, b] = [r.line[i], r.line[i + 1]];
 			const [dx, dy] = [b[0] - a[0], b[1] - a[1]];
 			const len = Math.hypot(dx, dy);
@@ -78,12 +91,37 @@ export function nearest(roads: Road[], p: number[]): Near | null {
 				const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (len * len)));
 				const q = [a[0] + dx * t, a[1] + dy * t];
 				const dist = Math.hypot(p[0] - q[0], p[1] - q[1]);
-				if (!best || dist < best.dist) best = { road: k, at: at + len * t, q, dir: [dx / len, dy / len], dist, side: dx * (p[1] - a[1]) - dy * (p[0] - a[0]) >= 0 ? 1 : -1 };
+				if (dist < (best?.dist ?? max)) best = { road: k, at: at + len * t, q, dir: [dx / len, dy / len], dist, side: dx * (p[1] - a[1]) - dy * (p[0] - a[0]) >= 0 ? 1 : -1 };
 			}
 			at += len;
 		}
 	});
 	return best;
+}
+
+// The box of each run of segments of a long line, with the arc position of its end. A line that is longer now gets new ones.
+const RUN = 8;
+const boxesOf = new WeakMap<number[][], { n: number; list: number[][] }>();
+function runs(line: number[][]): number[][] {
+	const old = boxesOf.get(line);
+	if (old?.n === line.length) return old.list;
+	const list: number[][] = [];
+	let at = 0;
+	for (let i = 0; i + 1 < line.length; i += RUN) {
+		const b = [line[i][0], line[i][1], line[i][0], line[i][1], 0];
+		for (let k = i + 1; k <= i + RUN && k < line.length; k++) {
+			const [[px, py], [x, y]] = [line[k - 1], line[k]];
+			b[0] = Math.min(b[0], x);
+			b[1] = Math.min(b[1], y);
+			b[2] = Math.max(b[2], x);
+			b[3] = Math.max(b[3], y);
+			at += Math.hypot(x - px, y - py);
+		}
+		b[4] = at;
+		list.push(b);
+	}
+	boxesOf.set(line, { n: line.length, list });
+	return list;
 }
 
 // The arc position of each point of a line. A line does not change after its first use here.

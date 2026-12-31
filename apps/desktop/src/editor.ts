@@ -1389,7 +1389,7 @@ export class Editor {
 		if (lib === this.lib) return;
 		this.lib = lib;
 		// A model info that was not readable can be readable with the new library (for example from the glTF export): read it again.
-		for (const [k, v] of this.infos) if (v === null) this.infos.delete(k);
+		this.forgetFailed();
 		if (await this.migrateOffsets()) {
 			this.undoStack = [];
 			this.redoStack = [];
@@ -1401,6 +1401,7 @@ export class Editor {
 	// Use a model library without new meshes: the next setStore makes them (a project load).
 	useLibrary(lib: ModelLibrary) {
 		this.lib = lib;
+		this.forgetFailed();
 	}
 
 	// Move the objects of the text layers from the offsets in `used` to the offsets of the library (see setLibrary). Returns true
@@ -1631,6 +1632,11 @@ export class Editor {
 		const g = this.ground(x, y);
 		const s = this.snapSurface ? this.viewer.surfaceAt(x, y, this.moving) : null;
 		return s !== null && s > g ? s : g;
+	}
+
+	// Forget the model infos that did not read, so that the next loadInfos reads them again.
+	forgetFailed() {
+		for (const [k, v] of this.infos) if (v === null) this.infos.delete(k);
 	}
 
 	// Read the model infos (roadway, snap points) that are not known yet. Trees and bushes have none.

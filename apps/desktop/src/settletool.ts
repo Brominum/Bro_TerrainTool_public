@@ -1,16 +1,19 @@
 // Settlement tool in the 3D view (Objects tab): a click on the terrain makes a settlement plan around that point (see settlement.ts),
 // and the outlines show it. The models come from a style (see settlestyles.ts). "Generate again" uses a new seed, "Commit" changes the
-// map as one undo step: the objects that are there go (within the clear distance), the ground under the buildings is flat, the buildings,
+// map as one undo step: the objects that are there go (within the clear distance), the ground of the plots is flat, the buildings,
 // fences, props, plants and decals go into a new layer as one settlement (a fill entry: the Layers panel can edit or delete it), the new
 // roads become road shapes with cut and fill, and the mask is painted under the yards, the drives and the roads. Edit of a settlement
 // loads its settings; its commit replaces the settlement (an undo of it when it was the last change, else a delete of its objects and
 // its roads: then the terrain and mask changes of the old one stay). After a commit, a change of a setting or "Generate again" makes a
 // new version of the same settlement, and a click on the terrain starts the next settlement with a new seed.
+// With the area "shape", the settlement stays in a polygon or a closed line of the Shapes tab: a click inside it selects it, and the
+// settlement is densest at the click. The polygons of a shape group can be the outlines of compounds (see drawn.ts).
 // The footprint mode (Shapes tab, Buildings) uses the same preview and commit: a building in each polygon of a shape group (see
 // footprints.ts), with its own settings and building list.
 import * as THREE from "three";
+import { Boundary, ringArea } from "./boundary";
 import { grow, toWorld } from "./buildings";
-import { heightFlattenBuildings, heightRoad, maskBand, maskPolygons } from "./data";
+import { heightDrives, heightFlattenBuildings, heightFlattenLots, heightRoad, maskBand, maskPolygons } from "./data";
 import type { Editor, Step } from "./editor";
 import type { HeightBrush } from "./heightbrush";
 import type { MaskView } from "./maskview";
@@ -20,7 +23,7 @@ import type { Item } from "./plot";
 import { slope } from "./roaddecals";
 import { autoLayer, DEFAULT_SETTLE, emptyPlan, openSettings, plan, rough, type SettlePlan, type SettleRoad, type SettleSettings, type Tier } from "./settlement";
 import { finder, wallInfo, resolveStyle, STYLES, styleNames, type Style } from "./settlestyles";
-import { curve, inside, random, roadBeds, roadId } from "./shapes";
+import { curve, hasInside, inside, random, roadBeds, roadId, simplifyRing, snapEnds, type Shape } from "./shapes";
 import type { ShapeEditor } from "./shapeview";
 import { NEW, type Change, type Fill, type ObjectStore } from "./store";
 import { fromText } from "./transform";
@@ -42,20 +45,27 @@ export interface SettleSaved {
 	props: SettleModel[];
 	// The road shapes that it made (Shape.id).
 	roads?: number[];
+	// The boundary (settings.area is "shape"): the shape, and its ring at that time, for a shape that is not there now.
+	shape?: { id: number; ring: number[][] };
 }
+
+// A smaller shape is not a boundary: it is a building footprint, for example (square meters).
+const LEAST = 1000;
 
 export class SettleTool {
 	enabled = false;
 	settings: SettleSettings = { ...DEFAULT_SETTLE, seed: newSeed() };
 	houses: SettleModel[] = [];
 	// The settings and the building list of the other mode (settlement or footprints).
-	other: { settings: SettleSettings; houses: SettleModel[] } = { settings: { ...DEFAULT_SETTLE, source: "footprints", yardColor: -1, seed: newSeed() }, houses: [] };
+	other: { settings: SettleSettings; houses: SettleModel[] } = { settings: { ...DEFAULT_SETTLE, source: "footprints", yardColor: -1, margin: 1, feather: 4, seed: newSeed() }, houses: [] };
 	props: SettleModel[] = [];
 	// The tier of each road ID (RoadsLib.cfg). The project file keeps it. Without an entry: from the road width (see tierOf).
 	tiers: Record<number, Tier> = {};
 	// The model names of the model folders (the model scan), as the search of the vanilla styles and of the styles of the mods.
 	private find = { vanilla: finder([], true), mod: finder([], false) };
 	point?: number[];
+	// The boundary (Shape.id), for the area "shape". Undefined: the smallest shape at the point.
+	shape?: number;
 	// The plan of the preview, with the values that made it: a commit uses these, also when a setting changed after it.
 	result?: SettlePlan & { from: Omit<SettleSaved, "roads"> };
 	// The settlement (fill index) that the next commit replaces, and the undo step of each committed settlement (this session).
@@ -82,6 +92,8 @@ export class SettleTool {
 			if (!this.enabled || e.button !== 0 || this.foot) return;
 			const p = this.viewer.groundAt(e);
 			if (!p || this.busy) return;
+			// A click in the same shape moves only the point.
+			if (this.done || !this.shapesAt(p).some((x) => x.id === this.shape)) this.shape = undefined;
 			if (this.done) [this.editing, this.settings.seed, this.done] = [undefined, newSeed(), false];
 			this.generate(p).catch((x) => this.onError?.(String(x), "error"));
 		});
@@ -104,7 +116,7 @@ export class SettleTool {
 	// Forget the plan. A plan that is being made stops.
 	private reset() {
 		this.run++;
-		this.point = this.result = this.editing = undefined;
+		this.point = this.result = this.editing = this.shape = undefined;
 		this.done = false;
 	}
 
@@ -182,6 +194,31 @@ export class SettleTool {
 		return [...n].sort((a, b) => a[0].localeCompare(b[0]));
 	}
 
+	// The shape group of the drawn compounds, for a style with walled compounds ("": none).
+	private compounds(): string {
+		return STYLES.find((x) => x.id === this.settings.style)?.walled ? this.settings.compounds : "";
+	}
+
+	// The shapes that can be the boundary at a point, the smallest one first: polygons and closed lines (not roads) in the visible groups,
+	// without the drawn compounds.
+	shapesAt([x, y]: number[]): Shape[] {
+		const own = this.compounds();
+		const at = this.se.shapes.filter((s) => !s.deleted && hasInside(s) && roadId(s) === undefined && !this.se.hidden.has(s.group) && !(own && s.kind === "polygon" && s.group === own));
+		return at.flatMap((s) => {
+			const ring = curve(s, 2);
+			const size = inside(ring, x, y) ? ringArea(ring) : 0;
+			return size >= LEAST ? [{ s, size }] : [];
+		}).sort((a, b) => a.size - b.size).map((v) => v.s);
+	}
+
+	// The boundary for a point. A shape that is not there now: the saved ring of the edited settlement.
+	private bounds(p: number[]): SettleSaved["shape"] {
+		this.shape ??= this.shapesAt(p)[0]?.id;
+		const s = this.se.shapes.find((x) => x.id === this.shape && !x.deleted && hasInside(x) && roadId(x) === undefined);
+		const saved = this.saved()?.shape;
+		return s ? { id: s.id, ring: simplifyRing(curve(s, 2), 0.3) } : saved?.id === this.shape ? saved : undefined;
+	}
+
 	// The tier of a road ID: the saved choice, else from the width (8 m or more: main, 5 m or more: side, 3 m or more: track, else a footpath
 	// that is not used).
 	tierOf(id: number): Tier {
@@ -204,7 +241,7 @@ export class SettleTool {
 	// Another map: forget the settlements of the last one.
 	private useStore() {
 		if (this.store === this.ed.store) return;
-		this.editing = undefined;
+		this.editing = this.shape = undefined;
 		this.done = false;
 		this.steps.clear();
 		this.store = this.ed.store;
@@ -214,20 +251,23 @@ export class SettleTool {
 		const ed = this.ed;
 		const s = { ...this.settings };
 		const foot = this.foot;
-		const from = { point: p, settings: s, houses: this.houses.map((x) => ({ ...x })), props: this.props.map((x) => ({ ...x })) };
+		const shape = !foot && s.area === "shape" ? this.bounds(p) : undefined;
+		const area = shape && new Boundary(shape.ring);
+		const from = { point: p, settings: s, houses: this.houses.map((x) => ({ ...x })), props: this.props.map((x) => ({ ...x })), ...(shape && { shape }) };
 		const fail = (text: string) => {
 			this.result = undefined;
 			this.draw();
 			this.onChange?.();
 			throw text;
 		};
+		if (!foot && s.area === "shape" && !shape) return fail(`no shape here: click inside a polygon or a closed line of ${LEAST} m² or more (draw one in the Shapes tab), or set Area to Radius`);
 		const style = STYLES.find((x) => x.id === s.style) ?? STYLES[0];
 		const find = this.finderOf(style);
 		const own = [...from.houses, ...from.props].map((m) => m.model);
 		await ed.loadInfos(foot ? own : own.concat(styleNames(style).flatMap((n) => find(n) ?? [])));
 		if (run !== this.run) return;
 		const info = (m: string) => ed.infos.get(m) ?? null;
-		const reach = foot ? Infinity : s.radius + 200;
+		const reach = foot ? Infinity : (area?.reach(p) ?? s.radius) + 200;
 		// The roads that an edited settlement made go with it.
 		const gone = new Set(this.saved()?.roads);
 		const lines = this.se.roadLines().filter((l) => {
@@ -251,12 +291,15 @@ export class SettleTool {
 			// Without a road type, a new road has no width, no texture, and no place in the export.
 			const typed = road.id >= 0;
 			if (!typed && (s.lanes || s.connect)) this.onError?.("No new roads: the map has no road types. Set the roads folder on the Map tab (Map files).", "warning");
-			made = plan(p, { ...s, lanes: s.lanes && typed, connect: s.connect && typed }, roads, kit, from.props.flatMap((h) => (info(h.model) ? [{ ...h, info: info(h.model) }] : [])), (x, y) => this.viewer.heightAt(x, y), this.existing(p, reach), road.width);
+			const group = this.compounds();
+			const drawn = group ? this.se.shapes.filter((x) => !x.deleted && x.kind === "polygon" && x.group === group && x.id !== shape?.id && x.points.length > 2).map((x) => ({ id: x.id, ring: curve(x, 2) })) : [];
+			const full = this.inOthers(drawn.map((x) => x.ring));
+			made = plan(p, { ...s, lanes: s.lanes && typed, connect: s.connect && typed }, roads, kit, from.props.flatMap((h) => (info(h.model) ? [{ ...h, info: info(h.model) }] : [])), (x, y) => this.viewer.heightAt(x, y), this.existing(p, reach), road.width, area, drawn.map((x, i) => ({ ...x, full: full[i] })));
 		}
 		this.result = { ...made, from };
 		this.draw();
 		this.onChange?.();
-		if (!made.houses.length) this.onError?.(foot ? `No building: the group "${s.footGroup}" has no polygons, or no polygon gets a model in the size tolerance (turn on the random model, or add more building models).` : "No building fits: no road of the selected tiers in the radius (or turn on the connector road), or the ground is too steep or under water.", "warning");
+		if (!made.houses.length) this.onError?.(foot ? `No building: the group "${s.footGroup}" has no polygons, or no polygon gets a model in the size tolerance (turn on the random model, or add more building models).` : `No building fits: no road of the selected tiers ${area ? "in the shape or along its edge" : "in the radius"} (or turn on the connector road), or the ground is too steep or under water.`, "warning");
 	}
 
 	// The saved data of the settlement that is edited.
@@ -290,6 +333,19 @@ export class SettleTool {
 		return out;
 	}
 
+	// For each ring: the objects of a different settlement stand in it (some of them: not only a tree at its edge).
+	private inOthers(rings: number[][][]): boolean[] {
+		const st = this.ed.store;
+		const count = rings.map(() => 0);
+		const boxes = rings.map(boxOf);
+		if (rings.length) for (const id of st.ids()) {
+			if (!this.ofOther(id)) continue;
+			const [x, y] = [st.t[id * 12 + 9], st.t[id * 12 + 11]];
+			boxes.forEach((b, i) => x > b[0] && y > b[1] && x < b[2] && y < b[3] && inside(rings[i], x, y) && count[i]++);
+		}
+		return count.map((n) => n > 5);
+	}
+
 	// True for an object of a settlement that is not the edited one.
 	private ofOther(id: number): boolean {
 		const f = this.ed.store.fill[id];
@@ -298,8 +354,8 @@ export class SettleTool {
 	}
 
 	// Outlines: buildings yellow with the front red, outbuildings light brown, yards cyan, fields and gardens dark green, fences white, drives and paths brown, props
-	// magenta points, plants green points, the new roads orange, the footprints with a random model orange, the footprints without a
-	// building red.
+	// magenta points, plants green points, the new roads orange, the boundary blue, the drawn compounds that are not used red, the
+	// footprints with a random model orange, the footprints without a building red.
 	private draw() {
 		for (const c of [...this.outline.children]) {
 			this.outline.remove(c);
@@ -319,6 +375,7 @@ export class SettleTool {
 		const ring = (q: number[][]) => q.map((c, i) => [c, q[(i + 1) % q.length]]);
 		if (r) {
 			const cross = (q: Item, d: number) => [[[q.x - d, q.y - d], [q.x + d, q.y + d]], [[q.x - d, q.y + d], [q.x + d, q.y - d]]];
+			if (r.from.shape) add(new Boundary(r.from.shape.ring).sides, 0x4070ff);
 			add(r.worn.flatMap(ring), 0xa07040);
 			add(r.beds.flatMap(ring), 0x60a030);
 			add(r.yards.flatMap(ring), 0x40d0ff);
@@ -338,7 +395,8 @@ export class SettleTool {
 			add([...r.houses, ...r.sheds].map((h) => h.tip), 0xff5030);
 			add(r.props.flatMap((q) => cross(q, 0.4)), 0xff60ff);
 			add(r.plants.flatMap((q) => cross(q, 0.6)), 0x40c050);
-			add(r.roads.flatMap((l) => l.slice(1).map((q, i) => [l[i], q])), 0xff9020);
+			add([...r.roads, ...r.driveways].flatMap((l) => l.slice(1).map((q, i) => [l[i], q])), 0xff9020);
+			add(r.refused.flatMap((x) => ring(x.ring)), 0xff2020);
 			if (r.poor) add(r.poor.flatMap(ring), 0xff8000);
 			if (r.missed) add(r.missed.flatMap(ring), 0xff2020);
 		}
@@ -354,6 +412,7 @@ export class SettleTool {
 		this.useStore();
 		this.enabled = true;
 		this.editing = k;
+		this.shape = saved.shape?.id;
 		this.settings = openSettings(saved.settings);
 		this.houses = saved.houses.map((x) => ({ ...x }));
 		this.props = saved.props.map((x) => ({ ...x }));
@@ -395,22 +454,43 @@ export class SettleTool {
 			const s = r.from.settings;
 			const rings = [...r.houses, ...r.sheds].map((h) => h.ring);
 			const points = [...r.fences, ...r.props, ...r.plants];
-			const lines = r.roads.map((l) => curve({ points: l, smooth: true, closed: false, kind: "line" }, 2));
+			// The road of a drive ends in front of the gate: it is wider than the gate.
+			const driveways = r.driveways.map((l) => along(l, -1));
+			const paths = [...r.roads, ...driveways];
+			const lines = paths.map((l) => curve({ points: l, smooth: true, closed: false, kind: "line" }, 2));
+			const lanes = lines.slice(0, r.roads.length);
 			const road = this.newRoad(s.connectId);
 			// The ground along the new roads: a point each 2 m, with a larger distance.
 			if (s.clear >= 0) this.clearNear([...rings.map((q) => grow(q, s.clear)), ...r.worn, ...r.beds], points, s.clear + 0.5, lines.flat(), road.width / 2 + s.clear, s.source === "footprints");
-			if (s.flatten) {
-				const done = await heightFlattenBuildings(rings, s.margin, s.feather, s.keepRoads ? roadBeds(this.se.roadLines(), this.se.roads) : []);
-				if (done) await this.hb.finish(done);
-			}
 			const first = st.shapes.reduce((m, x) => Math.max(m, x.id), 0) + 1;
-			const made = r.roads.map((_, i) => first + i);
+			const made = paths.map((_, i) => first + i);
 			if (made.length) {
 				await this.se.edit((all) => {
-					r.roads.forEach((points, i) => all.push({ id: made[i], kind: "line", name: `settlement road ${made[i]}`, group: "roads", points, props: [["ID", String(road.id)]], smooth: true, closed: false }));
+					paths.forEach((points, i) => all.push({ id: made[i], kind: "line", name: `settlement road ${made[i]}`, group: "roads", points, props: [["ID", String(road.id)]], smooth: true, closed: false }));
+					// Arma joins two roads only at a point that both have.
+					snapEnds(all.filter((x) => !x.deleted && roadId(x) !== undefined), 0.5, 0, 3, new Set(made));
 					return [];
 				});
-				const done = await heightRoad(lines, road.width, s.feather, 15, 0.3, 0.05, [...rings, ...await ed.buildingsNear(lines, road.width + s.feather * 1.4 + 20)]);
+			}
+			if (lanes.length) {
+				const done = await heightRoad(lanes, road.width, s.feather, 15, 0.3, 0.05, await ed.buildingsNear(lanes, road.width + s.feather * 1.4 + 20));
+				if (done) await this.hb.finish(done);
+			}
+			// After the new roads: the flat ground meets them, and does not change them.
+			const mine = new Set(made);
+			const own = lanes.map((line) => ({ line, width: road.width }));
+			const beds = [...roadBeds(this.se.roadLines().filter((x) => !mine.has(x.id)), this.se.roads), ...own];
+			const lots = s.flatten && s.flattenLots && !this.foot ? lotsOf(r) : [];
+			if (s.flatten) {
+				const stay = s.keepRoads ? beds : own;
+				const done = lots.length ? await heightFlattenLots(lots, s.margin, s.feather, stay) : await heightFlattenBuildings(rings, s.margin, s.feather, stay);
+				if (done) await this.hb.finish(done);
+			}
+			// The drives come last: they join the road and the flat plot, and change none of them. The line goes 2 m into the plot.
+			if (driveways.length) {
+				const cut = r.driveways.map((l) => along(l, 2));
+				const keep = [...lots.map((l) => l.ring), ...rings, ...await ed.buildingsNear(cut, road.width + s.feather * 1.4 + 20)];
+				const done = await heightDrives(cut, road.width, s.feather, DRIVE_SMOOTH, 0.25, 0.05, keep, beds);
 				if (done) await this.hb.finish(done);
 			}
 			// The objects: one fill entry in a new layer.
@@ -511,6 +591,31 @@ export class SettleTool {
 		this.ed.select([...this.ed.selection].filter((id) => !gone.has(id)));
 		this.ed.commit(changes);
 	}
+}
+
+// The mean length along a drive for its smooth height (meters).
+const DRIVE_SMOOTH = 30;
+
+// The line of a drive (from the road to the gate) that ends `d` meters after the gate, with a point each 25 m at most.
+function along([a, b]: number[][], d: number): number[][] {
+	const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+	const n = Math.ceil((l + d) / 25);
+	return Array.from({ length: n + 1 }, (_, i) => a.map((v, k) => v + ((b[k] - v) * (l + d) * i) / n / l));
+}
+
+// The plots of a plan with their buildings, for the flat ground. An orchard keeps its slope. A building without a plot is its own plot.
+export function lotsOf(r: SettlePlan): { ring: number[][]; buildings: number[][][] }[] {
+	const lots = r.yards.map((ring) => ({ ring, buildings: [] as number[][][] }));
+	const alone: typeof lots = [];
+	const grid = new Grid<(typeof lots)[number]>(32);
+	for (const l of lots) grid.add(boxOf(l.ring), l);
+	for (const { ring, tip } of [...r.houses, ...r.sheds]) {
+		const [x, y] = tip[0];
+		const own = [...grid.near([x, y, x, y])].find((l) => inside(l.ring, x, y));
+		if (own) own.buildings.push(ring);
+		else alone.push({ ring, buildings: [ring] });
+	}
+	return [...lots.filter((_, i) => r.uses[i] !== "orchard"), ...alone];
 }
 
 export function newSeed(): number {

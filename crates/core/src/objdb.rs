@@ -293,6 +293,13 @@ impl Db {
 			p.is_file().then_some(p)
 		})
 	}
+	/// The `_co` texture (game path) with the name of a layer RVMAT (`x\gdt_soil.rvmat` gives `x\gdt_soil_co.paa`), when the file is on the
+	/// disk. Most vanilla ground textures have no RVMAT, but a layers.cfg can have the path that it would have.
+	pub fn layer_texture(&self, material: &str) -> Option<String> {
+		let stem = material.trim_start_matches(['\\', '/']).to_ascii_lowercase();
+		let co = format!("{}_co.paa", stem.strip_suffix(".rvmat")?);
+		self.file(&co).map(|_| co)
+	}
 	/// The ground textures in the model folders, sorted by game path: each `_co.paa` with a `_nopx.paa` (in the same folder, else from the
 	/// RVMAT with the name of the texture). The tiles of a map have no `_nopx.paa`, so they are not in the list.
 	pub fn ground_textures(&self) -> Vec<GroundTexture> {
@@ -334,6 +341,13 @@ mod tests {
 		}
 		let t: Vec<_> = db.ground_textures().into_iter().map(|t| (t.co, t.rvmat.is_some())).collect();
 		assert!(t.len() == 2 && t[0].0.ends_with("gdt_dirt_co.paa") && !t[0].1 && t[1].0.ends_with("gdt_ensoil_co.paa") && t[1].1);
+	}
+	#[test]
+	fn a_layer_without_an_rvmat_has_the_texture_with_its_name() {
+		let mut db = super::Db::default();
+		db.files.insert("gdt_soil_co.paa".into(), vec!["P:\\a3\\map_data\\gdt_soil_co.paa".into()]);
+		assert_eq!(db.layer_texture("\\A3\\Map_Data\\gdt_soil.rvmat").as_deref(), Some("a3\\map_data\\gdt_soil_co.paa"));
+		assert_eq!((db.layer_texture("a3\\map_data\\gdt_x.rvmat"), db.layer_texture("")), (None, None));
 	}
 	#[test]
 	fn a_game_path_gives_the_file_at_the_path_and_not_a_copy_in_a_different_folder() {

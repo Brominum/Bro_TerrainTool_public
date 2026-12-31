@@ -325,8 +325,9 @@ export const undoDropped = () => invoke<{ mask: number | null; sat: number | nul
 export const resetState = () => invoke<void>("reset_state");
 // config: the text of the map config.cpp (the Config tab before a save). Without it, the core reads config.cpp from the disk.
 // ground: the text of layers.cfg, and the new ground textures that are not saved yet (Config tab, Ground page).
+// `noRvmat`: the layers whose RVMAT is not on the disk, but the texture with the same name is (the view uses it).
 // `target`: the _co texture of each layer after the save. `co`: the file that has the picture now.
-export const layerDetail = (layersCfg: string, config?: string, ground?: { text: string; copies: Record<string, string> }) => invoke<{ co: string[]; target: string[]; names: string[]; materials: string[]; palette: number[]; diffuse: number; repeat: number; missing: string[]; mid: string; blend: [number, number]; water: number[] | null; clutter: { layers: ClutterItem[][]; grid: number | null } | null }>("layer_detail", { layersCfg, config, text: ground?.text, copies: ground?.copies });
+export const layerDetail = (layersCfg: string, config?: string, ground?: { text: string; copies: Record<string, string> }) => invoke<{ co: string[]; target: string[]; names: string[]; materials: string[]; palette: number[]; diffuse: number; repeat: number; missing: string[]; noRvmat: string[]; mid: string; blend: [number, number]; water: number[] | null; clutter: { layers: ClutterItem[][]; grid: number | null } | null }>("layer_detail", { layersCfg, config, text: ground?.text, copies: ground?.copies });
 export const maskRegion = async (level: number, x: number, y: number, w: number, h: number) => new Uint8Array(await invoke<ArrayBuffer>("mask_region", { level, x, y, w, h }));
 // Color -1 is erase (back to the imported mask).
 // Lines through the points. One point paints one dab.
@@ -577,6 +578,9 @@ export const heightFlattenPolygons = (rings: number[][][], target: number | null
 // Flatten the ground under new buildings (convex outlines, local meters): nearly flat up to `margin` meters from each one, where
 // the next building leaves space for it. The ground on `roads` does not change (see roadBeds; an empty list: the roads are not kept). One undo step.
 export const heightFlattenBuildings = (rings: number[][][], margin: number, feather: number, roads: RoadBed[]) => invoke<Rect | null>("height_flatten_buildings", { rings, margin, feather, roads });
+// The same for whole plots: the ground in the outline of each plot and under its buildings is one flat area. The ground on `roads` in a
+// plot does not change.
+export const heightFlattenLots = (lots: { ring: number[][]; buildings: number[][][] }[], margin: number, feather: number, roads: RoadBed[]) => invoke<Rect | null>("height_flatten_lots", { lots, margin, feather, roads });
 // Paint the inside of each polygon (mask pixels) with a palette index. One undo step.
 // Paint the satellite image under the last mask change: each palette index gets its texture (game path, "" for none), repeated each
 // `repeat` image pixels; erased pixels get the imported image. One undo step.
@@ -664,6 +668,9 @@ export const buildingInfo = (name: string) => invoke<BuildingInfo>("building_inf
 // Cut or fill along lines (one undo step). maxSlope and maxTilt are fractions (0.12 is 12 %), 0 for no limit and flat across. The ground
 // in the outlines `keep` does not change (see Editor.buildingsNear).
 export const heightRoad = (lines: number[][][], width: number, feather: number, smooth: number, maxSlope: number, maxTilt: number, keep: number[][][]) => invoke<Rect | null>("height_road", { lines, width, feather, smooth, maxSlope, maxTilt, keep });
+// The same for drives: each line goes from a road to a flat plot, and meets their heights. The ground on the roads `beds` and in the
+// outlines `keep` does not change.
+export const heightDrives = (lines: number[][][], width: number, feather: number, smooth: number, maxSlope: number, maxTilt: number, keep: number[][][], beds: RoadBed[]) => invoke<Rect | null>("height_drives", { lines, width, feather, smooth, maxSlope, maxTilt, keep, beds });
 // Shapefiles. The coordinates are TB coordinates (with the map offset).
 export type ShpKind = "point" | "line" | "polygon";
 export interface ShpShape {
@@ -687,11 +694,7 @@ export const roadsRead = (path: string) => invoke<{ types: RoadType[]; warnings:
 export interface GameReport {
 	pngs: string[];
 	lines: string[];
-	// The tile files of an earlier export that the map does not use.
-	old: string[];
 }
-// Move files into a new folder. Gives the number of files.
-export const moveFiles = (files: string[], to: string) => invoke<number>("move_files", { files, to });
 // Large object data goes in parts of PART bytes (game_export_part), as in writeBytes.
 export async function gameExport(settings: Record<string, unknown>, objects: Uint8Array): Promise<GameReport> {
 	const headers = { settings: encodeURIComponent(JSON.stringify(settings)) };

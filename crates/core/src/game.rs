@@ -42,8 +42,6 @@ pub struct Settings {
 pub struct Report {
 	pub pngs: Vec<PathBuf>,
 	pub lines: Vec<String>,
-	/// Tile files of an earlier export in the layers folder that this export does not use (other tile numbers or other layers).
-	pub old: Vec<PathBuf>,
 }
 
 /// Write the tiles, the RVMAT files, and the WRP. `objects` are in the WRP form (model game path, transform). Their IDs are set here.
@@ -178,8 +176,30 @@ pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, m
 		w.grid.1,
 		w.body.as_ref().map_or(0, |b| b.materials.len())
 	));
+	// The new files are complete: the tile files of an earlier export (other tile numbers or other layers) would only go into the PBO.
 	let used: HashSet<String> = names(&l, "S", "lco").into_iter().chain(names(&l, "M", "lca")).flat_map(|p| [p.with_extension("paa"), p]).map(|p| p.to_string_lossy().to_ascii_lowercase()).chain(mt.rvmats.iter().map(|n| n.to_ascii_lowercase())).collect();
-	rep.old = old_tiles(&s.layers_dir, &used)?;
+	let mut old = old_tiles(&s.layers_dir, &used)?;
+	if rep.pngs.iter().all(|p| p.to_string_lossy().starts_with('M')) {
+		// This export wrote no satellite tiles, so the old ones can be the only copy.
+		let all = old.len();
+		old.retain(|f| !f.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with('s')));
+		if old.len() < all {
+			rep.lines.push(format!("{} satellite tile files of an earlier export stay, because this export did not write satellite tiles", all - old.len()));
+		}
+	}
+	let (mut gone, mut locked) = (0, Vec::new());
+	for f in &old {
+		match std::fs::remove_file(f) {
+			Ok(()) => gone += 1,
+			Err(e) => locked.push(format!("{}: {e}", f.display())),
+		}
+	}
+	if gone > 0 {
+		rep.lines.push(format!("{gone} tile files of an earlier export deleted"));
+	}
+	if !locked.is_empty() {
+		rep.lines.push(format!("{} tile files of an earlier export could not be deleted, and they go into the PBO:\n{}", locked.len(), locked.join("\n")));
+	}
 	Ok(rep)
 }
 
@@ -205,21 +225,6 @@ fn old_tiles(dir: &Path, used: &HashSet<String>) -> Result<Vec<PathBuf>, String>
 	}
 	out.sort();
 	Ok(out)
-}
-
-/// Move files into the new folder `to` (also to another drive). Gives the number of files.
-pub fn move_files(files: &[PathBuf], to: &Path) -> Result<usize, String> {
-	std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
-	for f in files {
-		let new = to.join(f.file_name().ok_or_else(|| format!("{}: not a file", f.display()))?);
-		if new.exists() {
-			return Err(format!("{}: the file is there already", new.display()));
-		}
-		std::fs::rename(f, &new)
-			.or_else(|_| std::fs::copy(f, &new).and_then(|_| std::fs::remove_file(f)))
-			.map_err(|e| format!("{}: {e}", f.display()))?;
-	}
-	Ok(files.len())
 }
 
 /// The objects of the game export from the UI (see objectBytes in GameExport.tsx).
@@ -323,7 +328,7 @@ mod tests {
 		// A cancel stops the export.
 		assert_eq!(export(&s, &mask, Some(&sat), &h, vec![], &mut |v| v < 0.3).unwrap_err(), crate::CANCELLED);
 		// Files of an earlier export with more tiles and other layers: only these are old.
-		assert!(rep.old.is_empty(), "{:?}", rep.old);
+		assert!(!rep.lines.iter().any(|l| l.contains("earlier export")), "{:?}", rep.lines);
 		let old = ["M_007_000_lca.png", "P_000-000_L04_L05.rvmat", "S_007_000_lco.paa"].map(|n| s.layers_dir.join(n));
 		for f in &old {
 			std::fs::write(f, "x").unwrap();
@@ -332,9 +337,18 @@ mod tests {
 			std::fs::write(s.layers_dir.join(n), "x").unwrap();
 		}
 		let again = export(&s, &mask, Some(&sat), &h, vec![obj.clone(), obj], &mut |_| true).unwrap();
-		assert_eq!(again.old, old);
-		assert_eq!(move_files(&again.old, &dir.join("_to_delete")).unwrap(), 3);
-		assert!(!old[0].exists() && dir.join("_to_delete").join("M_007_000_lca.png").is_file());
+		assert!(again.lines.contains(&"3 tile files of an earlier export deleted".to_string()), "{:?}", again.lines);
+		assert!(old.iter().all(|f| !f.exists()));
+		// The other files and the tiles of the map stay.
+		assert!(["readme.txt", "m_x.png"].iter().all(|n| s.layers_dir.join(n).is_file()));
+		assert!(again.pngs.iter().all(|p| s.layers_dir.join(p).is_file()));
+		// Without new satellite tiles, the old ones stay.
+		for f in &old {
+			std::fs::write(f, "x").unwrap();
+		}
+		let no_sat = export(&Settings { satellite: false, ..s.clone() }, &mask, Some(&sat), &h, vec![], &mut |_| true).unwrap();
+		assert_eq!(old.iter().map(|f| f.exists()).collect::<Vec<_>>(), [false, false, true], "{:?}", no_sat.lines);
+		std::fs::remove_file(&old[2]).unwrap();
 		// A heightmap that is not square, and tiles with too many layers, stop the export before the first file.
 		let none = Settings { layers_dir: dir.join("none"), wrp: dir.join("none.wrp"), ..s.clone() };
 		let wide = Heights::from_asc(&Asc::from_south_rows(128, 64, &south[..128 * 64], 0.0, 0.0, 2.0));

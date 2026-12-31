@@ -2,12 +2,14 @@
 // The frame of a plot: the origin is in the middle of the front side, u goes to the right (seen from the road), and v goes into the plot.
 // Local angles are degrees clockwise from v: 180 looks to the road. The world is in local meters of the map (x east, y north), and a yaw
 // is in degrees clockwise from north.
-import { grow, overlap, toWorld, type Placement } from "./buildings";
-import { across, byWeight, choose, deg, Frame, inset, norm, notch, range, rows, stand, type Rnd } from "./plotframe";
+import { ringArea, type Boundary } from "./boundary";
+import { PAST, TEE } from "./fences";
+import { grow, nearest, overlap, toWorld, type Placement, type Road } from "./buildings";
+import { across, band, byWeight, choose, deg, Frame, inset, norm, notch, range, rows, stand, type Rnd } from "./plotframe";
 import { FACE, SCENES, type Anchor, type Job, type Scene, type Use } from "./settlescenes";
 import type { Kit, Part, Pick, WallKit } from "./settlestyles";
-import { doorSides, enclose, type Join } from "./walled";
-import { inside } from "./shapes";
+import { doorSides, enclose, type Join, type Line } from "./walled";
+import { inside, segDist } from "./shapes";
 
 export interface Item {
 	model: string;
@@ -46,10 +48,25 @@ export interface Spec {
 	job: Job;
 	setback: number;
 	verge: number;
+	// The road or the alley of the plot: the drive and the path go up to its middle.
+	street?: Road;
+	// The drive is a road shape, with this width (meters). Else it is worn ground, and 0.
+	roadway: number;
 	// The thickness of the wall of the neighbor (see thick).
 	beside: number;
 	// A walled compound: the side that the last plot has too, and the wall there.
 	last?: { side: Join; wall?: WallKit };
+	// A drawn compound (see drawn.ts): its outline. The quad is then a box around it, and the gate is on the first side of the ring.
+	shape?: Boundary;
+	// A grid wall: the distance from the left and from the right end of the front side to the first piece, and the side that the last plot
+	// has (1: right, 3: left).
+	ends?: [number, number];
+	shared?: number;
+	// An outline with a part that stands out (see bump): the ground of the quad that is not in it. `pass`: at a corner that goes into the
+	// ring, there is no corner piece: one wall goes past the other one. These are the corners where it is the side after the corner, at the
+	// others it is the side before it.
+	blocked?: number[][][];
+	pass?: number[];
 }
 
 export interface PlotPlan {
@@ -67,12 +84,26 @@ export interface PlotPlan {
 	decals: Item[];
 	// The worn ground (drive, path, in front of the sheds), for the mask.
 	worn: number[][][];
+	// The parts of it between the front line and the middle of the road, and the line of the drive that is a road (from the middle of the
+	// road to the gate).
+	drives: number[][][];
+	roadway?: number[][];
 	// The gardens (for the mask), and the low walls in the yard with their opening (meters from a).
 	beds: number[][][];
 	inner: { a: number[]; b: number[]; wall: WallKit; gap: [number, number] | null }[];
 	// The gaps in the front fence (gate and door): the start and the end along the front side in meters from the left corner, and the models.
 	gaps: { from: number; to: number; models: Pick[] }[];
+	// The two ends of the front side.
+	front: number[][];
+	// A grid wall: the length by which its pieces do not fit (see enclose).
+	misfit: number;
 }
+
+// For each corner of a counterclockwise ring: it goes into the ring.
+export const inward = (ring: number[][]): boolean[] => ring.map((c, i) => {
+	const [p, e] = [ring[(i + ring.length - 1) % ring.length], ring[(i + 1) % ring.length]];
+	return (c[0] - p[0]) * (e[1] - c[1]) - (c[1] - p[1]) * (e[0] - c[0]) < 0;
+});
 
 const stem = (model: string) => model.split(/[\\/]/).pop()!.replace(/\.p3d$/i, "").toLowerCase();
 
@@ -116,11 +147,17 @@ interface Side {
 export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins: Join[], near: number[][][], kit: Kit, s: PlotSettings, streams: (layer: string) => Rnd, extra: Pick[], ok: (ring: number[][]) => boolean, offRoad: (ring: number[][]) => boolean): PlotPlan | null {
 	const f = new Frame(quad);
 	const [W, D] = [f.width, spec.depth];
-	const out: PlotPlan = { spec, quad, ring, joins: [], houses: [], sheds: [], props: [], plants: [], decals: [], worn: [], beds: [], inner: [], gaps: [] };
+	const { shape } = spec;
+	// The area of the plot, and the place of its front side in the frame.
+	const land = shape ? ringArea(ring) : W * D;
+	const fv = shape ? f.local(ring[0])[1] : 0;
+	// How far a point is from the edge of the plot: `m` meters or more in it.
+	const within = (q: number[], m: number) => (shape ? shape.deep(q, m) : inset(quad, q) >= m);
+	const out: PlotPlan = { spec, quad, ring, joins: [], houses: [], sheds: [], props: [], plants: [], decals: [], worn: [], drives: [], beds: [], inner: [], gaps: [], front: shape ? ring.slice(0, 2) : quad.slice(0, 2), misfit: 0 };
 	// The ground that is not free: buildings and props, and the ways (drive, path, in front of a door) that stay open.
 	const taken: number[][][] = [...near];
 	const ways: number[][][] = [];
-	const free = (ring: number[][], edge: number) => ring.every((c) => inset(quad, c) >= edge) && !taken.some((t) => overlap(t, ring)) && !ways.some((t) => overlap(t, ring));
+	const free = (ring: number[][], edge: number) => ring.every((c) => within(c, edge)) && (!shape || shape.holds(ring)) && !taken.some((t) => overlap(t, ring)) && !ways.some((t) => overlap(t, ring));
 	const build = streams("build");
 	const jitter = (r: number, rnd: Rnd) => (rnd() + rnd() - 1) * r;
 	// A building with its entrance to the local angle `face`, when the place is free (`edge`: the distance to the fence, `room`: the free
@@ -145,7 +182,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 	const g = main && norm(spec.face) === 90 ? 1 : main && norm(spec.face) === 270 ? -1 : pickG;
 	const gateW = gateWidth(wall);
 	// The arm of a corner piece is between the corner and the gate.
-	const arms = wall?.corner?.arms ?? [0, 0];
+	const arms = spec.ends ? [spec.ends[1], spec.ends[0]] : (wall?.corner?.arms ?? [0, 0]);
 	const arm = arms[g < 0 ? 1 : 0];
 	let edge = wall && W > 24 && build() < 0.6 ? wall.pitch : 0.15;
 	if (use === "hall" && W > 34) edge = W * 0.3 - gateW / 2;
@@ -153,6 +190,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 	// Whole panels between the gate and the corner.
 	if (wall && edge > 0.15) edge = Math.max(1, Math.min(Math.floor((W - gateW - arms[0] - arms[1]) / wall.pitch), Math.round((edge - arm) / wall.pitch))) * wall.pitch + arm;
 	edge = Math.max(edge, arm);
+	if (wall?.grid) edge = arm + Math.max(0, Math.min(Math.round((W - gateW - arms[0] - arms[1]) / panel(wall)), Math.round((edge - arm) / panel(wall)))) * panel(wall);
 	let gu = g * (W / 2 - gateW / 2 - Math.min(edge, W - gateW));
 	let house: Placement | undefined;
 	let size = { width: 0, depth: 0 };
@@ -250,13 +288,19 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 		const p = byWeight(list, build);
 		if (!p) return false;
 		const q = across(p.info!, p.info!.front);
-		for (let i = 0; i < tries; i++) {
+		const walls = shape && sides().filter((x) => x.at === "fence");
+		for (let i = 0; i < tries * (shape ? 2 : 1); i++) {
 			const k = gap();
 			const room = list === kit.roles.shed ? 1 : 3;
 			const side = build();
 			const u = range(build, -(W / 2 - q.width / 2 - 0.6), W / 2 - q.width / 2 - 0.6);
 			const v = range(build, Math.min(D * 0.35, D - q.width - 1), D - q.width / 2 - 0.6);
-			if (!(side < 0.5 ? put(p, u, D - q.depth / 2 - k, 180, out.sheds, 0.3, jitter(2, build), room) : put(p, (side < 0.75 ? -1 : 1) * (W / 2 - q.depth / 2 - k), v, side < 0.75 ? 90 : 270, out.sheds, 0.3, jitter(2, build), room))) continue;
+			if (walls) {
+				const s = choose(walls, (x) => Math.hypot(x.b[0] - x.a[0], x.b[1] - x.a[1]) - q.width - 1, build);
+				if (!s) return false;
+				const [a, b] = along(s, range(build, q.width / 2 + 0.5, Math.hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]) - q.width / 2 - 0.5), k + fat + q.depth / 2);
+				if (!put(p, a, b, s.out, out.sheds, 0.3, jitter(2, build), room)) continue;
+			} else if (!(side < 0.5 ? put(p, u, D - q.depth / 2 - k, 180, out.sheds, 0.3, jitter(2, build), room) : put(p, (side < 0.75 ? -1 : 1) * (W / 2 - q.depth / 2 - k), v, side < 0.75 ? 90 : 270, out.sheds, 0.3, jitter(2, build), room))) continue;
 			// The ground in front of an outbuilding stays open.
 			doorways(out.sheds[out.sheds.length - 1], p, list === kit.roles.shed ? 0.9 : 1.8);
 			return true;
@@ -264,7 +308,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 		return false;
 	};
 	if (use === "home") {
-		const n = 1 + (build() < 0.15 + (spec.job === "animals" || spec.job === "garden" ? 0.15 : 0) ? 1 : 0) + (W * D > 1100 && build() < 0.3 ? 1 : 0);
+		const n = 1 + (build() < 0.15 + (spec.job === "animals" || spec.job === "garden" ? 0.15 : 0) ? 1 : 0) + (land > 1100 && build() < 0.3 ? 1 : 0) + (shape ? Math.min(4, Math.floor(land / 1200)) : 0);
 		for (let i = build() < 0.2 ? 1 : 0; i < n; i++) shedAt(kit.roles.shed, () => range(build, 0.45, 1.4));
 	} else if (use === "farm") {
 		const n = 1 + (W * D > 2200 ? 1 : 0);
@@ -282,26 +326,43 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 	// The buildings of a walled compound in the line of the wall, the gate between them, and the paths from the gate to the entrances.
 	function family(list: Pick[]): boolean {
 		// A step in the outline is not a part of the yard.
-		const blocked = notch(quad, ring);
+		const blocked = shape ? [] : (spec.blocked ?? notch(quad, ring));
 		taken.push(...blocked.map((b) => grow(b, fat)));
 		// The gate: at one end of the front side, or one panel or more from it.
 		const [c0, c1] = [ring[0], ring[1]].map((c) => f.local(c)[0]);
 		const l = c1 - c0 - gateW;
 		const least = panel(wall);
 		const arm0 = Math.max(...arms);
-		const free = Math.floor((l - arms[0] - arms[1]) / least);
-		const k = build() < 0.25 ? 0 : Math.max(0, Math.min(free, Math.round(range(build, 1, free * 0.6))));
+		const free = Math.floor((l - arms[0] - arms[1]) / least + (wall?.grid ? 0.01 : 0));
+		let k = build() < 0.25 ? 0 : Math.max(0, Math.min(free, Math.round(range(build, 1, free * 0.6))));
+		// The side of a drawn compound is not a number of whole panels: a part that is too short for a panel is not next to the gate.
+		const left = l - k * least - arms[0] - arms[1];
+		if (shape && left < least && !(wall?.grid && Math.abs(left) < 0.1)) k = 0;
 		const at = Math.min(l, k * least + arm);
 		gu = g < 0 ? c0 + at + gateW / 2 : c1 - at - gateW / 2;
-		const lane = f.box(gu, 1.2, 0, gateW / 2, 1.6);
+		const lane = f.box(gu, fv + 1.2, 0, gateW / 2, 1.6);
 		const gate: [number, number] = [gu - gateW / 2 - c0, gu + gateW / 2 - c0];
 		// The best of some tries: each house has a place.
-		const run = () => enclose(list, quad, { ring, joins, gate, least, arm: arm0, last: spec.last && { side: spec.last.side, least: panel(spec.last.wall), arm: Math.max(...(spec.last.wall?.corner?.arms ?? [0])) } }, blocked, lane, build, (r) => ok(r) && !near.some((o) => overlap(grow(o, -0.25), grow(r, -0.25))));
-		let made = run();
-		for (let i = 0; i < 5 && made.houses.length < list.length; i++) {
-			const next = run();
-			if (next.houses.length > made.houses.length) made = next;
+		const line: Line = { ring, joins, gate, least, arm: arm0, shape, last: spec.last && { side: spec.last.side, least: panel(spec.last.wall), arm: Math.max(...(spec.last.wall?.corner?.arms ?? [0])) } };
+		// The ends of the sides of a grid wall: a corner piece, or the wall of the last plot.
+		if (wall?.grid) {
+			const near = (c: number[]) => spec.shared !== undefined && segDist(c[0], c[1], quad[spec.shared], quad[(spec.shared + 1) % 4]) < 0.01;
+			const own = wall.corner?.arms ?? [0, 0];
+			const inner = inward(ring);
+			line.grid = ring.map((c, i) => {
+				const k = (i + 1) % ring.length;
+				const both = near(c) && near(ring[k]);
+				const end = (e: number, arm: number) => (spec.pass && inner[e] ? (spec.pass.includes(e) === (e === i) ? -PAST : TEE) : near(ring[e]) && !both ? TEE : arm);
+				return [end(i, own[1]), end(k, own[0])];
+			});
 		}
+		const run = () => enclose(list, quad, line, blocked, lane, build, (r) => ok(r) && !near.some((o) => overlap(grow(o, -0.25), grow(r, -0.25))));
+		let made = run();
+		for (let i = 0; i < 5 && (made.houses.length < list.length || made.misfit > 0.01); i++) {
+			const next = run();
+			if (next.houses.length > made.houses.length || (next.houses.length === made.houses.length && next.misfit < made.misfit)) made = next;
+		}
+		out.misfit = made.misfit;
 		if (!made.houses.length) return false;
 		for (const { place, pick } of made.houses) {
 			const { width, depth } = across(pick.info!, pick.info!.front);
@@ -318,9 +379,11 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 		}
 		house = out.houses[0];
 		out.joins = made.joins;
-		out.gaps.push({ from: gu + W / 2 - gateW / 2, to: gu + W / 2 + gateW / 2, models: wall?.gate ?? [] });
+		const from = shape ? -c0 : W / 2;
+		out.gaps.push({ from: gu + from - gateW / 2, to: gu + from + gateW / 2, models: wall?.gate ?? [] });
 		ways.push(lane);
-		out.worn.push(f.box(gu, (2 - spec.verge) / 2, 0, 1.4, (2 + spec.verge) / 2));
+		out.worn.push(f.box(gu, fv + 1, 0, 1.4, 1));
+		toStreet(gu, 2.2);
 		for (const path of made.paths) for (let i = 0; i + 1 < path.length; i++) {
 			const [p, q] = [f.local(path[i]), f.local(path[i + 1])];
 			const [x, y] = [q[0] - p[0], q[1] - p[1]];
@@ -335,7 +398,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 	// animals.
 	function zones() {
 		const plants = streams("garden");
-		const area = W * D;
+		const area = land;
 		const list = (["garden", "pen", "garden"] as const).filter((z, i) => area > [280, 420, 900][i] && build() < (z === "garden" ? (spec.job === "garden" ? 0.95 : i ? 0.4 : 0.55) : spec.job === "animals" ? 0.9 : 0.3));
 		const n = ring.length;
 		for (const z of list) {
@@ -361,7 +424,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 			const spot = tries.find(({ q, first }) => {
 				// With the thickness of the low walls.
 				const large = grow(q, 0.4);
-				if ([...taken, ...ways].some((t) => overlap(t, large))) return false;
+				if ([...taken, ...ways].some((t) => overlap(t, large)) || (shape && !shape.holds(q))) return false;
 				const door = opening(q, first);
 				return !taken.some((t) => overlap(t, door));
 			});
@@ -438,7 +501,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 			const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
 			const inn = Math.atan2(-(b[1] - a[1]) / l, (b[0] - a[0]) / l) * deg;
 			if (!open) list.push({ a, b, out: inn, at: "fence" });
-			if (i === q.length) list.push({ a, b, out: 180, at: "street" });
+			if (i === q.length && !shape) list.push({ a, b, out: 180, at: "street" });
 		}
 		return list;
 	}
@@ -450,7 +513,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 		const hit = (s: [number, number] | undefined, v: number) => !s || (v >= s[0] && v <= s[1]);
 		const list = SCENES.filter((c) => (!c.uses || c.uses.includes(use)) && hit(c.wealth, spec.wealth) && hit(c.condition, spec.condition) && kit.parts[c.main]?.length);
 		const weight = (c: Scene) => ((used.get(c) ?? 0) < (c.max ?? 1) ? c.weight * (c.jobs ? (c.jobs.includes(spec.job) && (use === "home" || use === "farm") ? 4 : 0.6) : 1) : 0);
-		const count = Math.round(s.props * { home: 4 + (W * D) / 200, farm: 9, hall: 9, shop: 6, block: 3, civic: 2, orchard: 0 }[use] * range(rnd, 0.8, 1.2));
+		const count = Math.round(s.props * { home: 4 + (shape ? Math.min(land, 1500) + Math.max(0, land - 1500) / 3 : land) / 200, farm: 9, hall: 9, shop: 6, block: 3, civic: 2, orchard: 0 }[use] * range(rnd, 0.8, 1.2));
 		for (let i = 0, done = 0; done < count && i < count * 3; i++) {
 			const c = choose(list, weight, rnd);
 			if (!c) break;
@@ -576,7 +639,7 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 		const plant = (l: Pick[], u: number, v: number, wall: number, trunk: number): boolean => {
 			const p = byWeight(l, rnd);
 			const q = f.at(u, v);
-			if (!p || inset(quad, q) < trunk + 0.35 || !free(f.box(u, v, 0, trunk, trunk), 0.1) || houses.some((h) => inside(grown(h, wall), q[0], q[1]))) return false;
+			if (!p || !within(q, trunk + 0.35) || !free(f.box(u, v, 0, trunk, trunk), 0.1) || houses.some((h) => inside(grown(h, wall), q[0], q[1]))) return false;
 			out.plants.push({ model: p.model, x: q[0], y: q[1], yaw: rnd() * 360, scale: range(rnd, 0.9, 1.1) });
 			return true;
 		};
@@ -591,20 +654,25 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 			for (let u = -W / 2 + 2.5; u < W / 2 - 1.5; u += step) for (let v = 2.5; v < D - 1.5; v += step) if (rnd() < 0.85 * Math.min(1, s.plants)) tree(kit.fruit, u + jitter(0.5, rnd), v + jitter(0.5, rnd), 3, 3);
 			return;
 		}
-		const area = (W * D) / 750;
+		const area = land / 750;
 		const tries = (n: number, run: () => boolean) => {
 			for (let i = 0, done = 0; done < n && i < n * 8; i++) if (run()) done++;
 		};
 		const round = (x: number) => Math.floor(x + rnd());
 		const fruit = use === "home" || use === "farm" ? round(s.plants * area * (spec.job === "garden" ? 3 : 1.6)) : 0;
 		tries(fruit, () => tree(kit.fruit, range(rnd, -W / 2, W / 2), range(rnd, D * 0.3, D), 2.8, 3.6));
+		const edge = sides().filter((x) => x.at !== "street");
 		tries(round(s.plants * (use === "civic" ? 4 : use === "hall" ? 0.8 : 0.7)), () => {
 			// A large tree stands near the edge of the plot.
+			if (shape) {
+				const side = choose(edge, (x) => (x.at === "fence" ? Math.hypot(x.b[0] - x.a[0], x.b[1] - x.a[1]) : 0), rnd)!;
+				const [u, v] = along(side, rnd() * Math.hypot(side.b[0] - side.a[0], side.b[1] - side.a[1]), range(rnd, 0.9, 3));
+				return tree(kit.trees, u, v, 3.6, 5);
+			}
 			const [u, v] = rnd() < 0.5 ? [range(rnd, -W / 2, W / 2), D - range(rnd, 0.9, 3)] : [(rnd() < 0.5 ? -1 : 1) * (W / 2 - range(rnd, 0.9, 2.5)), range(rnd, 1, D)];
 			return tree(kit.trees, u, v, 3.6, 5);
 		});
 		const green = s.plants * kit.style.green * area * { home: 1, farm: 0.5, hall: 0.35, shop: 0.4, block: 0.4, civic: 0.7 }[use] * (1.25 - spec.condition * 0.5) * range(rnd, 0.6, 1.3);
-		const edge = sides().filter((x) => x.at !== "street");
 		// Bushes in groups of 1 to 3, at the fences (more) and at the walls.
 		for (let i = 0, done = 0; done < green && i < green * 6; i++) {
 			const side = choose(edge, (x) => Math.hypot(x.b[0] - x.a[0], x.b[1] - x.a[1]) * (x.at === "fence" ? 1.6 : 0.6), rnd);
@@ -612,6 +680,25 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 			const [u, v] = along(side, rnd() * Math.hypot(side.b[0] - side.a[0], side.b[1] - side.a[1]), range(rnd, 0.8, 2));
 			for (let k = 1 + Math.floor(rnd() * 3); k > 0; k--) if (plant(kit.bushes, u + jitter(1.8, rnd), v + jitter(1.8, rnd), 0.7, 0.35)) done++;
 		}
+	}
+
+	// The worn ground from the front line at u to the middle of the road, so that no gap stays between the mask and the road. Gives the
+	// point at the road edge (local).
+	// A drive that is a road has no decals, and no path next to it.
+	function toStreet(u: number, width: number, path = false): number[] {
+		const a = f.at(u, fv);
+		const n = spec.street && nearest([spec.street], a);
+		if (!n) return [u, -spec.verge];
+		if (spec.roadway) {
+			if (!path) {
+				out.drives.push(band(a, n.q, spec.roadway));
+				out.roadway = [n.q, a];
+			}
+			return [u, 0];
+		}
+		out.drives.push(band(a, n.q, width));
+		const t = Math.max(0, 1 - spec.street!.width / 2 / (n.dist || 1));
+		return f.local(a.map((v, i) => v + (n.q[i] - v) * t));
 	}
 
 	// The decals of the drive and the path, and the worn ground for the mask.
@@ -629,14 +716,19 @@ export function buildPlot(spec: Spec, quad: number[][], ring: number[][], joins:
 				out.decals.push({ model: d.model, x: q[0], y: q[1], yaw: norm(f.yaw + a + (rnd() < 0.5 ? 180 : 0) + jitter(2, rnd)), fit: "flat", reach: d.length / 2 });
 			}
 		};
+		const half = use === "hall" ? 2.8 : use === "civic" ? 1.1 : 1.7;
+		// A garage at the street has no drive in the yard, but it has one to the road.
+		const start = driveEnd > 0 ? toStreet(gu, half * 2 - 0.6) : [gu, 0];
 		if (driveEnd > 1) {
-			if (use !== "civic") strip(gu, -spec.verge, gu, driveEnd, kit.drive, 0.85);
-			out.worn.push(f.box(gu, (driveEnd - spec.verge) / 2, 0, use === "hall" ? 2.8 : use === "civic" ? 1.1 : 1.7, (driveEnd + spec.verge) / 2));
+			if (use !== "civic") strip(gu, start[1], gu, driveEnd, kit.drive, 0.85);
+			out.worn.push(f.box(gu, driveEnd / 2, 0, half, driveEnd / 2));
 		}
 		for (const [u0, v0, u1, v1] of paths) {
 			// Stones on the path of a home with money.
 			if (spec.wealth > 0.4) strip(u0, v0, u1, v1, kit.path, 1.02);
 			out.worn.push(f.box((u0 + u1) / 2, (v0 + v1) / 2, 0, Math.abs(u1 - u0) / 2 + 0.7, Math.abs(v1 - v0) / 2 + 0.7));
+			// A path to a door in the front fence.
+			if (v1 === 0) toStreet(u1, 0.8, true);
 		}
 		for (const h of out.sheds) {
 			const [c, t] = h.tip.map((q) => f.local(q));

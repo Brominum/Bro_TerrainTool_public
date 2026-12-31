@@ -335,13 +335,14 @@ export function junctions(lines: Shape[], maxGap: number, minGap = 0.01, near = 
 }
 
 // Move each road end of `junctions` to the exact point of the other line (add the point to that line when necessary).
-// Changes the shapes. Returns the number of ends that moved.
-export function snapEnds(lines: Shape[], maxGap: number, minGap = 0.01, near = 1): number {
+// Changes the shapes. Returns the number of ends that moved. `only`: the lines (Shape.id) whose ends can move.
+export function snapEnds(lines: Shape[], maxGap: number, minGap = 0.01, near = 1, only?: Set<number>): number {
 	let n = 0;
 	// In rounds. A new point changes the curve of its line a little, so all ends of a round use the curves from the start of the round:
 	// each line gets all its new points at one time. The ends of a line that gets new points in this round move in the next round.
 	// Each round connects at least one end, so the rounds end.
-	for (let js = junctions(lines, maxGap, minGap, near); js.length; js = junctions(lines, maxGap, minGap, near)) {
+	const find = () => junctions(lines, maxGap, minGap, near).filter((j) => !only || only.has(j.id));
+	for (let js = find(); js.length; js = find()) {
 		const targets = new Set(js.map((j) => j.to));
 		const move = js.filter((j) => !targets.has(j.id));
 		const round = move.length ? move : [js[0]];
