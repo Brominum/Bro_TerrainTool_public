@@ -95,6 +95,22 @@ export function lowestOverlap(image: number, tile: number, cell: number): number
 // The size of a texture layer cell in pixels of the tiles. `mpp`: meters for each pixel.
 const cellPixels = (layerSize: number, mpp: number) => Math.round((layerSize / mpp) * 1e6) / 1e6;
 
+// True when the texture layer size is the terrain cell times 1, 2, 4, 8, ... A WRP with a different size does not binarize.
+// The same rule as layer_fits in game.rs.
+export function layerFits(layer: number, cell: number): boolean {
+	const k = Math.log2(layer / cell);
+	return k > -1e-6 && Math.abs(k - Math.round(k)) < 1e-6;
+}
+
+// The texture layer sizes of the list (16 m to 128 m) that fit the terrain grid and are whole pixels of the tiles.
+// `mpp`: meters for each pixel, 0 without a mask. Without a heightmap (`cell` 0): the sizes that TB offers for most maps.
+export function layerSizes(cell: number, mpp: number): number[] {
+	if (!(cell > 0)) return [40, 64];
+	const out: number[] = [];
+	for (let v = cell; v <= 128; v *= 2) if (v >= 16 && (!mpp || Number.isInteger(cellPixels(v, mpp)))) out.push(v);
+	return out;
+}
+
 // The tile size and the overlap of the export, for an image of `px` pixels on a map of `size` meters. Null: no overlap fits.
 export function exportTiles(s: GameSettings, px: number, size: number): { tilePx: number; overlapPx: number } | null {
 	const o = s.autoOverlap ? lowestOverlap(px, s.tilePx, cellPixels(s.layerSize, size / px)) : s.overlapPx;
@@ -179,6 +195,8 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 	const [drop, setDrop] = useState<Record<string, number[]>>({});
 	const [grid, setGrid] = useState(true);
 	const [note, setNote] = useState("");
+	// The user selected Custom for the texture layer size.
+	const [custom, setCustom] = useState(false);
 	const set = (c: Partial<GameSettings>) => onChange({ ...s, ...c });
 	const size = terrain ? terrain.ncols * terrain.cell : 0;
 	const hasSat = !!sat;
@@ -203,6 +221,10 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 		return () => clearTimeout(id);
 	}, [border, mpp, paths.satout, s.satoutFade]);
 	const cellPx = mpp ? cellPixels(s.layerSize, mpp) : 0;
+	const sizes = layerSizes(terrain?.cell ?? 0, mpp);
+	// A size that is not in the list (from a TB project or an older project file) shows as Custom.
+	const customSize = custom || !sizes.includes(s.layerSize);
+	const badLayer = !!terrain && !layerFits(s.layerSize, terrain.cell);
 	// The lowest overlap of each tile size. Null: no overlap fits.
 	const low = (t: number) => (mask && Number.isInteger(cellPx) ? lowestOverlap(px, t, cellPx) : null);
 	const tile = s.tilePx;
@@ -219,7 +241,7 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 	// The game reads roads.shp in TB coordinates: x + 200000, y + 0 (the TB map frame). Verified with the user's working roads.shp of
 	// bro_laguna (x 200680 to 220473). The export without the offset (map coordinates) gave roads that did not work.
 	const roads = roadShapes(shapes, 200000, 0);
-	const missing = [!terrain && "a heightmap", terrain && terrain.ncols !== terrain.nrows && `a square heightmap (it is ${terrain.ncols} x ${terrain.nrows} cells)`, !mask && "a mask", !layersCfg && "the layers.cfg of the mask", !paths.wrp && "the WRP file (Map tab)", !paths.layersDir && "the layers folder (Map tab)", s.roads && roads.length && !paths.roadsDir && "the roads folder (Map tab)", mask && s.autoOverlap && overlap === null && `a tile size with an overlap that fits (the texture layer cell of ${+cellPx.toFixed(3)} px must divide the mask of ${mask.width} px)`].filter(Boolean);
+	const missing = [!terrain && "a heightmap", terrain && terrain.ncols !== terrain.nrows && `a square heightmap (it is ${terrain.ncols} x ${terrain.nrows} cells)`, badLayer && "a texture layer size that fits the terrain grid", !mask && "a mask", !layersCfg && "the layers.cfg of the mask", !paths.wrp && "the WRP file (Map tab)", !paths.layersDir && "the layers folder (Map tab)", s.roads && roads.length && !paths.roadsDir && "the roads folder (Map tab)", mask && s.autoOverlap && overlap === null && `a tile size with an overlap that fits (the texture layer cell of ${+cellPx.toFixed(3)} px must divide the mask of ${mask.width} px)`].filter(Boolean);
 	const tooMany = (t: TileLayers) => t.layers.length > 6;
 	const bad = check?.tiles.filter(tooMany) ?? [];
 	const canCheck = !!mask && !!layersCfg && overlap !== null && tile > overlap;
@@ -317,8 +339,6 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 			{label} <span className="path-value" title={value}>{value || "(not set)"}</span>
 		</div>
 	);
-	// The texture layer sizes that TB offers for most maps. A size from a TB project that is not in the list stays as one more choice.
-	const layerSizes = [...new Set([40, 64, s.layerSize])].filter((v) => v > 0).sort((x, y) => x - y);
 	return (
 		<div className="export-page">
 			<div className="dialog game-export">
@@ -326,11 +346,21 @@ export function GameExport({ head, settings: s, paths, onChange, store, shapes, 
 				{mapPath("WRP file", paths.wrp, "The editable WRP for the binarizer. An existing file is replaced")}
 				{mapPath("Layers folder", paths.layersDir, "The S_ and M_ tiles and the tile RVMAT files go here")}
 				{mapPath("Layers game path", paths.prefix, "The game path of the layers folder, in the RVMAT files and the WRP. It comes from the layers folder")}
-				<label className="field-row" title="The size in meters of one texture layer cell: each cell uses one tile RVMAT with up to 6 layers. The ground detail textures repeat once in (this size / the repeat of the layer RVMAT) meters, in the game and in the 3D view. TB: 40 m or 64 m.">
-					Texture layer <select value={s.layerSize} onChange={(e) => set({ layerSize: Number(e.target.value) })}>
-						{layerSizes.map((v) => <option key={v} value={v}>{v} m{mpp ? ` (${+(v / mpp).toFixed(3)} px)` : ""}</option>)}
+				<label className="field-row" title="The size in meters of one texture layer cell: each cell uses one tile RVMAT with up to 6 layers. The ground detail textures repeat once in (this size / the repeat of the layer RVMAT) meters, in the game and in the 3D view. The list has the sizes that fit the terrain grid: the terrain cell times 1, 2, 4, 8, ... Select Custom to type a size.">
+					Texture layer <select value={customSize ? "custom" : s.layerSize} onChange={(e) => {
+						setCustom(e.target.value === "custom");
+						if (e.target.value !== "custom") set({ layerSize: Number(e.target.value) });
+					}}>
+						{sizes.map((v) => <option key={v} value={v}>{v} m{mpp ? ` (${cellPixels(v, mpp)} px)` : ""}</option>)}
+						<option value="custom">Custom</option>
 					</select>
 				</label>
+				{customSize && (
+					<label className="field-row" title="The texture layer size in meters. It must be the terrain cell times 1, 2, 4, 8, ... and a whole number of mask pixels. Push Enter to use the number.">
+						Custom size m <NumInput late min={0.001} value={s.layerSize} onChange={(v) => set({ layerSize: v })} />
+					</label>
+				)}
+				{badLayer && <div className="error">A texture layer of {s.layerSize} m does not fit the terrain grid ({+(size / s.layerSize).toFixed(3)} x {+(size / s.layerSize).toFixed(3)} cells), so the WRP does not binarize. The size must be the terrain cell ({terrain!.cell} m) times 1, 2, 4, 8, ...{sizes.length ? ` Sizes that fit: ${sizes.join(", ")} m.` : ""}</div>}
 				<label className="field-row" title="Satellite and mask tile size in pixels. TB allows 2048 px at most. Each size shows its lowest overlap, or no fit when no overlap fits.">
 					Tile size <select value={tile} onChange={(e) => set({ tilePx: Number(e.target.value) })}>
 						{tileSizes.map((v) => {

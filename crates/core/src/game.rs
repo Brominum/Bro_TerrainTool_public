@@ -44,6 +44,13 @@ pub struct Report {
 	pub lines: Vec<String>,
 }
 
+/// True when the texture layer size is the terrain cell times 1, 2, 4, 8, ... A WRP with a different size does not binarize.
+/// The same rule as layerFits in GameExport.tsx.
+fn layer_fits(layer: f64, cell: f64) -> bool {
+	let k = (layer / cell).log2();
+	k > -1e-6 && (k - k.round()).abs() < 1e-6
+}
+
 /// Write the tiles, the RVMAT files, and the WRP. `objects` are in the WRP form (model game path, transform). Their IDs are set here.
 /// With a satellite image of another size than the mask, the mask is scaled to it (nearest neighbor), so all tiles have one layout.
 /// `progress`: see `Progress`. The satellite tiles are the first half when they are written, then the mask tiles, then the WRP.
@@ -69,6 +76,9 @@ pub fn export(s: &Settings, mask: &Mask, sat: Option<&Sat>, heights: &Heights, m
 	let cell_px = (s.layer_size / mpp).round();
 	if (s.layer_size / mpp - cell_px).abs() > 1e-6 {
 		return Err(format!("the texture layer size {} m is not a whole number of mask pixels ({mpp} m for each pixel)", s.layer_size));
+	}
+	if !layer_fits(s.layer_size, heights.cellsize) {
+		return Err(format!("the texture layer size {} m does not fit the terrain grid. It must be the terrain cell ({} m) times 1, 2, 4, 8, ...", s.layer_size, heights.cellsize));
 	}
 	let l = Layout::new(px, s.tile_px, s.overlap_px, mpp)?;
 	rep.lines.push(format!("map {size} m, mask {px} px ({mpp} m/px), {} x {} tiles of {} px", l.n, l.n, l.tile_px));
@@ -317,6 +327,11 @@ mod tests {
 			id: 99,
 			model: "a3\\x\\y.p3d".into(),
 		};
+		// 48 m is 24 terrain cells of 2 m: an error before the first file.
+		let bad = Settings { layer_size: 48.0, ..s.clone() };
+		assert!(export(&bad, &mask, Some(&sat), &h, vec![], &mut |_| true).unwrap_err().contains("does not fit the terrain grid"));
+		assert!(!bad.layers_dir.exists());
+		assert!(layer_fits(30.0, 7.5) && layer_fits(7.5, 7.5) && !layer_fits(40.0, 7.5) && !layer_fits(3.75, 7.5));
 		let mut last = 0.0;
 		let rep = export(&s, &mask, Some(&sat), &h, vec![obj.clone(), obj.clone()], &mut |v| {
 			assert!(v >= last);
